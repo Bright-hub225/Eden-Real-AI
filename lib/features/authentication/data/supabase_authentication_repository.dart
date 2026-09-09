@@ -1,0 +1,42 @@
+import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
+
+import '../domain/auth_user.dart';
+import '../domain/authentication_state.dart';
+import 'authentication_repository.dart';
+
+class SupabaseAuthenticationRepository implements AuthenticationRepository {
+  SupabaseAuthenticationRepository(this._client);
+
+  final supabase.SupabaseClient _client;
+
+  @override
+  AuthUser? get currentUser => _mapUser(_client.auth.currentUser);
+
+  Stream<AuthenticationState> get authStateChanges => _client.auth.onAuthStateChange.map((event) {
+    final user = _mapUser(event.session?.user);
+    return user == null ? const AuthenticationState.unauthenticated() : AuthenticationState(status: AuthenticationStatus.authenticated, user: user);
+  });
+
+  @override
+  Future<AuthUser?> signIn({required String email, required String password}) async {
+    final response = await _client.auth.signInWithPassword(email: email, password: password);
+    return _mapUser(response.user);
+  }
+
+  @override
+  Future<AuthUser?> register({required String email, required String password, String? displayName}) async {
+    final response = await _client.auth.signUp(email: email, password: password, data: {'display_name': displayName});
+    return _mapUser(response.user);
+  }
+
+  Future<void> resetPassword(String email) => _client.auth.resetPasswordForEmail(email);
+
+  @override
+  Future<void> signOut() => _client.auth.signOut();
+
+  AuthUser? _mapUser(supabase.User? user) {
+    if (user == null) return null;
+    final metadata = user.userMetadata;
+    return AuthUser(id: user.id, email: user.email ?? '', displayName: metadata?['display_name'] as String?);
+  }
+}

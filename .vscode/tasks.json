@@ -1,0 +1,18 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Create Android platform scaffold",
+			"type": "shell",
+			"command": "flutter",
+			"args": [
+				"create",
+				"--no-pub",
+				"--platforms=android",
+				"."
+			],
+			"isBackground": false,
+			"problemMatcher": []
+		}
+	]
+}
