@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AuthenticationError, verifySupabaseToken } from './auth.js';
 import type { GatewayConfig } from './config.js';
-import { streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
+import { ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
 import { AccessDeniedError, createRequestId, type GatewayPersistence, type UsageRecord } from './persistence.js';
 
@@ -93,6 +93,7 @@ export function createGatewayServer(config: GatewayConfig, dependencies: Gateway
       response.end();
     } catch (error) {
       const safeMessage = 'Eden AI generation failed.';
+      logProviderFailure(error, requestId, config);
       if (userId) {
         await safeRecordFailure(dependencies.persistence, userId, requestId, conversationId, config.openAiModel, Date.now() - startedAt, error);
         await safeCompleteResearch(dependencies.persistence, userId, researchSessionId);
@@ -123,6 +124,34 @@ function publicError(error: unknown): string {
   if (error instanceof BodySizeError) return 'Request body is too large';
   if (error instanceof RateLimitError) return error.message;
   return 'AI provider unavailable';
+}
+
+function logProviderFailure(error: unknown, requestId: string, config: GatewayConfig): void {
+  const details = error instanceof ProviderRequestError
+    ? {
+        requestId,
+        provider: error.provider,
+        baseUrl: error.baseUrl,
+        model: error.model,
+        hasApiKey: error.hasApiKey,
+        status: error.status,
+        errorName: error.errorName,
+        errorMessage: error.errorMessage ?? error.message,
+      }
+    : {
+        requestId,
+        provider: 'openai-compatible',
+        baseUrl: config.openAiBaseUrl,
+        model: config.openAiModel,
+        hasApiKey: config.openAiApiKey.trim().length > 0,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+        errorMessage: error instanceof Error ? error.message : 'Unknown provider failure',
+      };
+
+  console.error(JSON.stringify({
+    type: 'provider_failure',
+    ...details,
+  }));
 }
 
 async function emitResearch(response: ServerResponse, persistence: GatewayPersistence, userId: string, sessionId: string | null, type: string, data: Record<string, unknown> = {}): Promise<void> {
