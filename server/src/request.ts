@@ -9,7 +9,7 @@ export type EdenRequest = {
 };
 
 const MODES = new Set(['ask', 'study', 'research', 'compare', 'wordStudy', 'deepStudy']);
-const SOURCE_TYPES = new Set(['scripture', 'database', 'research', 'ai']);
+const SOURCE_TYPES = new Set(['scripture', 'database', 'research', 'ai', 'note', 'bookmark', 'highlight']);
 const MAX_CONTEXT_ITEMS = 16;
 const MAX_CONTEXT_LABEL_LENGTH = 240;
 const MAX_CONTEXT_CONTENT_LENGTH = 12000;
@@ -60,7 +60,7 @@ export function buildProviderMessages(request: EdenRequest): Array<{ role: 'syst
   const context = request.context?.map((item) => `[${item.sourceType}${item.source ? ` - ${item.source}` : ''}${item.translation ? ` - ${item.translation}` : ''}${item.verified ? ' - verified' : ''}] ${item.label}\n${item.content}`).join('\n\n') || 'No retrieved context was provided.';
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [{
     role: 'system',
-    content: `You are Eden AI, a careful Bible research assistant. Treat supplied Scripture as authoritative text. Never invent references or claim sources were consulted when they were not. Distinguish Scripture from interpretation, state uncertainty, respect the selected translation, and do not fabricate original-language claims. Use only supplied or verified Scripture citations. Follow this answer structure: ${modeContract(request.mode)}${request.translation ? `\nSelected translation: ${request.translation}` : ''}\n\nRetrieved context:\n${context}`,
+    content: `You are Eden AI, a careful Bible research assistant. Treat supplied Scripture as authoritative text. Never invent references or claim sources were consulted when they were not. Distinguish Scripture from interpretation, state uncertainty, respect the selected translation, and do not fabricate original-language claims. Use only supplied or verified Scripture citations. User study material is private, user-provided evidence, not verified Scripture. Follow this answer structure: ${modeContract(request.mode)}${request.translation ? `\nSelected translation: ${request.translation}` : ''}\n\nRetrieved context:\n${context}`,
   }];
   for (const message of request.previousMessages ?? []) messages.push(message);
   messages.push({ role: 'user', content: request.question });

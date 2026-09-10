@@ -1,7 +1,6 @@
 export type GatewayConfig = {
   port: number;
   supabaseUrl: string;
-  supabaseJwtSecret: string;
   supabaseServiceRoleKey: string;
   openAiApiKey: string;
   openAiModel: string;
@@ -19,7 +18,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   return {
     port: parsePort(required('PORT')),
     supabaseUrl: required('SUPABASE_URL'),
-    supabaseJwtSecret: required('SUPABASE_JWT_SECRET'),
     supabaseServiceRoleKey: required('SUPABASE_SERVICE_ROLE_KEY'),
     openAiApiKey: required('OPENAI_API_KEY'),
     openAiModel: required('OPENAI_MODEL'),

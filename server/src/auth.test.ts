@@ -1,24 +1,75 @@
-import { createSecretKey } from 'node:crypto';
-import { SignJWT } from 'jose';
-import { describe, expect, it } from 'vitest';
-import { AuthenticationError, verifySupabaseToken } from './auth.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  exportJWK,
+  generateKeyPair,
+  SignJWT,
+  createLocalJWKSet,
+} from 'jose';
 
-const config = { supabaseUrl: 'https://example.supabase.co', supabaseJwtSecret: 'test-secret-test-secret-test-secret' };
+import {
+  AuthenticationError,
+  verifySupabaseToken,
+} from './auth.js';
 
 describe('Supabase JWT authentication', () => {
-  it('rejects missing and invalid bearer tokens', async () => {
-    await expect(verifySupabaseToken(null, config)).rejects.toBeInstanceOf(AuthenticationError);
-    await expect(verifySupabaseToken('Bearer invalid', config)).rejects.toBeInstanceOf(AuthenticationError);
+  afterEach(() => {
+    // Nothing to clean up.
   });
 
-  it('accepts a signed token with the required issuer and subject', async () => {
-    const token = await new SignJWT({ role: 'authenticated' })
-      .setProtectedHeader({ alg: 'HS256' })
+  it('rejects missing and invalid bearer tokens', async () => {
+    const config = {
+      supabaseUrl: 'https://example.supabase.co',
+    };
+
+    await expect(
+      verifySupabaseToken(null, config),
+    ).rejects.toBeInstanceOf(AuthenticationError);
+
+    await expect(
+      verifySupabaseToken('Bearer invalid', config),
+    ).rejects.toBeInstanceOf(AuthenticationError);
+  });
+
+  it('accepts a valid ES256 JWT', async () => {
+    const supabaseUrl = 'https://example.supabase.co';
+
+    const { publicKey, privateKey } = await generateKeyPair('ES256');
+
+    const publicJwk = await exportJWK(publicKey);
+
+    publicJwk.kid = 'test-key';
+    publicJwk.alg = 'ES256';
+    publicJwk.use = 'sig';
+
+    const jwks = createLocalJWKSet({
+      keys: [publicJwk],
+    });
+
+    const token = await new SignJWT({
+      role: 'authenticated',
+    })
+      .setProtectedHeader({
+        alg: 'ES256',
+        kid: 'test-key',
+        typ: 'JWT',
+      })
       .setSubject('user-123')
-      .setIssuer(`${config.supabaseUrl}/auth/v1`)
+      .setIssuer(`${supabaseUrl}/auth/v1`)
+      .setAudience('authenticated')
       .setIssuedAt()
       .setExpirationTime('1h')
-      .sign(createSecretKey(config.supabaseJwtSecret, 'utf8'));
-    await expect(verifySupabaseToken(`Bearer ${token}`, config)).resolves.toMatchObject({ id: 'user-123' });
+      .sign(privateKey);
+
+    await expect(
+      verifySupabaseToken(
+        `Bearer ${token}`,
+        {
+          supabaseUrl,
+          jwks,
+        },
+      ),
+    ).resolves.toMatchObject({
+      id: 'user-123',
+    });
   });
 });
