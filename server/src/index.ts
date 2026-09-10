@@ -3,7 +3,7 @@ import { AuthenticationError, verifySupabaseToken } from './auth.js';
 import type { GatewayConfig } from './config.js';
 import { ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
-import { AccessDeniedError, createRequestId, type GatewayPersistence, type UsageRecord } from './persistence.js';
+import { AccessDeniedError, createRequestId, SupabasePersistenceError, type GatewayPersistence, type UsageRecord } from './persistence.js';
 
 const MAX_BODY_BYTES = 256_000;
 const PROVIDER_CONCURRENCY_LIMIT = 2;
@@ -138,18 +138,38 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
         errorName: error.errorName,
         errorMessage: error.errorMessage ?? error.message,
       }
-    : {
-        requestId,
-        provider: 'openai-compatible',
-        baseUrl: config.openAiBaseUrl,
-        model: config.openAiModel,
-        hasApiKey: config.openAiApiKey.trim().length > 0,
-        errorName: error instanceof Error ? error.name : 'UnknownError',
-        errorMessage: error instanceof Error ? error.message : 'Unknown provider failure',
-      };
+    : error instanceof SupabasePersistenceError
+      ? {
+          requestId,
+          provider: 'openai-compatible',
+          baseUrl: config.openAiBaseUrl,
+          model: config.openAiModel,
+          hasApiKey: config.openAiApiKey.trim().length > 0,
+          errorName: error.name,
+          operation: error.operation,
+          table: error.table,
+          status: error.status,
+          code: error.code,
+          errorMessage: error.errorMessage ?? error.message,
+        }
+      : {
+          requestId,
+          provider: 'openai-compatible',
+          baseUrl: config.openAiBaseUrl,
+          model: config.openAiModel,
+          hasApiKey: config.openAiApiKey.trim().length > 0,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+          errorMessage: error instanceof Error ? error.message : 'Unknown provider failure',
+        };
+
+  const logType = error instanceof SupabasePersistenceError
+    ? 'persistence_failure'
+    : error instanceof ProviderRequestError
+      ? 'provider_failure'
+      : 'request_failure';
 
   console.error(JSON.stringify({
-    type: 'provider_failure',
+    type: logType,
     ...details,
   }));
 }
