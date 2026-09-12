@@ -142,34 +142,76 @@ export async function* parseOpenAiStream(body: ReadableStream<Uint8Array>): Asyn
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() ?? '';
-      for (const line of lines) yield* parseOpenAiLine(line);
+      buffer += decoder.decode(value, { stream: true }).replaceAll('\r\n', '\n');
+      yield* parseCompleteOpenAiEvents(buffer);
+      buffer = getIncompleteOpenAiEvent(buffer);
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) yield* parseOpenAiLine(buffer);
+    buffer += decoder.decode().replaceAll('\r\n', '\n');
+    if (buffer.trim()) yield* parseOpenAiEvent(buffer);
   } finally {
     reader.releaseLock();
   }
 }
 
-function* parseOpenAiLine(line: string): Iterable<ProviderStreamEvent> {
-  const data = line.trim().replace(/^data:\s*/, '');
+function* parseCompleteOpenAiEvents(buffer: string): Iterable<ProviderStreamEvent> {
+  let separatorIndex = buffer.indexOf('\n\n');
+  while (separatorIndex >= 0) {
+    yield* parseOpenAiEvent(buffer.slice(0, separatorIndex));
+    buffer = buffer.slice(separatorIndex + 2);
+    separatorIndex = buffer.indexOf('\n\n');
+  }
+}
+
+function getIncompleteOpenAiEvent(buffer: string): string {
+  const separatorIndex = buffer.lastIndexOf('\n\n');
+  return separatorIndex >= 0 ? buffer.slice(separatorIndex + 2) : buffer;
+}
+
+function* parseOpenAiEvent(event: string): Iterable<ProviderStreamEvent> {
+  const data = event
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).startsWith(' ') ? line.slice(6) : line.slice(5))
+    .join('\n')
+    .trim();
   if (!data || data === '[DONE]') return;
-  let payload: { choices?: Array<{ delta?: { content?: string } }>; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+
+  let payload: unknown;
   try {
     payload = JSON.parse(data);
   } catch {
     throw new Error('AI provider returned malformed stream data');
   }
-  const text = payload.choices?.[0]?.delta?.content;
-  if (text) yield { type: 'token', text };
-  if (payload.usage) yield {
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  const record = payload as Record<string, unknown>;
+  const providerError = record.error;
+  if (providerError) {
+    throw new Error(`AI provider returned a stream error: ${describeProviderError(providerError)}`);
+  }
+
+  const choices = Array.isArray(record.choices) ? record.choices : [];
+  const firstChoice = choices[0];
+  const delta = firstChoice && typeof firstChoice === 'object' && !Array.isArray(firstChoice)
+    ? (firstChoice as Record<string, unknown>).delta
+    : undefined;
+  const text = delta && typeof delta === 'object' && !Array.isArray(delta)
+    ? (delta as Record<string, unknown>).content
+    : undefined;
+  if (typeof text === 'string' && text.length > 0) yield { type: 'token', text };
+
+  const usage = record.usage;
+  if (usage && typeof usage === 'object' && !Array.isArray(usage)) yield {
     type: 'usage',
-    inputTokens: typeof payload.usage.prompt_tokens === 'number' ? payload.usage.prompt_tokens : null,
-    outputTokens: typeof payload.usage.completion_tokens === 'number' ? payload.usage.completion_tokens : null,
+    inputTokens: typeof (usage as Record<string, unknown>).prompt_tokens === 'number' ? (usage as Record<string, unknown>).prompt_tokens as number : null,
+    outputTokens: typeof (usage as Record<string, unknown>).completion_tokens === 'number' ? (usage as Record<string, unknown>).completion_tokens as number : null,
   };
+}
+
+function describeProviderError(error: unknown): string {
+  if (!error || typeof error !== 'object') return 'Provider returned an error payload';
+  const message = (error as Record<string, unknown>).message;
+  return typeof message === 'string' ? message.slice(0, 500) : 'Provider returned an error payload';
 }
 
 function parseProviderError(detail: string, status: number): { errorName: string; errorMessage: string } {

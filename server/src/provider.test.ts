@@ -32,6 +32,37 @@ describe('OpenAI-compatible stream parser', () => {
     ]);
   });
 
+  it('handles CRLF, blank lines, empty choices, null content, metadata, and multiple events per read', async () => {
+    const events = await collectEvents([
+      'data: {"choices":[{"delta":{"content":"Hello"}}]}\r\n\r\n\r\ndata: {"choices":[]}\r\n\r\ndata: {"choices":[{"delta":{"content":null}}]}\r\n\r\ndata: {"id":"response-1","object":"chat.completion.chunk"}\r\n\r\ndata: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":5}}\r\n\r\ndata: [DONE]\r\n\r\n',
+    ]);
+
+    expect(events).toEqual([
+      { type: 'token', text: 'Hello' },
+      { type: 'usage', inputTokens: 3, outputTokens: 5 },
+    ]);
+  });
+
+  it('handles data split across arbitrary network reads', async () => {
+    const events = await collectEvents([
+      'data: {"choices":[{"delta":{"con',
+      'tent":"Hello"}}]}\n\ndata: {"choices":[{"delta":{"content":" world"}}]}\n\ndata: [DONE]\n\n',
+    ]);
+
+    expect(events).toEqual([
+      { type: 'token', text: 'Hello' },
+      { type: 'token', text: ' world' },
+    ]);
+  });
+
+  it('raises a controlled error for invalid JSON data', async () => {
+    await expect(collectEvents(['data: {not-json}\n\n'])).rejects.toThrow('AI provider returned malformed stream data');
+  });
+
+  it('raises a controlled error for provider error payloads', async () => {
+    await expect(collectEvents(['data: {"error":{"message":"rate limited"}}\n\n'])).rejects.toThrow('AI provider returned a stream error: rate limited');
+  });
+
   it('preserves provider error metadata for server-side diagnostics', async () => {
     vi.stubGlobal(
       'fetch',
@@ -66,3 +97,15 @@ describe('OpenAI-compatible stream parser', () => {
     });
   });
 });
+
+async function collectEvents(chunks: string[]) {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+      controller.close();
+    },
+  });
+  const events = [];
+  for await (const event of parseOpenAiStream(body)) events.push(event);
+  return events;
+}
