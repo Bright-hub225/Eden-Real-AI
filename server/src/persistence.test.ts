@@ -171,7 +171,7 @@ describe('Supabase persistence', () => {
         status: 'completed',
       },
     });
-    expect(insertedUsage).toHaveProperty('id');
+    expect(insertedUsage).not.toHaveProperty('id');
     expect(insertedUsage).not.toHaveProperty('request_id');
     expect(insertedUsage).not.toHaveProperty('model');
     expect(insertedUsage).not.toHaveProperty('provider');

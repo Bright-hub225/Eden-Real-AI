@@ -18,8 +18,6 @@ export type UsageRecord = {
 
 export type ResearchEvent = { type: string; data: Record<string, unknown> };
 
-const USAGE_EVENT_ID_MODULUS = 1000;
-
 export class SupabasePersistenceError extends Error {
   readonly operation: 'select' | 'insert' | 'update' | 'delete';
   readonly table: string;
@@ -161,7 +159,6 @@ export class SupabasePersistence implements GatewayPersistence {
   async recordUsage(record: UsageRecord): Promise<void> {
     const totalTokens = record.inputTokens != null && record.outputTokens != null ? record.inputTokens + record.outputTokens : null;
     const payload = {
-      id: this.nextUsageEventId(),
       user_id: record.userId,
       conversation_id: record.conversationId,
       event_type: record.status === 'completed' ? 'request_completed' : 'request_failed',
@@ -187,13 +184,6 @@ export class SupabasePersistence implements GatewayPersistence {
   private async touchConversation(userId: string, conversationId: string): Promise<void> {
     const { error } = await this.client.from('ai_conversations').update({ updated_at: new Date().toISOString() }).eq('id', conversationId).eq('user_id', userId);
     if (error) throw wrapSupabaseError(error, 'update', 'ai_conversations', 'Conversation update failed');
-  }
-
-  private nextUsageEventId(): number {
-    const now = Date.now();
-    const id = Number(`${now}${String(this.usageEventSequence).padStart(3, '0')}`);
-    this.usageEventSequence = (this.usageEventSequence + 1) % USAGE_EVENT_ID_MODULUS;
-    return id;
   }
 
   private async getNextSequenceNumber(conversationId: string, userId: string): Promise<number> {
