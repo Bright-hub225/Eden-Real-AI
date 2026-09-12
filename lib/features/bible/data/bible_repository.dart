@@ -11,30 +11,49 @@ class BibleRepository {
   Future<DatabaseDiagnostics> inspectDatabase() => _databaseService.diagnostics();
 
   Future<BibleVerse?> loadDailyVerse({DateTime? date}) async {
-    final diagnostics = await _databaseService.diagnostics();
-    final table = _findVerseTable(diagnostics.tables);
-    if (table == null) return null;
     final database = await _databaseService.open();
-    final bookColumn = _findColumn(table.columns, const ['book', 'book_name', 'bookname']);
-    final chapterColumn = _findColumn(table.columns, const ['chapter', 'chapter_number', 'chapternumber']);
-    final verseColumn = _findColumn(table.columns, const ['verse', 'verse_number', 'versenumber']);
-    final textColumn = _findColumn(table.columns, const ['text', 'verse_text', 'versetext', 'content']);
-    if (bookColumn == null || chapterColumn == null || verseColumn == null || textColumn == null) return null;
-    final count = Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM ${_quote(table.name)}')) ?? 0;
-    if (count == 0) return null;
-    final day = (date ?? DateTime.now()).difference(DateTime(1970)).inDays;
-    final rows = await database.rawQuery(
-      'SELECT ${_quote(bookColumn)}, ${_quote(chapterColumn)}, ${_quote(verseColumn)}, ${_quote(textColumn)} '
-      'FROM ${_quote(table.name)} ORDER BY ${_quote(bookColumn)}, ${_quote(chapterColumn)}, ${_quote(verseColumn)} LIMIT 1 OFFSET ${day.remainder(count)}',
-    );
-    if (rows.isEmpty) return null;
-    final row = rows.first;
-    return BibleVerse(
-      book: '${row[bookColumn]}',
-      chapter: int.tryParse('${row[chapterColumn]}') ?? 0,
-      verse: int.tryParse('${row[verseColumn]}') ?? 0,
-      text: '${row[textColumn]}',
-    );
+    try {
+      final count = Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM verse')) ?? 0;
+      if (count == 0) return null;
+      final day = (date ?? DateTime.now()).difference(DateTime(1970)).inDays;
+      final rows = await database.rawQuery(
+        'SELECT book_name, chapter_number, verse_number, text '
+        'FROM v_verse_reference ORDER BY book_name, chapter_number, verse_number LIMIT 1 OFFSET ?',
+        [day.remainder(count)],
+      );
+      if (rows.isEmpty) return null;
+      final row = rows.first;
+      return BibleVerse(
+        book: '${row['book_name']}',
+        chapter: int.tryParse('${row['chapter_number']}') ?? 0,
+        verse: int.tryParse('${row['verse_number']}') ?? 0,
+        text: '${row['text']}',
+      );
+    } catch (_) {
+      final diagnostics = await _databaseService.diagnostics();
+      final table = _findVerseTable(diagnostics.tables);
+      if (table == null) return null;
+      final bookColumn = _findColumn(table.columns, const ['book', 'book_name', 'bookname']);
+      final chapterColumn = _findColumn(table.columns, const ['chapter', 'chapter_number', 'chapternumber']);
+      final verseColumn = _findColumn(table.columns, const ['verse', 'verse_number', 'versenumber']);
+      final textColumn = _findColumn(table.columns, const ['text', 'verse_text', 'versetext', 'content']);
+      if (bookColumn == null || chapterColumn == null || verseColumn == null || textColumn == null) return null;
+      final count = Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM ${_quote(table.name)}')) ?? 0;
+      if (count == 0) return null;
+      final day = (date ?? DateTime.now()).difference(DateTime(1970)).inDays;
+      final rows = await database.rawQuery(
+        'SELECT ${_quote(bookColumn)}, ${_quote(chapterColumn)}, ${_quote(verseColumn)}, ${_quote(textColumn)} '
+        'FROM ${_quote(table.name)} ORDER BY ${_quote(bookColumn)}, ${_quote(chapterColumn)}, ${_quote(verseColumn)} LIMIT 1 OFFSET ${day.remainder(count)}',
+      );
+      if (rows.isEmpty) return null;
+      final row = rows.first;
+      return BibleVerse(
+        book: '${row[bookColumn]}',
+        chapter: int.tryParse('${row[chapterColumn]}') ?? 0,
+        verse: int.tryParse('${row[verseColumn]}') ?? 0,
+        text: '${row[textColumn]}',
+      );
+    }
   }
 
   Future<List<BibleLocation>> availableLocations() async {

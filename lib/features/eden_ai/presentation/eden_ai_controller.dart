@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../app/providers/eden_ai_providers.dart' as app_providers;
+import '../../../app/providers/user_data_providers.dart';
 import '../data/bible_context_retriever.dart';
 import '../data/eden_ai_conversation_repository.dart';
 import '../data/eden_ai_gateway.dart';
@@ -75,7 +76,7 @@ final edenAiChatProvider = StateNotifierProvider.autoDispose.family<EdenAiChatCo
     contextBuilder: ref.watch(app_providers.aiContextBuilderProvider),
     citationResolver: ref.watch(app_providers.bibleCitationResolverProvider),
     conversationRepository: ref.watch(app_providers.edenAiConversationRepositoryProvider),
-    studyRepository: ref.watch(app_providers.userStudyRepositoryProvider),
+    studyRepository: ref.watch(userStudyRepositoryProvider),
     contextLabel: arguments.contextLabel,
     initialConversationId: arguments.conversationId,
   );

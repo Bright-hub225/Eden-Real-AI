@@ -218,9 +218,22 @@ class _SignedInProfile extends StatelessWidget {
         _ProfileSection(
           title: 'Your Eden',
           children: [
-            _ActionTile(icon: Icons.menu_book_outlined, title: 'Bible study', subtitle: 'Return to your Scripture workspace', onTap: () => context.go('/bible')),
-            _ActionTile(icon: Icons.auto_awesome_outlined, title: 'Eden AI', subtitle: 'Explore Scripture with the Eden assistant', onTap: () => context.go('/eden-ai')),
             _ActionTile(
+              key: const ValueKey('profileBibleStudyTile'),
+              icon: Icons.menu_book_outlined,
+              title: 'Bible study',
+              subtitle: 'Return to your Scripture workspace',
+              onTap: () => context.go('/bible'),
+            ),
+            _ActionTile(
+              key: const ValueKey('profileEdenAiTile'),
+              icon: Icons.auto_awesome_outlined,
+              title: 'Eden AI',
+              subtitle: 'Explore Scripture with the Eden assistant',
+              onTap: () => context.go('/eden-ai'),
+            ),
+            _ActionTile(
+              key: const ValueKey('profileNotificationsTile'),
               icon: Icons.notifications_none_rounded,
               title: 'Notifications',
               subtitle: unreadNotifications == 0 ? 'You are all caught up' : '$unreadNotifications unread notification${unreadNotifications == 1 ? '' : 's'}',
@@ -233,7 +246,13 @@ class _SignedInProfile extends StatelessWidget {
         _ProfileSection(
           title: 'Preferences',
           children: [
-            _ActionTile(icon: Icons.tune_rounded, title: 'Settings', subtitle: 'Theme, Bible reading, and device preferences', onTap: () => context.go('/settings')),
+            _ActionTile(
+              key: const ValueKey('profileSettingsTile'),
+              icon: Icons.tune_rounded,
+              title: 'Settings',
+              subtitle: 'Theme, Bible reading, and device preferences',
+              onTap: () => context.go('/settings'),
+            ),
           ],
         ),
         const SizedBox(height: 16),
@@ -276,7 +295,7 @@ class _ProfileSection extends StatelessWidget {
           children: [
             Padding(
               padding: const EdgeInsets.only(left: 4, bottom: 8),
-              child: Text(title.toUpperCase(), style: Theme.of(context).textTheme.labelLarge?.copyWith(letterSpacing: 0.8, fontWeight: FontWeight.w800, color: Theme.of(context).colorScheme.primary)),
+              child: Text(title, style: Theme.of(context).textTheme.labelLarge?.copyWith(letterSpacing: 0.8, fontWeight: FontWeight.w800, color: Theme.of(context).colorScheme.primary)),
             ),
             Card(
               child: Column(children: [for (var index = 0; index < children.length; index++) ...[if (index > 0) const Divider(height: 1, indent: 64), children[index]]]),
@@ -305,7 +324,7 @@ class _InfoTile extends StatelessWidget {
 }
 
 class _ActionTile extends StatelessWidget {
-  const _ActionTile({required this.icon, required this.title, required this.subtitle, required this.onTap, this.trailing});
+  const _ActionTile({super.key, required this.icon, required this.title, required this.subtitle, required this.onTap, this.trailing});
 
   final IconData icon;
   final String title;
@@ -315,6 +334,7 @@ class _ActionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListTile(
+        key: key,
         leading: Icon(icon),
         title: Text(title),
         subtitle: Text(subtitle),

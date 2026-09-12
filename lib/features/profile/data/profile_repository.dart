@@ -12,7 +12,7 @@ class ProfileRepository {
     final user = _client.auth.currentUser;
     if (user == null) return null;
     try {
-      final row = await _client.from('profiles').select('id, display_name, avatar_url, role, account_status').eq('id', user.id).maybeSingle();
+      final row = await _client.from('profiles').select('id, full_name, avatar_url, role, is_active').eq('id', user.id).maybeSingle();
       if (row == null) return null;
       return _fromRow(row);
     } catch (error) {
@@ -26,7 +26,7 @@ class ProfileRepository {
     final normalizedName = Profile.normalizeDisplayName(displayName);
     if (normalizedName == null) throw const ProfileException(ProfileFailureKind.validation, 'Display name must be between 1 and 80 characters.');
     try {
-      final row = await _client.from('profiles').update({'display_name': normalizedName, 'updated_at': DateTime.now().toUtc().toIso8601String()}).eq('id', user.id).select('id, display_name, avatar_url, role, account_status').single();
+      final row = await _client.from('profiles').update({'full_name': normalizedName, 'updated_at': DateTime.now().toUtc().toIso8601String()}).eq('id', user.id).select('id, full_name, avatar_url, role, is_active').single();
       return _fromRow(row);
     } catch (error) {
       throw _failure(error);
@@ -35,14 +35,17 @@ class ProfileRepository {
 
   Profile _fromRow(Map<String, dynamic> row) {
     final id = row['id'];
-    final displayName = row['display_name'];
+    final fullName = row['full_name'];
     final avatarUrl = row['avatar_url'];
     final role = row['role'];
-    final accountStatus = row['account_status'];
-    if (id is! String || (displayName != null && displayName is! String) || (avatarUrl != null && avatarUrl is! String) || role is! String || accountStatus is! String) {
+    final isActive = row['is_active'];
+
+    if (id is! String || (fullName != null && fullName is! String) || (avatarUrl != null && avatarUrl is! String) || role is! String || isActive is! bool) {
       throw const ProfileException(ProfileFailureKind.malformedData, 'The profile response was not valid.');
     }
-    return Profile(id: id, displayName: displayName as String?, avatarUrl: avatarUrl as String?, role: role, accountStatus: accountStatus);
+
+    final accountStatus = isActive ? 'active' : 'inactive';
+    return Profile(id: id, displayName: fullName as String?, avatarUrl: avatarUrl as String?, role: role, accountStatus: accountStatus);
   }
 
   ProfileException _failure(Object error) {

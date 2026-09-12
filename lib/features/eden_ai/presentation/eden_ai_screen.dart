@@ -42,9 +42,10 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
     final chat = ref.watch(edenAiChatProvider(_arguments));
     final controller = ref.read(edenAiChatProvider(_arguments).notifier);
     final translations = ref.watch(edenAiTranslationsProvider);
-    final savedTranslation = ref.watch(edenAiTranslationPreferenceProvider).value;
-    if (chat.translation == null && translations.value?.isNotEmpty == true) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => controller.setTranslation(savedTranslation != null && translations.value!.contains(savedTranslation) ? savedTranslation : translations.value!.first));
+    final savedTranslation = ref.watch(edenAiTranslationPreferenceProvider).valueOrNull;
+    final availableTranslations = translations.valueOrNull ?? const <String>[];
+    if (chat.translation == null && availableTranslations.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => controller.setTranslation(savedTranslation != null && availableTranslations.contains(savedTranslation) ? savedTranslation : availableTranslations.first));
     }
     return Scaffold(
       appBar: AppBar(
@@ -95,7 +96,7 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
         ? const Padding(padding: EdgeInsets.all(24), child: Text('No saved conversations yet.'))
         : ListView(shrinkWrap: true, children: [for (final conversation in conversations) ListTile(
             leading: const Icon(Icons.forum_outlined), title: Text(conversation.title, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text(conversation.mode.name),
-            onTap: () { Navigator.pop(sheetContext); this.context.go(Uri(path: '/eden-ai', queryParameters: {'conversation': conversation.id}).toString()); },
+            onTap: () { Navigator.pop(sheetContext); context.go(Uri(path: '/eden-ai', queryParameters: {'conversation': conversation.id}).toString()); },
             trailing: PopupMenuButton<String>(onSelected: (action) async { if (action == 'rename') await _renameConversation(conversation); if (action == 'delete') await _deleteConversation(conversation); }, itemBuilder: (_) => const [PopupMenuItem(value: 'rename', child: Text('Rename')), PopupMenuItem(value: 'delete', child: Text('Delete'))]),
           )])));
   }
@@ -141,7 +142,7 @@ class _ModeSelector extends StatelessWidget {
   final ValueChanged<EdenAiMode> onChanged;
 
   @override
-  Widget build(BuildContext context) => Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 4), child: DropdownButtonFormField<EdenAiMode>(value: mode, decoration: const InputDecoration(labelText: 'Study mode', prefixIcon: Icon(Icons.tune_rounded)), items: [for (final item in EdenAiMode.values) DropdownMenuItem(value: item, child: Text(_modeLabel(item)))], onChanged: (value) { if (value != null) onChanged(value); }));
+  Widget build(BuildContext context) => Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 4), child: DropdownButtonFormField<EdenAiMode>(initialValue: mode, decoration: const InputDecoration(labelText: 'Study mode', prefixIcon: Icon(Icons.tune_rounded)), items: [for (final item in EdenAiMode.values) DropdownMenuItem(value: item, child: Text(_modeLabel(item)))], onChanged: (value) { if (value != null) onChanged(value); }));
 }
 
 class _ConversationList extends StatelessWidget {
@@ -165,7 +166,7 @@ class _MessageBubble extends StatelessWidget {
   const _MessageBubble({required this.message, required this.citations, required this.onCitationTap, this.onRetry});
 
   final EdenAiChatMessage message;
-  final List<String> citations;
+  final List<EdenAiCitation> citations;
   final ValueChanged<String> onCitationTap;
   final VoidCallback? onRetry;
 

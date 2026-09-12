@@ -19,17 +19,27 @@ class EdenDatabaseService {
     if (_database != null && _database!.isOpen) return _database!;
 
     final databasePath = await _resolveDatabasePath();
-    final data = await rootBundle.load(assetPath);
-    final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-    await File(databasePath).writeAsBytes(bytes, flush: true);
+    final databaseFile = File(databasePath);
+    if (!await databaseFile.exists()) {
+      final data = await rootBundle.load(assetPath);
+      final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      await databaseFile.writeAsBytes(bytes, flush: true);
+    }
 
     _database = await openDatabase(databasePath, readOnly: true);
     return _database!;
   }
 
+  Future<void> close() async {
+    await _database?.close();
+    _database = null;
+    _databasePath = null;
+  }
+
   Future<String> databasePath() => _resolveDatabasePath();
 
   Future<DatabaseDiagnostics> diagnostics() async {
+    final database = await open();
     final databasePath = await _resolveDatabasePath();
     final file = File(databasePath);
     final fileExists = await file.exists();
@@ -50,7 +60,6 @@ class EdenDatabaseService {
     }
 
     try {
-      final database = await open();
       final sizeBytes = await file.length();
       final objects = (await database.rawQuery(
       'SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name',

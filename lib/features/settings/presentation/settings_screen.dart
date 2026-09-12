@@ -44,6 +44,7 @@ class SettingsScreen extends ConsumerWidget {
       ),
       const _SectionTitle(title: 'Data'),
       ListTile(
+        key: const ValueKey('settingsResetTile'),
         leading: const Icon(Icons.restore_outlined),
         title: const Text('Reset settings'),
         subtitle: const Text('Restore the four Eden settings to their defaults.'),

@@ -18,12 +18,14 @@ void main() {
         child: const MaterialApp(home: Scaffold(body: SettingsScreen())),
       ),
     );
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(find.byType(RadioListTile<ThemeMode>), findsNWidgets(3));
     expect(find.widgetWithText(SwitchListTile, 'Show verse numbers'), findsOneWidget);
     expect(find.widgetWithText(SwitchListTile, 'Daily Scripture reminders'), findsOneWidget);
-    expect(find.text('Reset settings'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('settingsResetTile')), 300, scrollable: find.byType(Scrollable));
+    expect(find.byKey(const ValueKey('settingsResetTile')), findsOneWidget);
     expect(tester.widget<SwitchListTile>(find.widgetWithText(SwitchListTile, 'Show verse numbers')).value, isFalse);
     expect(tester.widget<SwitchListTile>(find.widgetWithText(SwitchListTile, 'Daily Scripture reminders')).value, isFalse);
     expect(tester.widget<SwitchListTile>(find.widgetWithText(SwitchListTile, 'Daily Scripture reminders')).onChanged, isNull);

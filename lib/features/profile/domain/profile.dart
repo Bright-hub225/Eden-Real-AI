@@ -11,12 +11,15 @@ class Profile {
 
   String get roleLabel => switch (role) {
         'admin' => 'Administrator',
+        'researcher' => 'Researcher',
+        'customer' => 'Eden customer',
         'user' => 'Eden user',
         _ => 'Role unavailable',
       };
 
   String get accountStatusLabel => switch (accountStatus) {
         'active' => 'Active account',
+        'inactive' => 'Inactive account',
         'suspended' => 'Suspended account',
         'disabled' => 'Disabled account',
         _ => 'Account status unavailable',

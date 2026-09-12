@@ -13,6 +13,29 @@
 			],
 			"isBackground": false,
 			"problemMatcher": []
+		},
+		{
+			"label": "Verify Bible repository test",
+			"type": "shell",
+			"command": "flutter",
+			"args": [
+				"test",
+				"test/unit/bible_repository_test.dart",
+				"--reporter",
+				"expanded"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run flutter analyze",
+			"type": "shell",
+			"command": "C:\\flutter\\flutter_windows_3.41.9-stable\\flutter\\bin\\flutter.bat",
+			"args": [
+				"analyze"
+			],
+			"isBackground": false
 		}
 	]
 }

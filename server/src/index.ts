@@ -193,7 +193,7 @@ async function safeRecordFailure(persistence: GatewayPersistence, userId: string
 
 async function safeCompleteResearch(persistence: GatewayPersistence, userId: string, sessionId: string | null): Promise<void> {
   try {
-    await persistence.completeResearch(userId, sessionId, 'failed');
+    await persistence.completeResearch(userId, sessionId, 'archived');
   } catch {
     // The stream is already failing; do not replace its safe error response.
   }

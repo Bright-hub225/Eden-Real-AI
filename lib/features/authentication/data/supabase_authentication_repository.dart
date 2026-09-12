@@ -25,7 +25,7 @@ class SupabaseAuthenticationRepository implements AuthenticationRepository {
 
   @override
   Future<AuthUser?> register({required String email, required String password, String? displayName}) async {
-    final response = await _client.auth.signUp(email: email, password: password, data: {'display_name': displayName});
+    final response = await _client.auth.signUp(email: email, password: password, data: {'full_name': displayName});
     return _mapUser(response.user);
   }
 
@@ -37,6 +37,6 @@ class SupabaseAuthenticationRepository implements AuthenticationRepository {
   AuthUser? _mapUser(supabase.User? user) {
     if (user == null) return null;
     final metadata = user.userMetadata;
-    return AuthUser(id: user.id, email: user.email ?? '', displayName: metadata?['display_name'] as String?);
+    return AuthUser(id: user.id, email: user.email ?? '', displayName: metadata?['full_name'] as String? ?? metadata?['display_name'] as String?);
   }
 }

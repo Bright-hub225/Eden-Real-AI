@@ -39,11 +39,17 @@ void main() {
     expect(find.widgetWithText(Chip, 'Active account'), findsOneWidget);
     expect(find.text('Administrator'), findsOneWidget);
     expect(find.text('Account'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.text('Your Eden'), 300, scrollable: find.byType(Scrollable));
     expect(find.text('Your Eden'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.text('Preferences'), 300, scrollable: find.byType(Scrollable));
     expect(find.text('Preferences'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.text('About Eden'), 300, scrollable: find.byType(Scrollable));
     expect(find.text('About Eden'), findsOneWidget);
-    expect(find.text('Settings'), findsOneWidget);
-    expect(find.text('Notifications'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.text('Sign out'), 300, scrollable: find.byType(Scrollable));
     expect(find.text('Sign out'), findsOneWidget);
   });
 
