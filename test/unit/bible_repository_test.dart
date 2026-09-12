@@ -4,6 +4,7 @@ import 'package:eden_bible/core/database/eden_database_service.dart';
 import 'package:eden_bible/features/bible/data/bible_repository.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -14,7 +15,7 @@ void main() {
   late Directory tempDirectory;
   late EdenDatabaseService databaseService;
 
-  setUpAll(() {
+  setUpAll(() async {
     tempDirectory = Directory.systemTemp.createTempSync('eden_bible_test_');
     databaseService = EdenDatabaseService();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -24,6 +25,14 @@ void main() {
         return null;
       },
     );
+    final source = File('assets/database/EDEN_BIBLE_FINAL_RESEARCH_1.0.db').absolute;
+    final linkedPath = path.join(tempDirectory.path, EdenDatabaseService.fileName);
+    final result = Platform.isWindows
+      ? await Process.run('powershell.exe', ['-NoProfile', '-Command', 'New-Item -ItemType HardLink -Path "$linkedPath" -Target "${source.path}"'])
+        : await Process.run('ln', [source.path, linkedPath]);
+    if (result.exitCode != 0) {
+      throw StateError('Unable to link the bundled Bible database: ${result.stderr}');
+    }
   });
 
   tearDownAll(() async {

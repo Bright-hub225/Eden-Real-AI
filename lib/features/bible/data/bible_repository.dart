@@ -16,10 +16,15 @@ class BibleRepository {
       final count = Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM verse')) ?? 0;
       if (count == 0) return null;
       final day = (date ?? DateTime.now()).difference(DateTime(1970)).inDays;
+      final verseIds = await database.rawQuery(
+        'SELECT verse_id FROM verse ORDER BY verse_id LIMIT 1 OFFSET ?',
+        [day.remainder(count)],
+      );
+      if (verseIds.isEmpty) return null;
       final rows = await database.rawQuery(
         'SELECT book_name, chapter_number, verse_number, text '
-        'FROM v_verse_reference ORDER BY book_name, chapter_number, verse_number LIMIT 1 OFFSET ?',
-        [day.remainder(count)],
+        'FROM v_verse_reference WHERE verse_id = ? AND translation_id = 1 LIMIT 1',
+        [verseIds.first['verse_id']],
       );
       if (rows.isEmpty) return null;
       final row = rows.first;
