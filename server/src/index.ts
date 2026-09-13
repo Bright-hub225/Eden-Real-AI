@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { AuthenticationError, verifySupabaseToken } from './auth.js';
 import type { GatewayConfig } from './config.js';
-import { ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
+import { ProviderEmptyResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
 import { AccessDeniedError, createRequestId, SupabasePersistenceError, type GatewayPersistence, type UsageRecord } from './persistence.js';
 
@@ -12,10 +12,12 @@ const REQUESTS_PER_MINUTE_LIMIT = 20;
 export type GatewayDependencies = {
   persistence: GatewayPersistence;
   provider?: typeof streamProviderAnswer;
+  authenticate?: typeof verifySupabaseToken;
 };
 
 export function createGatewayServer(config: GatewayConfig, dependencies: GatewayDependencies) {
   const provider = dependencies.provider ?? streamProviderAnswer;
+  const authenticate = dependencies.authenticate ?? verifySupabaseToken;
   const limiter = new InMemoryRateLimiter();
   return createServer(async (request, response) => {
     setCors(response, config.edenAllowedOrigin);
@@ -34,7 +36,7 @@ export function createGatewayServer(config: GatewayConfig, dependencies: Gateway
     let acquired = false;
 
     try {
-      const user = await verifySupabaseToken(request.headers.authorization ?? null, config);
+      const user = await authenticate(request.headers.authorization ?? null, config);
       userId = user.id;
       if (!limiter.acquire(userId)) throw new RateLimitError();
       acquired = true;
@@ -77,6 +79,10 @@ export function createGatewayServer(config: GatewayConfig, dependencies: Gateway
           inputTokens = event.inputTokens;
           outputTokens = event.outputTokens;
         }
+      }
+
+      if (answer.trim().length === 0) {
+        throw new ProviderEmptyResponseError(config.openAiBaseUrl, config.openAiModel, config.openAiApiKey.trim().length > 0);
       }
 
       if (conversationId) {

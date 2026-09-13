@@ -37,6 +37,21 @@ export class ProviderRequestError extends Error {
   }
 }
 
+export class ProviderEmptyResponseError extends Error {
+  readonly provider = 'openai-compatible';
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly hasApiKey: boolean;
+
+  constructor(baseUrl: string, model: string, hasApiKey: boolean) {
+    super('AI provider returned an empty response');
+    this.name = 'ProviderEmptyResponseError';
+    this.baseUrl = baseUrl;
+    this.model = model;
+    this.hasApiKey = hasApiKey;
+  }
+}
+
 export async function streamProviderAnswer(
   messages: ChatMessage[],
   config: ProviderConfig,
@@ -131,7 +146,14 @@ export async function streamProviderAnswer(
     );
   }
 
-  return parseOpenAiStream(response.body);
+  return (async function* (): AsyncIterable<ProviderStreamEvent> {
+    let sawToken = false;
+    for await (const event of parseOpenAiStream(response.body!)) {
+      if (event.type === 'token') sawToken = true;
+      yield event;
+    }
+    if (!sawToken) throw new ProviderEmptyResponseError(baseUrl, model, hasApiKey);
+  })();
 }
 
 export async function* parseOpenAiStream(body: ReadableStream<Uint8Array>): AsyncIterable<ProviderStreamEvent> {

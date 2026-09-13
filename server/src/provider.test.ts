@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   parseOpenAiStream,
+  ProviderEmptyResponseError,
   ProviderRequestError,
   streamProviderAnswer,
 } from './provider.js';
@@ -59,6 +60,28 @@ describe('OpenAI-compatible stream parser', () => {
     await expect(collectEvents(['data: {not-json}\n\n'])).rejects.toThrow('AI provider returned malformed stream data');
   });
 
+  it('raises a controlled error when the provider stream contains no token text', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(
+        'data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":0}}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ),
+    );
+
+    const tokens = await streamProviderAnswer(
+      [{ role: 'user', content: 'Say hello.' }],
+      {
+        apiKey: 'test-api-key',
+        model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+        baseUrl: 'https://openrouter.ai/api/v1',
+      },
+      new AbortController().signal,
+    );
+
+    await expect(collectProviderEvents(tokens)).rejects.toBeInstanceOf(ProviderEmptyResponseError);
+  });
+
   it('raises a controlled error for provider error payloads', async () => {
     await expect(collectEvents(['data: {"error":{"message":"rate limited"}}\n\n'])).rejects.toThrow('AI provider returned a stream error: rate limited');
   });
@@ -108,4 +131,10 @@ async function collectEvents(chunks: string[]) {
   const events = [];
   for await (const event of parseOpenAiStream(body)) events.push(event);
   return events;
+}
+
+async function collectProviderEvents(events: AsyncIterable<unknown>) {
+  const collected = [];
+  for await (const event of events) collected.push(event);
+  return collected;
 }

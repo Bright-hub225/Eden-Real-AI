@@ -2,6 +2,18 @@ import { describe, expect, it } from 'vitest';
 import { buildProviderMessages, parseEdenRequest } from './request.js';
 
 describe('Eden request contract', () => {
+  it.each([
+    ['ask', 'Answer; Scripture; Brief explanation.'],
+    ['study', 'Summary; Observation; Biblical Meaning; Key Scriptures; Application.'],
+    ['research', 'Research Question; Relevant Scriptures; Findings; Interpretation; Supporting Evidence; Uncertainty / Limitations.'],
+    ['compare', 'Topic A; Topic B; Similarities; Differences; Relevant Scriptures; Conclusion.'],
+    ['wordStudy', 'Word or phrase; Available evidence; Scripture context; Limitations. State clearly when original-language data is unavailable.'],
+    ['deepStudy', 'Overview; Context; Observation; Interpretation; Cross-Connections; Important Scriptures; Practical Application; Uncertainty.'],
+  ])('uses the mode-specific provider contract for %s', (mode, expected) => {
+    const request = parseEdenRequest({ mode, question: `Test ${mode}` });
+    expect(buildProviderMessages(request)[0].content).toContain(expected);
+  });
+
   it('validates and turns Bible context into provider messages', () => {
     const request = parseEdenRequest({ mode: 'study', question: 'What does this mean?', context: [{ sourceType: 'scripture', label: 'John 3:16', content: 'For God so loved the world...' }] });
     expect(buildProviderMessages(request)[0].content).toContain('John 3:16');
