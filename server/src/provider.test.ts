@@ -55,12 +55,34 @@ describe('OpenAI-compatible stream parser', () => {
     ]);
   });
 
+  it('extracts text from compatible text and message content fields', async () => {
+    const events = await collectEvents([
+      'data: {"choices":[{"delta":{"text":"first"}}]}\n\n',
+      'data: {"choices":[{"message":{"content":" second"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":[{"type":"text","text":" third"}]}}]}\n\ndata: [DONE]\n\n',
+    ]);
+
+    expect(events).toEqual([
+      { type: 'token', text: 'first' },
+      { type: 'token', text: ' second' },
+      { type: 'token', text: ' third' },
+    ]);
+  });
+
   it('raises a controlled error for invalid JSON data', async () => {
     await expect(collectEvents(['data: {not-json}\n\n'])).rejects.toThrow('AI provider returned malformed stream data');
   });
 
   it('raises a controlled error for provider error payloads', async () => {
     await expect(collectEvents(['data: {"error":{"message":"rate limited"}}\n\n'])).rejects.toThrow('AI provider returned a stream error: rate limited');
+  });
+
+  it('rejects a stream that contains no generated text instead of completing', async () => {
+    await expect(collectEvents([
+      'data: {"choices":[]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0}}\n\n',
+      'data: [DONE]\n\n',
+    ])).rejects.toThrow('AI provider returned no generated text');
   });
 
   it('preserves provider error metadata for server-side diagnostics', async () => {

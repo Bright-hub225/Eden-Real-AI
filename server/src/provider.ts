@@ -3,6 +3,13 @@ export type ProviderStreamEvent =
   | { type: 'token'; text: string }
   | { type: 'usage'; inputTokens: number | null; outputTokens: number | null };
 
+export class ProviderEmptyResponseError extends Error {
+  constructor() {
+    super('AI provider returned no generated text');
+    this.name = 'ProviderEmptyResponseError';
+  }
+}
+
 type ProviderConfig = { apiKey: string; model: string; baseUrl: string };
 export const PROVIDER_TIMEOUT_MS = 120000;
 
@@ -138,16 +145,26 @@ export async function* parseOpenAiStream(body: ReadableStream<Uint8Array>): Asyn
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let emittedToken = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true }).replaceAll('\r\n', '\n');
-      yield* parseCompleteOpenAiEvents(buffer);
+      for (const event of parseCompleteOpenAiEvents(buffer)) {
+        if (event.type === 'token') emittedToken = true;
+        yield event;
+      }
       buffer = getIncompleteOpenAiEvent(buffer);
     }
     buffer += decoder.decode().replaceAll('\r\n', '\n');
-    if (buffer.trim()) yield* parseOpenAiEvent(buffer);
+    if (buffer.trim()) {
+      for (const event of parseOpenAiEvent(buffer)) {
+        if (event.type === 'token') emittedToken = true;
+        yield event;
+      }
+    }
+    if (!emittedToken) throw new ProviderEmptyResponseError();
   } finally {
     reader.releaseLock();
   }
@@ -195,10 +212,11 @@ function* parseOpenAiEvent(event: string): Iterable<ProviderStreamEvent> {
   const delta = firstChoice && typeof firstChoice === 'object' && !Array.isArray(firstChoice)
     ? (firstChoice as Record<string, unknown>).delta
     : undefined;
-  const text = delta && typeof delta === 'object' && !Array.isArray(delta)
-    ? (delta as Record<string, unknown>).content
+  const message = firstChoice && typeof firstChoice === 'object' && !Array.isArray(firstChoice)
+    ? (firstChoice as Record<string, unknown>).message
     : undefined;
-  if (typeof text === 'string' && text.length > 0) yield { type: 'token', text };
+  const text = extractText(delta) ?? extractText(firstChoice) ?? extractText(message);
+  if (text) yield { type: 'token', text };
 
   const usage = record.usage;
   if (usage && typeof usage === 'object' && !Array.isArray(usage)) yield {
@@ -206,6 +224,22 @@ function* parseOpenAiEvent(event: string): Iterable<ProviderStreamEvent> {
     inputTokens: typeof (usage as Record<string, unknown>).prompt_tokens === 'number' ? (usage as Record<string, unknown>).prompt_tokens as number : null,
     outputTokens: typeof (usage as Record<string, unknown>).completion_tokens === 'number' ? (usage as Record<string, unknown>).completion_tokens as number : null,
   };
+}
+
+function extractText(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  for (const field of ['content', 'text']) {
+    const candidate = record[field];
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate;
+    if (Array.isArray(candidate)) {
+      const text = candidate
+        .map((part) => part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string' ? (part as Record<string, unknown>).text : '')
+        .join('');
+      if (text.length > 0) return text;
+    }
+  }
+  return null;
 }
 
 function describeProviderError(error: unknown): string {
