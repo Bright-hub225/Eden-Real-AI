@@ -1,9 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGatewayServer } from './index.js';
 import type { GatewayConfig } from './config.js';
 import type { GatewayPersistence } from './persistence.js';
-import type { ProviderStreamEvent } from './provider.js';
-import type { EdenRequest } from './request.js';
+import { parseOpenAiStream, type ProviderStreamEvent } from './provider.js';
 
 const modes = [
   ['ask', 'Answer; Scripture; Brief explanation.'],
@@ -28,6 +27,7 @@ describe('Eden gateway mode streaming', () => {
   let server: ReturnType<typeof createGatewayServer> | undefined;
 
   afterEach(async () => {
+    vi.unstubAllGlobals();
     if (!server) return;
     await new Promise<void>((resolve, reject) => server?.close((error) => error ? reject(error) : resolve()));
     server = undefined;
@@ -35,14 +35,20 @@ describe('Eden gateway mode streaming', () => {
 
   it.each(modes)('%s emits provider tokens through the common gateway pipeline', async (mode, contract) => {
     const capturedMessages: Array<{ role: string; content: string }> = [];
+    const realFetch = globalThis.fetch;
     const persistence = createPersistence();
+    vi.stubGlobal('fetch', async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (String(input).startsWith('http://127.0.0.1:')) return realFetch(input, init);
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+      capturedMessages.push(...body.messages);
+      return new Response(providerStream(mode), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
     server = createGatewayServer(config, {
       persistence,
       authenticate: async () => ({ id: 'user-1', claims: {} }),
-      provider: async (messages) => {
-        capturedMessages.push(...messages);
-        return providerEvents(mode);
-      },
     });
 
     await listen(server);
@@ -54,17 +60,15 @@ describe('Eden gateway mode streaming', () => {
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
     expect(response.status).toBe(200);
-    expect(events.map((event) => event.type)).toEqual([
-      'started',
-      'research_step',
-      'research_step',
-      'research_step',
-      'conversation',
-      'token',
-      'research_step',
-      'completed',
-    ]);
-    expect(events.find((event) => event.type === 'token')).toEqual({ type: 'token', text: `response for ${mode}` });
+    const eventTypes = events.map((event) => event.type);
+    const firstTokenIndex = eventTypes.indexOf('token');
+    const generationCompletedIndex = events.findIndex((event) => event.type === 'research_step' && event.step === 'generation_completed');
+    expect(eventTypes.slice(0, 5)).toEqual(['started', 'research_step', 'research_step', 'research_step', 'conversation']);
+    expect(firstTokenIndex).toBeGreaterThanOrEqual(0);
+    expect(firstTokenIndex).toBeLessThan(generationCompletedIndex);
+    expect(eventTypes.at(-2)).toBe('research_step');
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+    expect(events.filter((event) => event.type === 'token').map((event) => event.text).join('')).toBe(`response for ${mode}`);
     expect(capturedMessages[0]?.content).toContain(contract);
   });
 
@@ -102,13 +106,26 @@ function createPersistence(): GatewayPersistence {
   };
 }
 
-async function* providerEvents(mode: string): AsyncIterable<ProviderStreamEvent> {
-  yield { type: 'token', text: `response for ${mode}` };
-  yield { type: 'usage', inputTokens: 10, outputTokens: 3 };
+function providerStream(mode: string): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      const encoder = new TextEncoder();
+      controller.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":"response"}}]}\n\n`));
+      controller.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":" for ${mode}"}}]}\n\n`));
+      controller.enqueue(encoder.encode('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n'));
+      controller.close();
+    },
+  });
 }
 
 async function* emptyProviderEvents(): AsyncIterable<ProviderStreamEvent> {
-  yield { type: 'usage', inputTokens: 10, outputTokens: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":0}}\n\ndata: [DONE]\n\n'));
+      controller.close();
+    },
+  });
+  yield* parseOpenAiStream(body);
 }
 
 function listen(server: ReturnType<typeof createGatewayServer>): Promise<void> {

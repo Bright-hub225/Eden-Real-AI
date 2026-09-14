@@ -33,6 +33,7 @@ export function createGatewayServer(config: GatewayConfig, dependencies: Gateway
     let researchSessionId: string | null = null;
     let inputTokens: number | null = null;
     let outputTokens: number | null = null;
+    let tokenCount = 0;
     let acquired = false;
 
     try {
@@ -73,6 +74,7 @@ export function createGatewayServer(config: GatewayConfig, dependencies: Gateway
       if (conversationId) writeEvent(response, { type: 'conversation', id: conversationId });
       for await (const event of tokens) {
         if (event.type === 'token') {
+          tokenCount += 1;
           answer += event.text;
           writeEvent(response, { type: 'token', text: event.text });
         } else {
@@ -94,7 +96,7 @@ export function createGatewayServer(config: GatewayConfig, dependencies: Gateway
       await emitResearch(response, dependencies.persistence, userId, researchSessionId, 'generation_completed');
       await dependencies.persistence.completeResearch(userId, researchSessionId, 'completed');
       await recordUsage(dependencies.persistence, { userId, requestId, conversationId, model: config.openAiModel, provider: 'openai-compatible', status: 'completed', latencyMs: Date.now() - startedAt, inputTokens, outputTokens });
-      console.info(JSON.stringify({ requestId, userId, status: 'completed', latencyMs: Date.now() - startedAt }));
+      console.info(JSON.stringify({ requestId, userId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt }));
       writeEvent(response, { type: 'completed' });
       response.end();
     } catch (error) {

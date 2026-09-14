@@ -56,6 +56,21 @@ describe('OpenAI-compatible stream parser', () => {
     ]);
   });
 
+  it('extracts delta text, message content, and structured content parts', async () => {
+    const events = await collectEvents([
+      'data: {"choices":[{"delta":{"text":"delta text"}}]}\n\n',
+      'data: {"choices":[{"message":{"content":"message content"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":[{"type":"text","text":"structured "},{"type":"text","text":"parts"}]}}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+
+    expect(events).toEqual([
+      { type: 'token', text: 'delta text' },
+      { type: 'token', text: 'message content' },
+      { type: 'token', text: 'structured parts' },
+    ]);
+  });
+
   it('raises a controlled error for invalid JSON data', async () => {
     await expect(collectEvents(['data: {not-json}\n\n'])).rejects.toThrow('AI provider returned malformed stream data');
   });

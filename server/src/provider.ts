@@ -214,13 +214,17 @@ function* parseOpenAiEvent(event: string): Iterable<ProviderStreamEvent> {
 
   const choices = Array.isArray(record.choices) ? record.choices : [];
   const firstChoice = choices[0];
-  const delta = firstChoice && typeof firstChoice === 'object' && !Array.isArray(firstChoice)
-    ? (firstChoice as Record<string, unknown>).delta
+  const choice = firstChoice && typeof firstChoice === 'object' && !Array.isArray(firstChoice)
+    ? firstChoice as Record<string, unknown>
     : undefined;
-  const text = delta && typeof delta === 'object' && !Array.isArray(delta)
-    ? (delta as Record<string, unknown>).content
+  const delta = choice?.delta && typeof choice.delta === 'object' && !Array.isArray(choice.delta)
+    ? choice.delta as Record<string, unknown>
     : undefined;
-  if (typeof text === 'string' && text.length > 0) yield { type: 'token', text };
+  const message = choice?.message && typeof choice.message === 'object' && !Array.isArray(choice.message)
+    ? choice.message as Record<string, unknown>
+    : undefined;
+  const text = extractProviderText(delta?.content ?? delta?.text ?? message?.content ?? message?.text);
+  if (text) yield { type: 'token', text };
 
   const usage = record.usage;
   if (usage && typeof usage === 'object' && !Array.isArray(usage)) yield {
@@ -228,6 +232,20 @@ function* parseOpenAiEvent(event: string): Iterable<ProviderStreamEvent> {
     inputTokens: typeof (usage as Record<string, unknown>).prompt_tokens === 'number' ? (usage as Record<string, unknown>).prompt_tokens as number : null,
     outputTokens: typeof (usage as Record<string, unknown>).completion_tokens === 'number' ? (usage as Record<string, unknown>).completion_tokens as number : null,
   };
+}
+
+function extractProviderText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+
+  return value
+    .map((part) => {
+      if (typeof part === 'string') return part;
+      if (!part || typeof part !== 'object' || Array.isArray(part)) return '';
+      const record = part as Record<string, unknown>;
+      return extractProviderText(record.text ?? record.content);
+    })
+    .join('');
 }
 
 function describeProviderError(error: unknown): string {
