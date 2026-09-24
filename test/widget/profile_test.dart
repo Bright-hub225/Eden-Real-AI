@@ -5,6 +5,7 @@ import 'package:eden_bible/features/authentication/domain/auth_user.dart';
 import 'package:eden_bible/features/authentication/domain/authentication_state.dart';
 import 'package:eden_bible/features/profile/domain/profile.dart';
 import 'package:eden_bible/features/profile/presentation/profile_screen.dart';
+import 'package:eden_bible/features/study/data/user_study_repository.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -29,6 +30,7 @@ void main() {
         overrides: [
           authenticationStateProvider.overrideWith((ref) => _AuthenticatedController()),
           profileProvider.overrideWith(_ProfileController.new),
+          profileStudySummaryProvider.overrideWith((ref) => Future.value(const UserStudySummary(progress: null, bookmarkCount: 0, highlightCount: 0, noteCount: 0))),
         ],
         child: const MaterialApp(home: Scaffold(body: ProfileScreen())),
       ),
@@ -59,6 +61,7 @@ void main() {
         overrides: [
           authenticationStateProvider.overrideWith((ref) => _AuthenticatedController()),
           profileProvider.overrideWith(_HttpAvatarProfileController.new),
+          profileStudySummaryProvider.overrideWith((ref) => Future.value(const UserStudySummary(progress: null, bookmarkCount: 0, highlightCount: 0, noteCount: 0))),
         ],
         child: const MaterialApp(home: Scaffold(body: ProfileScreen())),
       ),

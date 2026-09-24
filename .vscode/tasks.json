@@ -36,6 +36,53 @@
 				"analyze"
 			],
 			"isBackground": false
+		},
+		{
+			"label": "Run full Flutter test suite",
+			"type": "shell",
+			"command": "C:\\flutter\\flutter_windows_3.41.9-stable\\flutter\\bin\\flutter.bat",
+			"args": [
+				"test"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run full Flutter test suite",
+			"type": "shell",
+			"command": "C:\\flutter\\flutter_windows_3.41.9-stable\\flutter\\bin\\flutter.bat",
+			"args": [
+				"test"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run full Flutter test suite",
+			"type": "shell",
+			"command": "C:\\flutter\\flutter_windows_3.41.9-stable\\flutter\\bin\\flutter.bat",
+			"args": [
+				"test"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run home widget test only",
+			"type": "shell",
+			"command": "C:\\flutter\\flutter_windows_3.41.9-stable\\flutter\\bin\\flutter.bat",
+			"args": [
+				"test",
+				"test/widget/home_test.dart",
+				"--reporter",
+				"expanded"
+			],
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
 		}
 	]
 }

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createGatewayServer } from './index.js';
 import type { GatewayConfig } from './config.js';
 import type { GatewayPersistence } from './persistence.js';
@@ -27,7 +27,6 @@ describe('Eden gateway mode streaming', () => {
   let server: ReturnType<typeof createGatewayServer> | undefined;
 
   afterEach(async () => {
-    vi.unstubAllGlobals();
     if (!server) return;
     await new Promise<void>((resolve, reject) => server?.close((error) => error ? reject(error) : resolve()));
     server = undefined;
@@ -35,20 +34,14 @@ describe('Eden gateway mode streaming', () => {
 
   it.each(modes)('%s emits provider tokens through the common gateway pipeline', async (mode, contract) => {
     const capturedMessages: Array<{ role: string; content: string }> = [];
-    const realFetch = globalThis.fetch;
     const persistence = createPersistence();
-    vi.stubGlobal('fetch', async (input: URL | RequestInfo, init?: RequestInit) => {
-      if (String(input).startsWith('http://127.0.0.1:')) return realFetch(input, init);
-      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
-      capturedMessages.push(...body.messages);
-      return new Response(providerStream(mode), {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      });
-    });
     server = createGatewayServer(config, {
       persistence,
       authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        capturedMessages.push(...messages);
+        return providerEvents(mode);
+      },
     });
 
     await listen(server);
@@ -106,8 +99,8 @@ function createPersistence(): GatewayPersistence {
   };
 }
 
-function providerStream(mode: string): ReadableStream<Uint8Array> {
-  return new ReadableStream<Uint8Array>({
+async function* providerEvents(mode: string): AsyncIterable<ProviderStreamEvent> {
+  const body = new ReadableStream<Uint8Array>({
     start(controller) {
       const encoder = new TextEncoder();
       controller.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":"response"}}]}\n\n`));
@@ -116,6 +109,7 @@ function providerStream(mode: string): ReadableStream<Uint8Array> {
       controller.close();
     },
   });
+  yield* parseOpenAiStream(body);
 }
 
 async function* emptyProviderEvents(): AsyncIterable<ProviderStreamEvent> {

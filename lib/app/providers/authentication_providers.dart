@@ -37,7 +37,7 @@ class AuthenticationStateController extends StateNotifier<AuthenticationState> {
       final user = await _repository.signIn(email: email, password: password);
       state = user == null ? const AuthenticationState.unauthenticated() : AuthenticationState(status: AuthenticationStatus.authenticated, user: user);
     } catch (error) {
-      state = AuthenticationState(status: AuthenticationStatus.error, message: '$error');
+      state = AuthenticationState(status: AuthenticationStatus.error, message: _friendlyError(error));
     }
   }
 
@@ -47,9 +47,13 @@ class AuthenticationStateController extends StateNotifier<AuthenticationState> {
       final user = await _repository.register(email: email, password: password, displayName: displayName);
       state = user == null ? const AuthenticationState.unauthenticated() : AuthenticationState(status: AuthenticationStatus.authenticated, user: user);
     } catch (error) {
-      state = AuthenticationState(status: AuthenticationStatus.error, message: '$error');
+      state = AuthenticationState(status: AuthenticationStatus.error, message: _friendlyError(error));
     }
   }
+
+  Future<void> updateEmail(String email) => _repository.updateEmail(email);
+
+  Future<void> updatePassword(String password) => _repository.updatePassword(password);
 
   Future<void> signOut() async {
     await _repository.signOut();
@@ -58,6 +62,12 @@ class AuthenticationStateController extends StateNotifier<AuthenticationState> {
 
   void markSessionExpired() {
     if (state.status == AuthenticationStatus.authenticated) state = const AuthenticationState.unauthenticated();
+  }
+
+  String _friendlyError(Object error) {
+    final message = error.toString();
+    if (message.contains('network') || message.contains('Failed host lookup')) return 'Network access is required to continue.';
+    return message.replaceFirst('Exception: ', '').replaceFirst('AuthException: ', '').replaceFirst('StateError: ', '').trim();
   }
 
   @override

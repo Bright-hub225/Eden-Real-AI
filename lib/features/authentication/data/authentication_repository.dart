@@ -7,6 +7,10 @@ abstract interface class AuthenticationRepository {
 
   Future<AuthUser?> register({required String email, required String password, String? displayName});
 
+  Future<void> updateEmail(String email);
+
+  Future<void> updatePassword(String password);
+
   Future<void> signOut();
 }
 
@@ -19,6 +23,12 @@ class UnconfiguredAuthenticationRepository implements AuthenticationRepository {
 
   @override
   Future<AuthUser?> register({required String email, required String password, String? displayName}) => _unavailable();
+
+  @override
+  Future<void> updateEmail(String email) => _unavailable();
+
+  @override
+  Future<void> updatePassword(String password) => _unavailable();
 
   @override
   Future<void> signOut() async {}

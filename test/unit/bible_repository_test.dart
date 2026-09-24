@@ -1,10 +1,10 @@
 import 'dart:io';
 
 import 'package:eden_bible/core/database/eden_database_service.dart';
+import 'package:eden_bible/core/database/database_models.dart';
 import 'package:eden_bible/features/bible/data/bible_repository.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:path/path.dart' as path;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 void main() {
@@ -25,14 +25,17 @@ void main() {
         return null;
       },
     );
-    final source = File('assets/database/EDEN_BIBLE_FINAL_RESEARCH_1.0.db').absolute;
-    final linkedPath = path.join(tempDirectory.path, EdenDatabaseService.fileName);
-    final result = Platform.isWindows
-      ? await Process.run('powershell.exe', ['-NoProfile', '-Command', 'New-Item -ItemType HardLink -Path "$linkedPath" -Target "${source.path}"'])
-        : await Process.run('ln', [source.path, linkedPath]);
-    if (result.exitCode != 0) {
-      throw StateError('Unable to link the bundled Bible database: ${result.stderr}');
+
+    final databasePath = await databaseService.databasePath();
+    final databaseFile = File(databasePath);
+    if (!await databaseFile.exists()) {
+      final data = await rootBundle.load(EdenDatabaseService.assetPath);
+      final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      await databaseFile.parent.create(recursive: true);
+      await databaseFile.writeAsBytes(bytes, flush: true);
     }
+
+    await databaseService.open();
   });
 
   tearDownAll(() async {
@@ -44,6 +47,17 @@ void main() {
     if (await tempDirectory.exists()) {
       await tempDirectory.delete(recursive: true);
     }
+  });
+
+  test('lifts unsupported fts tables out of table introspection without disabling Bible features', () {
+    final databaseObject = const DatabaseObject(
+      type: 'table',
+      name: 'bible_fts',
+      tableName: 'bible_fts',
+      sql: 'CREATE VIRTUAL TABLE bible_fts USING fts5(book_name, text)',
+    );
+
+    expect(EdenDatabaseService.shouldSkipTableInspection(databaseObject), isTrue);
   });
 
   test('loadDailyVerse resolves a verse from the bundled Bible view', () async {

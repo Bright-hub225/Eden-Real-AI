@@ -11,6 +11,7 @@ import 'database_models.dart';
 class EdenDatabaseService {
   static const assetPath = AppConfig.databaseAsset;
   static const fileName = 'eden_bible_research_1.0.db';
+  static Future<void>? _copyInFlight;
 
   Database? _database;
   String? _databasePath;
@@ -19,12 +20,7 @@ class EdenDatabaseService {
     if (_database != null && _database!.isOpen) return _database!;
 
     final databasePath = await _resolveDatabasePath();
-    final databaseFile = File(databasePath);
-    if (!await databaseFile.exists()) {
-      final data = await rootBundle.load(assetPath);
-      final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-      await databaseFile.writeAsBytes(bytes, flush: true);
-    }
+    await _ensureDatabaseAssetCopied(databasePath);
 
     _database = await openDatabase(databasePath, readOnly: true);
     return _database!;
@@ -72,10 +68,15 @@ class EdenDatabaseService {
 
       final tables = <DatabaseTableInfo>[];
       for (final object in objects.where((item) => (item.type == 'table' || item.type == 'view') && !item.name.startsWith('sqlite_'))) {
-        final columns = (await database.rawQuery('PRAGMA table_info(${_quote(object.name)})'))
-            .map((row) => row['name'] as String)
-            .toList();
-        final count = Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM ${_quote(object.name)}')) ?? 0;
+        final isFtsTable = shouldSkipTableInspection(object);
+        final columns = isFtsTable
+            ? <String>[]
+            : (await database.rawQuery('PRAGMA table_info(${_quote(object.name)})'))
+                .map((row) => row['name'] as String)
+                .toList();
+        final count = isFtsTable
+            ? 0
+            : (Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM ${_quote(object.name)}')) ?? 0);
         tables.add(DatabaseTableInfo(name: object.name, columns: columns, rowCount: count));
       }
 
@@ -123,6 +124,24 @@ class EdenDatabaseService {
     return _databasePath!;
   }
 
+  Future<void> _ensureDatabaseAssetCopied(String databasePath) async {
+    final databaseFile = File(databasePath);
+    if (await databaseFile.exists()) return;
+
+    _copyInFlight ??= () async {
+      final data = await rootBundle.load(assetPath);
+      final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+      await databaseFile.parent.create(recursive: true);
+      await databaseFile.writeAsBytes(bytes, flush: true);
+    }();
+
+    try {
+      await _copyInFlight;
+    } finally {
+      _copyInFlight = null;
+    }
+  }
+
   Future<(BibleVerse?, String?)> _readSampleVerse(Database database, List<DatabaseTableInfo> tables) async {
     final table = tables.where(_looksLikeVerseTable).firstOrNull;
     if (table == null) return (null, 'No table with book, chapter, verse, and text columns was discovered.');
@@ -137,14 +156,24 @@ class EdenDatabaseService {
     return (BibleVerse(book: '${row[book]}', chapter: int.tryParse('${row[chapter]}') ?? 0, verse: int.tryParse('${row[verse]}') ?? 0, text: '${row[text]}'), null);
   }
 
+  static bool shouldSkipTableInspection(DatabaseObject object) {
+    final name = object.name.toLowerCase();
+    final sql = (object.sql ?? '').toLowerCase();
+    return name.contains('fts') || sql.contains('fts5') || name.endsWith('_fts');
+  }
+
   Map<String, List<String>> _classify(List<DatabaseTableInfo> tables, List<DatabaseObject> objects) {
     final result = <String, List<String>>{for (final category in _categories) category: []};
     for (final table in tables) {
-      final values = '${table.name} ${table.columns.join(' ')}'.toLowerCase();
-      for (final entry in _categoryTerms.entries) {
-        if (entry.value.any(values.contains)) result[entry.key]!.add(table.name);
+      final normalizedName = table.name.toLowerCase();
+      for (final entry in _categoryTables.entries) {
+        if (entry.value.contains(normalizedName)) {
+          result[entry.key]!.add(table.name);
+        }
       }
-      if (table.name.toLowerCase().contains('fts') || objects.any((object) => object.name == table.name && (object.sql ?? '').toLowerCase().contains('fts5'))) result['FTS5 tables']!.add(table.name);
+      if (objects.any((object) => object.name == table.name && shouldSkipTableInspection(object))) {
+        result['FTS5 tables']!.add(table.name);
+      }
     }
     return result;
   }
@@ -160,18 +189,25 @@ class EdenDatabaseService {
   String? _findColumn(List<String> columns, List<String> candidates) => columns.where((column) => candidates.contains(column.toLowerCase())).firstOrNull;
   bool _hasAny(Set<String> columns, List<String> candidates) => candidates.any(columns.contains);
 
-  static const _categories = ['Bible text tables', 'book tables', 'chapter tables', 'verse tables', "Strong's tables", 'lexicon tables', 'morphology tables', 'cross-reference tables', 'geography tables', 'topic tables', 'FTS5 tables'];
-  static const _categoryTerms = <String, List<String>>{
-    'Bible text tables': ['bible', 'scripture', 'translation', 'verse_text'],
-    'book tables': ['book'],
-    'chapter tables': ['chapter'],
-    'verse tables': ['verse'],
-    "Strong's tables": ['strong'],
-    'lexicon tables': ['lexicon', 'lemma'],
-    'morphology tables': ['morph'],
-    'cross-reference tables': ['cross', 'xref', 'reference'],
-    'geography tables': ['geograph', 'place', 'location'],
-    'topic tables': ['topic'],
+  static const _categories = [
+    'Bible text tables', 'book tables', 'chapter tables', 'verse tables',
+    "Strong's tables", 'lexicon tables', 'morphology tables',
+    'cross-reference tables', 'geography tables', 'topic tables',
+    'original-language tables', 'FTS5 tables',
+  ];
+  static const _categoryTables = <String, Set<String>>{
+    'Bible text tables': {'bible_text', 'translation'},
+    'book tables': {'canon', 'book'},
+    'chapter tables': {'chapter'},
+    'verse tables': {'verse'},
+    "Strong's tables": {'strong_entry', 'bible_strong_link', 'study_strongs', 'study_strong_occurrence'},
+    'lexicon tables': {'lexicon_entry'},
+    'morphology tables': {'morphology_record', 'original_word_occurrence'},
+    'cross-reference tables': {'study_cross_references', 'research_cross_reference'},
+    'geography tables': {'bible_place', 'verse_place'},
+    'topic tables': {'research_topic', 'research_topic_verse'},
+    'original-language tables': {'original_language_verse', 'original_word_occurrence'},
+    'FTS5 tables': {'bible_fts', 'sentence_fts', 'study_strong_search'},
   };
   static Map<String, List<String>> get _emptyCategories => {
     for (final category in _categories) category: <String>[],

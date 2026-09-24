@@ -9,10 +9,24 @@ class EdenAiMessage {
   final bool fromUser;
 }
 
-enum EdenAiSourceType { scripture, note, bookmark, highlight, database, research, ai }
+enum EdenAiSourceType {
+  scripture,
+  note,
+  bookmark,
+  highlight,
+  database,
+  research,
+  ai
+}
 
 class EdenAiContextItem {
-  const EdenAiContextItem({required this.sourceType, required this.label, required this.content, this.translation, this.verified = false, this.source = 'local'});
+  const EdenAiContextItem(
+      {required this.sourceType,
+      required this.label,
+      required this.content,
+      this.translation,
+      this.verified = false,
+      this.source = 'local'});
 
   final EdenAiSourceType sourceType;
   final String label;
@@ -23,7 +37,15 @@ class EdenAiContextItem {
 }
 
 class EdenAiCitation {
-  const EdenAiCitation({required this.reference, required this.book, required this.chapter, this.startVerse, this.endVerse, this.translation, required this.source, required this.verified});
+  const EdenAiCitation(
+      {required this.reference,
+      required this.book,
+      required this.chapter,
+      this.startVerse,
+      this.endVerse,
+      this.translation,
+      required this.source,
+      required this.verified});
 
   final String reference;
   final String book;
@@ -34,11 +56,19 @@ class EdenAiCitation {
   final String source;
   final bool verified;
 
-  String get displayReference => translation == null ? reference : '$reference - $translation';
+  String get displayReference =>
+      translation == null ? reference : '$reference - $translation';
 }
 
 class EdenAiRequest {
-  const EdenAiRequest({required this.mode, required this.userMessage, this.conversationId, this.context = const [], this.previousMessages = const [], this.incognito = false, this.translation});
+  const EdenAiRequest(
+      {required this.mode,
+      required this.userMessage,
+      this.conversationId,
+      this.context = const [],
+      this.previousMessages = const [],
+      this.incognito = false,
+      this.translation});
 
   final EdenAiMode mode;
   final String userMessage;
@@ -47,6 +77,31 @@ class EdenAiRequest {
   final List<EdenAiMessage> previousMessages;
   final bool incognito;
   final String? translation;
+
+  Map<String, dynamic> toJson() => {
+        if (conversationId != null) 'conversationId': conversationId,
+        'mode': mode.name,
+        'question': userMessage,
+        'incognito': incognito,
+        if (translation != null) 'translation': translation,
+        'previousMessages': previousMessages
+            .take(12)
+            .map((item) => {
+                  'role': item.fromUser ? 'user' : 'assistant',
+                  'content': item.text
+                })
+            .toList(),
+        'context': context
+            .map((item) => {
+                  'sourceType': item.sourceType.name,
+                  'label': item.label,
+                  'content': item.content,
+                  'translation': item.translation,
+                  'verified': item.verified,
+                  'source': item.source
+                })
+            .toList(),
+      };
 }
 
 class BibleContext {

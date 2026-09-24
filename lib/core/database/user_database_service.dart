@@ -4,7 +4,7 @@ import 'package:sqflite/sqflite.dart';
 
 class UserDatabaseService {
   static const databaseName = 'eden_user_data.db';
-  static const version = 4;
+  static const version = 5;
 
   Database? _database;
 
@@ -22,6 +22,7 @@ class UserDatabaseService {
   }
 
   Future<void> _createSchema(Database database, int version) async {
+    await database.execute('CREATE TABLE profile_cache (user_id TEXT PRIMARY KEY, display_name TEXT, avatar_url TEXT, role TEXT NOT NULL DEFAULT "user", account_status TEXT NOT NULL DEFAULT "active", email TEXT, created_at INTEGER, updated_at INTEGER, last_seen_at INTEGER)');
     await database.execute('CREATE TABLE user_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)');
     await database.execute('CREATE TABLE reading_progress (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER, last_opened_at INTEGER NOT NULL, UNIQUE(user_id, book, chapter))');
     await database.execute('CREATE TABLE reading_history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, book TEXT NOT NULL, chapter INTEGER NOT NULL, verse INTEGER, opened_at INTEGER NOT NULL)');
@@ -54,6 +55,9 @@ class UserDatabaseService {
       await database.execute('ALTER TABLE ai_conversations ADD COLUMN user_id TEXT');
       await database.execute('ALTER TABLE ai_messages ADD COLUMN user_id TEXT');
       await _createAiTables(database);
+    }
+    if (oldVersion < 5) {
+      await database.execute('CREATE TABLE IF NOT EXISTS profile_cache (user_id TEXT PRIMARY KEY, display_name TEXT, avatar_url TEXT, role TEXT NOT NULL DEFAULT "user", account_status TEXT NOT NULL DEFAULT "active", email TEXT, created_at INTEGER, updated_at INTEGER, last_seen_at INTEGER)');
     }
   }
 

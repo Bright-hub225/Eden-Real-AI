@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../../app/app_theme.dart';
 import '../../../../core/database/database_models.dart';
 import '../../../study/data/user_study_repository.dart';
 
@@ -12,8 +13,8 @@ class HomeSectionTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(top: 22, bottom: 10),
-    child: Text(title, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+    padding: const EdgeInsets.only(top: EdenSpacing.xxl, bottom: EdenSpacing.md),
+    child: Text(title, style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700)),
   );
 }
 
@@ -25,37 +26,44 @@ class DailyVerseCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final verse = snapshot.data;
-    return Card(
-      color: Theme.of(context).colorScheme.primary,
+    final colors = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(left: BorderSide(color: colors.primary, width: 4)),
+      ),
       child: Padding(
-        padding: const EdgeInsets.all(22),
+        padding: const EdgeInsets.fromLTRB(EdenSpacing.xxl, EdenSpacing.xxl, EdenSpacing.xxl, EdenSpacing.lg),
         child: snapshot.connectionState != ConnectionState.done
-            ? const SizedBox(height: 120, child: Center(child: CircularProgressIndicator(color: Colors.white)))
+            ? const SizedBox(height: 120, child: Center(child: CircularProgressIndicator()))
             : verse == null
                 ? const _DailyVerseUnavailable()
-                : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                    const Icon(Icons.auto_stories_rounded, color: Colors.white, size: 28),
-                    const SizedBox(height: 16),
-                    const Text('DAILY SCRIPTURE', style: TextStyle(color: Colors.white70, fontWeight: FontWeight.w700, letterSpacing: 1.1)),
-                    const SizedBox(height: 8),
-                    Text('${verse.book} ${verse.chapter}:${verse.verse}', style: const TextStyle(color: Colors.white70, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    Text(verse.text, style: const TextStyle(color: Colors.white, fontSize: 20, height: 1.35, fontWeight: FontWeight.w700)),
-                    const SizedBox(height: 8),
-                    Text(_todayLabel(), style: const TextStyle(color: Colors.white70)),
-                    const SizedBox(height: 14),
-                    Wrap(spacing: 8, runSpacing: 8, children: [
-                      OutlinedButton.icon(onPressed: () => context.go('/bible'), icon: const Icon(Icons.menu_book_rounded), label: const Text('Read'), style: _lightButtonStyle),
-                      OutlinedButton.icon(onPressed: () => context.go('/bible/research'), icon: const Icon(Icons.biotech_rounded), label: const Text('Research'), style: _lightButtonStyle),
-                      IconButton(tooltip: 'Copy verse', onPressed: () => _copyVerse(context, verse), icon: const Icon(Icons.copy_rounded, color: Colors.white)),
-                      IconButton(tooltip: 'Ask Eden AI', onPressed: () => context.go('/eden-ai'), icon: const Icon(Icons.auto_awesome_rounded, color: Colors.white)),
-                    ]),
-                  ]),
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('SCRIPTURE FOR TODAY', style: Theme.of(context).textTheme.labelMedium?.copyWith(color: colors.primary, fontWeight: FontWeight.w700, letterSpacing: 0.8)),
+                      const SizedBox(height: EdenSpacing.sm),
+                      Text('${verse.book} ${verse.chapter}:${verse.verse}', style: Theme.of(context).textTheme.titleMedium?.copyWith(color: colors.onSurfaceVariant, fontWeight: FontWeight.w700)),
+                      const SizedBox(height: EdenSpacing.lg),
+                      Text(verse.text, style: Theme.of(context).textTheme.headlineSmall?.copyWith(height: 1.35, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: EdenSpacing.sm),
+                      Text(_todayLabel(), style: Theme.of(context).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
+                      const SizedBox(height: EdenSpacing.lg),
+                      Wrap(
+                        spacing: EdenSpacing.sm,
+                        runSpacing: EdenSpacing.sm,
+                        children: [
+                          FilledButton.icon(onPressed: () => context.go('/bible'), icon: const Icon(Icons.menu_book_rounded), label: const Text('Read')),
+                          OutlinedButton.icon(onPressed: () => context.go('/bible/research'), icon: const Icon(Icons.biotech_rounded), label: const Text('Research')),
+                          IconButton(tooltip: 'Copy verse', onPressed: () => _copyVerse(context, verse), icon: const Icon(Icons.copy_rounded)),
+                          IconButton(tooltip: 'Ask Eden AI', onPressed: () => context.go('/eden-ai'), icon: const Icon(Icons.auto_awesome_rounded)),
+                        ],
+                      ),
+                    ],
+                  ),
       ),
     );
   }
-
-  ButtonStyle get _lightButtonStyle => OutlinedButton.styleFrom(foregroundColor: Colors.white, side: const BorderSide(color: Colors.white54));
 
   String _todayLabel() {
     final now = DateTime.now();
@@ -67,7 +75,16 @@ class _DailyVerseUnavailable extends StatelessWidget {
   const _DailyVerseUnavailable();
 
   @override
-  Widget build(BuildContext context) => const SizedBox(height: 120, child: Align(alignment: Alignment.centerLeft, child: Text('Daily Scripture is unavailable in this database edition.', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w700))));
+  Widget build(BuildContext context) => SizedBox(
+    height: 120,
+    child: Align(
+      alignment: Alignment.centerLeft,
+      child: Text(
+        'Daily Scripture is unavailable in this database edition.',
+        style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+      ),
+    ),
+  );
 }
 
 class ContinueReadingCard extends StatelessWidget {
@@ -76,14 +93,30 @@ class ContinueReadingCard extends StatelessWidget {
   final ReadingProgress? progress;
 
   @override
-  Widget build(BuildContext context) => Card(
-    child: ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-      leading: Icon(Icons.play_circle_outline_rounded, color: Theme.of(context).colorScheme.primary, size: 34),
-      title: Text(progress == null ? 'START READING' : 'CONTINUE READING', style: const TextStyle(fontWeight: FontWeight.w800)),
-      subtitle: Text(progress == null ? 'No saved reading position yet. Open the offline Bible reader.' : '${progress!.book} ${progress!.chapter} · Pick up where you left off'),
-      trailing: const Icon(Icons.chevron_right_rounded),
-      onTap: () => context.go('/bible'),
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
+      borderRadius: BorderRadius.circular(EdenRadius.medium),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: EdenSpacing.lg, vertical: EdenSpacing.sm),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: EdenSpacing.xs, bottom: EdenSpacing.xs),
+            child: Text('Continue Reading', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(Icons.play_circle_outline_rounded, color: Theme.of(context).colorScheme.primary, size: 34),
+            title: Text(progress == null ? 'Start reading' : 'Resume reading', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+            subtitle: Text(progress == null ? 'No saved reading position yet. Open the offline Bible reader.' : '${progress!.book} ${progress!.chapter} · Pick up where you left off'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => context.go('/bible'),
+          ),
+        ],
+      ),
     ),
   );
 }
@@ -92,13 +125,17 @@ class QuickActions extends StatelessWidget {
   const QuickActions({super.key});
 
   @override
-  Widget build(BuildContext context) => Wrap(spacing: 10, runSpacing: 10, children: [
-    _Action(icon: Icons.menu_book_rounded, label: 'Read Bible', route: '/bible'),
-    _Action(icon: Icons.search_rounded, label: 'Search Scripture', route: '/bible/search'),
-    _Action(icon: Icons.biotech_rounded, label: 'Research', route: '/bible/research'),
-    _Action(icon: Icons.auto_awesome_rounded, label: 'Ask Eden AI', route: '/eden-ai'),
-    _Action(icon: Icons.notifications_none_rounded, label: 'Notifications', route: '/notifications'),
-  ]);
+  Widget build(BuildContext context) => Wrap(
+    spacing: EdenSpacing.sm,
+    runSpacing: EdenSpacing.sm,
+    children: [
+      _Action(icon: Icons.menu_book_rounded, label: 'Read Bible', route: '/bible'),
+      _Action(icon: Icons.search_rounded, label: 'Search Scripture', route: '/bible/search'),
+      _Action(icon: Icons.biotech_rounded, label: 'Research', route: '/bible/research'),
+      _Action(icon: Icons.auto_awesome_rounded, label: 'Ask Eden AI', route: '/eden-ai'),
+      _Action(icon: Icons.notifications_none_rounded, label: 'Notifications', route: '/notifications'),
+    ],
+  );
 }
 
 class _Action extends StatelessWidget {
@@ -109,19 +146,29 @@ class _Action extends StatelessWidget {
   final String route;
 
   @override
-  Widget build(BuildContext context) => SizedBox(width: 158, child: OutlinedButton.icon(onPressed: () => context.go(route), icon: Icon(icon), label: Text(label, overflow: TextOverflow.ellipsis)));
+  Widget build(BuildContext context) => SizedBox(
+    width: 158,
+    child: OutlinedButton.icon(
+      onPressed: () => context.go(route),
+      icon: Icon(icon),
+      label: Text(label, overflow: TextOverflow.ellipsis),
+    ),
+  );
 }
 
 class HomeAiCard extends StatelessWidget {
   const HomeAiCard({super.key});
 
   @override
-  Widget build(BuildContext context) => Card(
-    color: Theme.of(context).colorScheme.secondaryContainer,
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.secondaryContainer,
+      borderRadius: BorderRadius.circular(EdenRadius.large),
+    ),
     child: ListTile(
-      contentPadding: const EdgeInsets.all(16),
-      leading: const Icon(Icons.auto_awesome_rounded, size: 30),
-      title: const Text('ASK EDEN AI', style: TextStyle(fontWeight: FontWeight.w800)),
+      contentPadding: const EdgeInsets.symmetric(horizontal: EdenSpacing.lg, vertical: EdenSpacing.sm),
+      leading: const Icon(Icons.auto_awesome_rounded, size: 26),
+      title: Text('Ask Eden AI', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
       subtitle: const Text('Create an account to unlock authenticated AI Bible research.'),
       trailing: const Icon(Icons.chevron_right_rounded),
       onTap: () => context.go('/eden-ai'),
@@ -137,11 +184,32 @@ class HomeEmptyCard extends StatelessWidget {
   final IconData icon;
 
   @override
-  Widget build(BuildContext context) => Card(child: Padding(padding: const EdgeInsets.all(16), child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-    Icon(icon, color: Theme.of(context).colorScheme.primary),
-    const SizedBox(width: 12),
-    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text(title, style: const TextStyle(fontWeight: FontWeight.w800)), const SizedBox(height: 4), Text(message)])),
-  ])));
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: Theme.of(context).colorScheme.surfaceContainerHighest,
+      borderRadius: BorderRadius.circular(EdenRadius.medium),
+    ),
+    child: Padding(
+      padding: const EdgeInsets.all(EdenSpacing.lg),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, color: Theme.of(context).colorScheme.primary),
+          const SizedBox(width: EdenSpacing.md),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                const SizedBox(height: EdenSpacing.xs),
+                Text(message),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 void _copyVerse(BuildContext context, BibleVerse verse) {

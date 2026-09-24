@@ -8,4 +8,5 @@ void main() {
     expect(state.status, AuthenticationStatus.unauthenticated);
     expect(state.user, isNull);
   });
+
 }

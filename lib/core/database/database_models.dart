@@ -45,6 +45,20 @@ class DatabaseDiagnostics {
   final BibleVerse? sampleVerse;
   final String? sampleVerseError;
   final String? error;
+
+  Map<String, int> get categoryRowCounts {
+    final counts = <String, int>{};
+    for (final entry in categories.entries) {
+      var count = 0;
+      for (final tableName in entry.value) {
+        for (final table in tables) {
+          if (table.name == tableName) count += table.rowCount;
+        }
+      }
+      counts[entry.key] = count;
+    }
+    return counts;
+  }
 }
 
 class BibleVerse {

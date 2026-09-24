@@ -18,6 +18,7 @@ class BibleReaderScreen extends ConsumerStatefulWidget {
 class _BibleReaderScreenState extends ConsumerState<BibleReaderScreen> {
   late Future<List<BibleLocation>> _locationsFuture;
   late Future<ReadingProgress?> _progressFuture;
+  final Map<String, Future<List<BibleVerse>>> _chapterFutures = <String, Future<List<BibleVerse>>>{};
   BibleLocation? _selectedLocation;
   double _fontSize = 18;
   bool _studyMode = false;
@@ -30,40 +31,55 @@ class _BibleReaderScreenState extends ConsumerState<BibleReaderScreen> {
     _progressFuture = ref.read(userStudyRepositoryProvider).latestProgress();
   }
 
+  Future<List<BibleVerse>> _chapterFutureFor(BibleLocation location) {
+    final key = '${location.book}:${location.chapter}';
+    return _chapterFutures.putIfAbsent(key, () => ref.read(bibleRepositoryProvider).loadChapter(book: location.book, chapter: location.chapter));
+  }
+
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<List<BibleLocation>>(
-      future: _locationsFuture,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) return const Center(child: CircularProgressIndicator());
-        if (snapshot.hasError) return _Unavailable(message: 'Bible data could not be loaded: ${snapshot.error}');
-        final locations = snapshot.data ?? const <BibleLocation>[];
-        if (locations.isEmpty) return const _Unavailable(message: 'No readable Bible text table was discovered in this database edition.');
-        return FutureBuilder<ReadingProgress?>(
-          future: _progressFuture,
-          builder: (context, progressSnapshot) {
-            if (progressSnapshot.connectionState != ConnectionState.done) return const Center(child: CircularProgressIndicator());
-            final settings = ref.watch(settingsProvider).valueOrNull ?? const SettingsState();
-            final restored = settings.rememberLastPosition ? _validSavedLocation(progressSnapshot.data, locations) : null;
-            final selected = _selectedLocation ?? restored ?? locations.first;
-            _recordProgress(selected, settings.rememberLastPosition);
-            return AnimatedSwitcher(
-              duration: const Duration(milliseconds: 250),
-              child: _ReaderContent(
-                key: ValueKey(selected),
-                location: selected,
-                locations: locations,
-                fontSize: _fontSize,
-                showVerseNumbers: settings.showVerseNumbers,
-                onLocationChanged: (location) => setState(() => _selectedLocation = location),
-                onFontSizeChanged: (size) => setState(() => _fontSize = size),
-                studyMode: _studyMode,
-                onStudyModeChanged: (enabled) => setState(() => _studyMode = enabled),
-              ),
+    return Scaffold(
+      body: SafeArea(
+        child: FutureBuilder<List<BibleLocation>>(
+          future: _locationsFuture,
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return const Center(child: CircularProgressIndicator());
+            if (snapshot.hasError) return _Unavailable(message: 'Bible data could not be loaded: ${snapshot.error}');
+            final locations = snapshot.data ?? const <BibleLocation>[];
+            if (locations.isEmpty) return const _Unavailable(message: 'No readable Bible text table was discovered in this database edition.');
+            return FutureBuilder<ReadingProgress?>(
+              future: _progressFuture,
+              builder: (context, progressSnapshot) {
+                if (progressSnapshot.connectionState != ConnectionState.done) return const Center(child: CircularProgressIndicator());
+                final settings = ref.watch(settingsProvider).valueOrNull ?? const SettingsState();
+                final restored = settings.rememberLastPosition ? _validSavedLocation(progressSnapshot.data, locations) : null;
+                final selected = _selectedLocation ?? restored ?? locations.first;
+                _selectedLocation ??= selected;
+                _recordProgress(selected, settings.rememberLastPosition);
+                return AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 250),
+                  child: _ReaderContent(
+                    key: ValueKey(selected),
+                    location: selected,
+                    locations: locations,
+                    chapterFuture: _chapterFutureFor(selected),
+                    fontSize: _fontSize,
+                    showVerseNumbers: settings.showVerseNumbers,
+                    onLocationChanged: (location) {
+                      setState(() {
+                        _selectedLocation = location;
+                      });
+                    },
+                    onFontSizeChanged: (size) => setState(() => _fontSize = size),
+                    studyMode: _studyMode,
+                    onStudyModeChanged: (enabled) => setState(() => _studyMode = enabled),
+                  ),
+                );
+              },
             );
           },
-        );
-      },
+        ),
+      ),
     );
   }
 
@@ -85,10 +101,11 @@ class _BibleReaderScreenState extends ConsumerState<BibleReaderScreen> {
 }
 
 class _ReaderContent extends ConsumerWidget {
-  const _ReaderContent({super.key, required this.location, required this.locations, required this.fontSize, required this.showVerseNumbers, required this.onLocationChanged, required this.onFontSizeChanged, required this.studyMode, required this.onStudyModeChanged});
+  const _ReaderContent({super.key, required this.location, required this.locations, required this.chapterFuture, required this.fontSize, required this.showVerseNumbers, required this.onLocationChanged, required this.onFontSizeChanged, required this.studyMode, required this.onStudyModeChanged});
 
   final BibleLocation location;
   final List<BibleLocation> locations;
+  final Future<List<BibleVerse>> chapterFuture;
   final double fontSize;
   final bool showVerseNumbers;
   final ValueChanged<BibleLocation> onLocationChanged;
@@ -99,33 +116,85 @@ class _ReaderContent extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return FutureBuilder<List<BibleVerse>>(
-      future: ref.read(bibleRepositoryProvider).loadChapter(book: location.book, chapter: location.chapter),
+      future: chapterFuture,
       builder: (context, snapshot) {
         final verses = snapshot.data ?? const <BibleVerse>[];
-        return Column(children: [
-          _ReaderToolbar(location: location, locations: locations, fontSize: fontSize, onLocationChanged: onLocationChanged, onFontSizeChanged: onFontSizeChanged, studyMode: studyMode, onStudyModeChanged: onStudyModeChanged),
-          if (studyMode) const _StudyToolsPanel(),
-          Expanded(
-            child: snapshot.connectionState != ConnectionState.done
-                ? const Center(child: CircularProgressIndicator())
-                : verses.isEmpty
-                    ? const _Unavailable(message: 'No verses were returned for this chapter.')
-                    : ListView.builder(
-                        padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
-                        itemCount: verses.length,
-                        itemBuilder: (context, index) => GestureDetector(
-                          onLongPress: () => _showVerseActions(context, ref, verses[index]),
-                          child: Padding(
-                            padding: const EdgeInsets.only(bottom: 14),
-                            child: Text.rich(TextSpan(children: [
-                              if (showVerseNumbers) TextSpan(text: '${verses[index].verse}  ', style: TextStyle(fontSize: fontSize * 0.7, fontWeight: FontWeight.w700, color: Theme.of(context).colorScheme.primary)),
-                              TextSpan(text: verses[index].text, style: TextStyle(fontSize: fontSize, height: 1.55)),
-                            ])),
-                          ),
-                        ),
-                      ),
-          ),
-        ]);
+        final theme = Theme.of(context);
+
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final maxWidth = constraints.maxWidth > 960 ? 960.0 : constraints.maxWidth;
+            return Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: maxWidth,
+                  maxHeight: constraints.maxHeight,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.max,
+                  children: [
+                    _ReaderToolbar(
+                      location: location,
+                      locations: locations,
+                      fontSize: fontSize,
+                      onLocationChanged: onLocationChanged,
+                      onFontSizeChanged: onFontSizeChanged,
+                      studyMode: studyMode,
+                      onStudyModeChanged: onStudyModeChanged,
+                    ),
+                    if (studyMode) const _StudyToolsPanel(),
+                    Expanded(
+                      child: snapshot.connectionState != ConnectionState.done
+                          ? const Center(child: CircularProgressIndicator())
+                          : verses.isEmpty
+                              ? const _Unavailable(message: 'No verses were returned for this chapter.')
+                              : ListView.separated(
+                                  padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
+                                  separatorBuilder: (context, index) => const SizedBox(height: 10),
+                                  itemCount: verses.length,
+                                  itemBuilder: (context, index) {
+                                    final verse = verses[index];
+                                    return GestureDetector(
+                                      behavior: HitTestBehavior.opaque,
+                                      onLongPress: () => _showVerseActions(context, ref, verse),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 2),
+                                        child: RichText(
+                                          text: TextSpan(
+                                            children: [
+                                              if (showVerseNumbers)
+                                                TextSpan(
+                                                  text: '${verse.verse} ',
+                                                  style: TextStyle(
+                                                    fontSize: fontSize * 0.67,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: theme.colorScheme.primary,
+                                                    height: 1.9,
+                                                  ),
+                                                ),
+                                              TextSpan(
+                                                text: verse.text,
+                                                style: TextStyle(
+                                                  fontSize: fontSize,
+                                                  height: 1.9,
+                                                  letterSpacing: 0.1,
+                                                  color: theme.colorScheme.onSurface,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  },
+                                ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
       },
     );
   }
@@ -174,12 +243,93 @@ class _ReaderToolbar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(padding: const EdgeInsets.fromLTRB(16, 8, 16, 4), child: Row(children: [
-      Expanded(child: DropdownButton<BibleLocation>(isExpanded: true, value: location, onChanged: (value) { if (value != null) onLocationChanged(value); }, items: [for (final item in locations) DropdownMenuItem(value: item, child: Text('${item.book} ${item.chapter}'))])),
-      IconButton(tooltip: 'Decrease text size', onPressed: fontSize > 14 ? () => onFontSizeChanged(fontSize - 1) : null, icon: const Icon(Icons.text_decrease_rounded)),
-      IconButton(tooltip: 'Increase text size', onPressed: fontSize < 28 ? () => onFontSizeChanged(fontSize + 1) : null, icon: const Icon(Icons.text_increase_rounded)),
-      IconButton(tooltip: studyMode ? 'Close study tools' : 'Open study tools', onPressed: () => onStudyModeChanged(!studyMode), icon: Icon(studyMode ? Icons.close_rounded : Icons.menu_book_rounded)),
-    ]));
+    final theme = Theme.of(context);
+    final currentIndex = locations.indexWhere((item) => item.book == location.book && item.chapter == location.chapter);
+    final canGoPrevious = currentIndex > 0;
+    final canGoNext = currentIndex >= 0 && currentIndex < locations.length - 1;
+
+    return Container(
+      key: const ValueKey('bible_reader_header'),
+      margin: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              IconButton(
+                tooltip: 'Previous chapter',
+                onPressed: canGoPrevious ? () => onLocationChanged(locations[currentIndex - 1]) : null,
+                icon: const Icon(Icons.chevron_left_rounded),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      location.book,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Chapter ${location.chapter}',
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'Next chapter',
+                onPressed: canGoNext ? () => onLocationChanged(locations[currentIndex + 1]) : null,
+                icon: const Icon(Icons.chevron_right_rounded),
+              ),
+              IconButton(
+                tooltip: 'Decrease text size',
+                onPressed: fontSize > 14 ? () => onFontSizeChanged(fontSize - 1) : null,
+                icon: const Icon(Icons.text_decrease_rounded),
+              ),
+              IconButton(
+                tooltip: 'Increase text size',
+                onPressed: fontSize < 28 ? () => onFontSizeChanged(fontSize + 1) : null,
+                icon: const Icon(Icons.text_increase_rounded),
+              ),
+              IconButton(
+                tooltip: studyMode ? 'Close study tools' : 'Open study tools',
+                onPressed: () => onStudyModeChanged(!studyMode),
+                icon: Icon(studyMode ? Icons.close_rounded : Icons.menu_book_rounded),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<BibleLocation>(
+            isExpanded: true,
+            initialValue: location,
+            decoration: const InputDecoration.collapsed(hintText: 'Select chapter'),
+            onChanged: (value) {
+              if (value != null) onLocationChanged(value);
+            },
+            items: [
+              for (final item in locations)
+                DropdownMenuItem(
+                  value: item,
+                  child: Text('${item.book} ${item.chapter}'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -193,31 +343,61 @@ class _StudyToolsPanel extends ConsumerWidget {
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) return const LinearProgressIndicator();
         if (snapshot.hasError || !snapshot.hasData) return const _StudyMessage(message: 'Study metadata is unavailable.');
-        final categories = snapshot.data!.categories;
-        const tools = <String>[
-          "Strong's tables",
-          'lexicon tables',
-          'morphology tables',
-          'cross-reference tables',
-          'geography tables',
-          'topic tables',
+
+        final theme = Theme.of(context);
+        final report = snapshot.data!;
+        final categories = report.categories;
+        final rowCounts = report.categoryRowCounts;
+        final coreTools = <MapEntry<String, List<String>>>[
+          for (final entry in categories.entries)
+            if (entry.key == 'Bible text tables' || entry.key == 'book tables' || entry.key == 'chapter tables' || entry.key == 'verse tables' || entry.key == 'FTS5 tables')
+              entry,
         ];
-        return Card(
+        final advancedTools = <MapEntry<String, List<String>>>[
+          for (final entry in categories.entries)
+            if (entry.key != 'FTS5 tables' && entry.key != 'Bible text tables' && entry.key != 'book tables' && entry.key != 'chapter tables' && entry.key != 'verse tables')
+              entry,
+        ];
+        final available = advancedTools.where((entry) => entry.value.isNotEmpty).toList();
+        final unavailable = advancedTools.where((entry) => entry.value.isEmpty).toList();
+
+        return Container(
           margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Study tools', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
-              const SizedBox(height: 6),
-              for (final tool in tools)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(categories[tool]?.isNotEmpty == true ? Icons.check_circle_outline_rounded : Icons.info_outline_rounded),
-                  title: Text(_toolLabel(tool)),
-                  subtitle: Text(categories[tool]?.isNotEmpty == true ? '${categories[tool]!.length} real table(s) detected' : 'Unavailable in this database edition'),
-                  enabled: categories[tool]?.isNotEmpty == true,
-                ),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: theme.colorScheme.surface,
+            border: Border.all(color: theme.colorScheme.outlineVariant),
+            borderRadius: BorderRadius.circular(18),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Study tools',
+                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              for (final entry in coreTools.where((entry) => entry.value.isNotEmpty))
+                _StudyToolRow(label: _toolLabel(entry.key), status: '${rowCounts[entry.key] ?? 0} records across ${entry.value.length} exact table(s)', tableNames: entry.value, available: true, theme: theme),
+              if (available.isEmpty && unavailable.isEmpty)
+                Text(
+                  'Bible reading and search data are available. This edition does not expose extra study metadata tables.',
+                  style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                )
+              else ...[
+                for (final entry in available)
+                  _StudyToolRow(label: _toolLabel(entry.key), status: '${rowCounts[entry.key] ?? 0} records across ${entry.value.length} exact table(s)', tableNames: entry.value, available: true, theme: theme),
+                if (unavailable.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    'Not available in this database edition',
+                    style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                  for (final entry in unavailable)
+                    _StudyToolRow(label: _toolLabel(entry.key), status: 'No matching schema table found', tableNames: const [], available: false, theme: theme),
+                ],
+              ],
+              const SizedBox(height: 8),
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton.icon(
@@ -226,12 +406,59 @@ class _StudyToolsPanel extends ConsumerWidget {
                   label: const Text('Deep research'),
                 ),
               ),
-            ]),
+            ],
           ),
         );
       },
     );
   }
+}
+
+class _StudyToolRow extends StatelessWidget {
+  const _StudyToolRow({required this.label, required this.status, required this.tableNames, required this.available, required this.theme});
+
+  final String label;
+  final String status;
+  final List<String> tableNames;
+  final bool available;
+  final ThemeData theme;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: 4),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          available ? Icons.check_circle_outline_rounded : Icons.info_outline_rounded,
+          size: 18,
+          color: available ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant,
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                label,
+                style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                status,
+                style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+              ),
+              if (tableNames.isNotEmpty)
+                Text(
+                  tableNames.join(', '),
+                  style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class _StudyMessage extends StatelessWidget {
@@ -245,6 +472,7 @@ class _StudyMessage extends StatelessWidget {
 
 String _toolLabel(String category) {
   if (category == "Strong's tables") return "Strong's word study";
+  if (category == 'original-language tables') return 'Original-language study';
   return category.replaceFirst(' tables', '');
 }
 

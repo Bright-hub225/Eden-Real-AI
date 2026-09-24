@@ -61,7 +61,10 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
             onPressed: !authenticationConfigured || authState.status == AuthenticationStatus.authenticating ? null : () => _submit(isRegister),
             child: authState.status == AuthenticationStatus.authenticating ? const CircularProgressIndicator() : Text(isRegister ? 'Register' : 'Sign in'),
           ),
-          if (!isRegister) TextButton(onPressed: () => _resetPassword(), child: const Text('Forgot password?')),
+          if (!isRegister) ...[
+            const SizedBox(height: 12),
+            TextButton(onPressed: () => _resetPassword(), child: const Text('Forgot password?')),
+          ],
           if (authState.message != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(authState.message!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
           const SizedBox(height: 12),
           Text(authenticationConfigured ? 'Supabase authentication is configured for this build.' : 'Supabase authentication is not configured for this build.', textAlign: TextAlign.center),

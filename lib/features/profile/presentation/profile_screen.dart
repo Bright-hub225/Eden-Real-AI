@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../../app/providers/authentication_providers.dart';
 import '../../../app/providers/notification_providers.dart';
 import '../../../app/providers/profile_providers.dart';
 import '../../../core/constants/app_config.dart';
 import '../../../features/authentication/domain/authentication_state.dart';
+import '../../../features/study/data/user_study_repository.dart';
 import '../domain/profile.dart';
 
 class ProfileScreen extends ConsumerStatefulWidget {
@@ -26,6 +28,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
 
     final profile = ref.watch(profileProvider);
     final unreadNotifications = ref.watch(unreadNotificationCountProvider);
+    final studySummary = ref.watch(profileStudySummaryProvider);
     return profile.when(
       loading: () => const _ProfileLoading(),
       error: (_, __) => _ProfileError(onRetry: () => ref.invalidate(profileProvider)),
@@ -35,6 +38,10 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               profile: value,
               email: authState.user!.email,
               unreadNotifications: unreadNotifications,
+              studySummary: studySummary,
+              onAvatarChanged: () => _pickAvatar(value),
+              onRemoveAvatar: value.avatarUrl == null ? null : () => _removeAvatar(),
+              onSecurity: () => _showSecurity(context, authState.user!.email),
               onEditName: () => _editDisplayName(context, value.displayName),
               onSignOut: () => _signOut(context),
             ),
@@ -75,6 +82,30 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Unable to sign out. Please try again.')));
       }
     }
+  }
+
+  Future<void> _pickAvatar(Profile profile) async {
+    final image = await ImagePicker().pickImage(source: ImageSource.gallery, imageQuality: 85, maxWidth: 1024, maxHeight: 1024);
+    if (image == null || !mounted) return;
+    try {
+      await ref.read(profileProvider.notifier).uploadAvatar(fileName: image.name, bytes: await image.readAsBytes());
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Profile photo updated.')));
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Profile photo could not be updated.')));
+    }
+  }
+
+  Future<void> _removeAvatar() async {
+    try {
+      await ref.read(profileProvider.notifier).removeAvatar();
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Profile photo removed.')));
+    } catch (_) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Profile photo could not be removed.')));
+    }
+  }
+
+  Future<void> _showSecurity(BuildContext context, String currentEmail) async {
+    await showDialog<void>(context: context, builder: (_) => _AccountSecurityDialog(currentEmail: currentEmail, onEmailUpdate: (email) => ref.read(authenticationStateProvider.notifier).updateEmail(email), onPasswordUpdate: (password) => ref.read(authenticationStateProvider.notifier).updatePassword(password)));
   }
 }
 
@@ -167,13 +198,17 @@ class _SignedOutProfile extends StatelessWidget {
 }
 
 class _SignedInProfile extends StatelessWidget {
-  const _SignedInProfile({required this.profile, required this.email, required this.unreadNotifications, required this.onEditName, required this.onSignOut});
+  const _SignedInProfile({required this.profile, required this.email, required this.unreadNotifications, required this.studySummary, required this.onEditName, required this.onSignOut, required this.onAvatarChanged, required this.onRemoveAvatar, required this.onSecurity});
 
   final Profile profile;
   final String email;
   final int unreadNotifications;
+  final AsyncValue<UserStudySummary> studySummary;
   final VoidCallback onEditName;
   final Future<void> Function() onSignOut;
+  final VoidCallback onAvatarChanged;
+  final VoidCallback? onRemoveAvatar;
+  final VoidCallback onSecurity;
 
   @override
   Widget build(BuildContext context) {
@@ -185,7 +220,7 @@ class _SignedInProfile extends StatelessWidget {
         _CenteredContent(
           child: Column(
             children: [
-              _ProfileAvatar(url: profile.avatarUrl, initials: _initials(displayName)),
+              _ProfileAvatar(url: profile.avatarUrl, initials: _initials(displayName), onTap: onAvatarChanged, onRemove: onRemoveAvatar),
               const SizedBox(height: 16),
               Text(displayName, textAlign: TextAlign.center, style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800)),
               const SizedBox(height: 6),
@@ -211,9 +246,12 @@ class _SignedInProfile extends StatelessWidget {
           children: [
             _InfoTile(icon: Icons.badge_outlined, title: 'Display name', subtitle: name?.isNotEmpty == true ? name! : 'Not set', onTap: onEditName),
             _InfoTile(icon: Icons.alternate_email_rounded, title: 'Email address', subtitle: email),
+            _InfoTile(icon: Icons.lock_outline_rounded, title: 'Account security', subtitle: 'Change email or password', onTap: onSecurity),
             _InfoTile(icon: Icons.shield_outlined, title: 'Account status', subtitle: profile.accountStatusLabel),
           ],
         ),
+        const SizedBox(height: 16),
+        _ProfileStudyOverview(summary: studySummary),
         const SizedBox(height: 16),
         _ProfileSection(
           title: 'Your Eden',
@@ -260,7 +298,7 @@ class _SignedInProfile extends StatelessWidget {
           title: 'About Eden',
           children: [
             _InfoTile(icon: Icons.info_outline_rounded, title: 'Eden Bible', subtitle: 'Version ${AppConfig.appVersion}'),
-            const _InfoTile(icon: Icons.lock_outline_rounded, title: 'Privacy and security', subtitle: 'Your account is protected by Supabase Auth and row-level security'),
+            _InfoTile(icon: Icons.lock_outline_rounded, title: 'Privacy and security', subtitle: 'Your account is protected by Supabase Auth and row-level security'),
           ],
         ),
         const SizedBox(height: 24),
@@ -268,6 +306,49 @@ class _SignedInProfile extends StatelessWidget {
       ],
     );
   }
+}
+
+class _ProfileStudyOverview extends StatelessWidget {
+  const _ProfileStudyOverview({required this.summary});
+
+  final AsyncValue<UserStudySummary> summary;
+
+  @override
+  Widget build(BuildContext context) {
+    return _ProfileSection(
+      title: 'Study overview',
+      children: [
+        summary.when(
+          loading: () => const ListTile(leading: CircularProgressIndicator(), title: Text('Loading study summary...')),
+          error: (_, __) => const ListTile(leading: Icon(Icons.cloud_off_outlined), title: Text('Study summary unavailable'), subtitle: Text('Your saved study data remains available in the study workspace.')),
+          data: (value) => Padding(
+            padding: const EdgeInsets.all(16),
+            child: Wrap(
+              spacing: 24,
+              runSpacing: 16,
+              children: [
+                _StudyCount(label: 'Bookmarks', value: value.bookmarkCount),
+                _StudyCount(label: 'Highlights', value: value.highlightCount),
+                _StudyCount(label: 'Notes', value: value.noteCount),
+                if (value.progress != null) _StudyCount(label: 'Last read', value: value.progress!.chapter, suffix: value.progress!.book),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _StudyCount extends StatelessWidget {
+  const _StudyCount({required this.label, required this.value, this.suffix});
+
+  final String label;
+  final int value;
+  final String? suffix;
+
+  @override
+  Widget build(BuildContext context) => Column(crossAxisAlignment: CrossAxisAlignment.start, children: [Text('$value${suffix == null ? '' : ' $suffix'}', style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800)), Text(label)]);
 }
 
 class _CenteredContent extends StatelessWidget {
@@ -386,28 +467,51 @@ class _SignOutButtonState extends State<_SignOutButton> {
 }
 
 class _ProfileAvatar extends StatelessWidget {
-  const _ProfileAvatar({required this.url, required this.initials});
+  const _ProfileAvatar({required this.url, required this.initials, required this.onTap, this.onRemove});
 
   final String? url;
   final String initials;
+  final VoidCallback onTap;
+  final VoidCallback? onRemove;
 
   @override
   Widget build(BuildContext context) {
     final uri = Uri.tryParse(url ?? '');
     final hasSafeUrl = uri != null && uri.scheme == 'https' && uri.host.isNotEmpty;
-    if (!hasSafeUrl) return _AvatarFallback(initials: initials, size: 96);
-
-    return ClipOval(
-      child: SizedBox.square(
-        dimension: 96,
-        child: Image.network(
-          uri.toString(),
-          fit: BoxFit.cover,
-          semanticLabel: 'Profile photo',
-          loadingBuilder: (context, child, progress) => progress == null ? child : _AvatarFallback(initials: initials, size: 96),
-          errorBuilder: (context, error, stackTrace) => _AvatarFallback(initials: initials, size: 96),
+    final avatar = !hasSafeUrl
+        ? _AvatarFallback(initials: initials, size: 96)
+        : ClipOval(
+            child: SizedBox.square(
+              dimension: 96,
+              child: Image.network(
+                uri.toString(),
+                fit: BoxFit.cover,
+                semanticLabel: 'Profile photo',
+                loadingBuilder: (context, child, progress) => progress == null ? child : _AvatarFallback(initials: initials, size: 96),
+                errorBuilder: (context, error, stackTrace) => _AvatarFallback(initials: initials, size: 96),
+              ),
+            ),
+          );
+    return Stack(
+      children: [
+        Semantics(button: true, label: 'Change profile photo', child: InkWell(onTap: onTap, customBorder: const CircleBorder(), child: avatar)),
+        if (onRemove != null)
+          Positioned(
+            right: 0,
+            bottom: 0,
+            child: PopupMenuButton<String>(
+              tooltip: 'Profile photo actions',
+              onSelected: (value) {
+                if (value == 'remove') onRemove!();
+              },
+              itemBuilder: (context) => const [PopupMenuItem(value: 'remove', child: Text('Remove photo'))],
+              child: DecoratedBox(
+                decoration: BoxDecoration(color: Theme.of(context).colorScheme.primary, shape: BoxShape.circle),
+                child: const Padding(padding: EdgeInsets.all(7), child: Icon(Icons.more_horiz, size: 18, color: Colors.white)),
+              ),
+            ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -493,6 +597,88 @@ class _EditDisplayNameDialogState extends State<_EditDisplayNameDialog> {
       }
     }
   }
+}
+
+class _AccountSecurityDialog extends StatefulWidget {
+  const _AccountSecurityDialog({required this.currentEmail, required this.onEmailUpdate, required this.onPasswordUpdate});
+
+  final String currentEmail;
+  final Future<void> Function(String email) onEmailUpdate;
+  final Future<void> Function(String password) onPasswordUpdate;
+
+  @override
+  State<_AccountSecurityDialog> createState() => _AccountSecurityDialogState();
+}
+
+class _AccountSecurityDialogState extends State<_AccountSecurityDialog> {
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+  String? _message;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _updateEmail() async {
+    final email = _emailController.text.trim();
+    if (!email.contains('@')) {
+      setState(() => _message = 'Enter a valid email address.');
+      return;
+    }
+    await _run(() => widget.onEmailUpdate(email), 'Confirmation may be required for the new email address.');
+  }
+
+  Future<void> _updatePassword() async {
+    final password = _passwordController.text;
+    if (password.length < 8) {
+      setState(() => _message = 'Password must be at least 8 characters.');
+      return;
+    }
+    await _run(() => widget.onPasswordUpdate(password), 'Password updated successfully.');
+  }
+
+  Future<void> _run(Future<void> Function() action, String successMessage) async {
+    setState(() {
+      _saving = true;
+      _message = null;
+    });
+    try {
+      await action();
+      if (mounted) setState(() => _message = successMessage);
+    } catch (error) {
+      if (mounted) setState(() => _message = '$error');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('Account security'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Current email: ${widget.currentEmail}'),
+              const SizedBox(height: 16),
+              TextField(controller: _emailController, enabled: !_saving, keyboardType: TextInputType.emailAddress, decoration: const InputDecoration(labelText: 'New email address')),
+              const SizedBox(height: 8),
+              Align(alignment: Alignment.centerRight, child: TextButton(onPressed: _saving ? null : _updateEmail, child: const Text('Update email'))),
+              const Divider(),
+              TextField(controller: _passwordController, enabled: !_saving, obscureText: true, decoration: const InputDecoration(labelText: 'New password')),
+              const SizedBox(height: 8),
+              Align(alignment: Alignment.centerRight, child: TextButton(onPressed: _saving ? null : _updatePassword, child: const Text('Update password'))),
+              if (_message != null) ...[const SizedBox(height: 12), Text(_message!)],
+            ],
+          ),
+        ),
+        actions: [TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: const Text('Done'))],
+      );
 }
 
 String _initials(String name) {

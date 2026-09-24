@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'database_providers.dart';
+import 'authentication_providers.dart';
 import '../../core/database/user_database_service.dart';
 import '../../features/study/data/user_study_repository.dart';
 import '../../features/home/data/home_activity_service.dart';
@@ -8,7 +9,10 @@ import '../../features/home/domain/home_dashboard.dart';
 
 final userDatabaseServiceProvider = Provider<UserDatabaseService>((ref) => UserDatabaseService());
 
-final userStudyRepositoryProvider = Provider<UserStudyRepository>((ref) => UserStudyRepository(ref.watch(userDatabaseServiceProvider)));
+final userStudyRepositoryProvider = Provider<UserStudyRepository>((ref) {
+	final userId = ref.watch(authenticationStateProvider).user?.id;
+	return UserStudyRepository(ref.watch(userDatabaseServiceProvider), userId: userId);
+});
 
 final latestReadingProgressProvider = FutureProvider<ReadingProgress?>((ref) => ref.watch(userStudyRepositoryProvider).latestProgress());
 

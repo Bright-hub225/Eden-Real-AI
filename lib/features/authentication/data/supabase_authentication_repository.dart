@@ -25,8 +25,21 @@ class SupabaseAuthenticationRepository implements AuthenticationRepository {
 
   @override
   Future<AuthUser?> register({required String email, required String password, String? displayName}) async {
-    final response = await _client.auth.signUp(email: email, password: password, data: {'full_name': displayName});
+    final response = await _client.auth.signUp(email: email, password: password, data: {'display_name': displayName});
     return _mapUser(response.user);
+  }
+
+  @override
+  Future<void> updateEmail(String email) async {
+    final normalized = email.trim();
+    if (normalized.isEmpty || !normalized.contains('@')) throw supabase.AuthException('Enter a valid email address.');
+    await _client.auth.updateUser(supabase.UserAttributes(email: normalized));
+  }
+
+  @override
+  Future<void> updatePassword(String password) async {
+    if (password.length < 8) throw supabase.AuthException('Password must be at least 8 characters.');
+    await _client.auth.updateUser(supabase.UserAttributes(password: password));
   }
 
   Future<void> resetPassword(String email) => _client.auth.resetPasswordForEmail(email);
