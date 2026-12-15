@@ -6,10 +6,8 @@
       "type": "dart",
       "request": "launch",
       "program": "lib/main.dart",
-      "args": [
-        "--dart-define=SUPABASE_URL=https://vtewocbbdoascfqlgvch.supabase.co",
-        "--dart-define=SUPABASE_ANON_KEY=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InZ0ZXdvY2JiZG9hc2NmcWxndmNoIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODg2NTU5ODksImV4cCI6MjEwNDIzMTk4OX0.TUwsdZjPEvzvDLTrUX-_-N3wi5_9KlrRM_wsF8ryIWU",
-        "--dart-define=EDEN_GATEWAY_URL=https://eden-ai-backend.onrender.com/api/eden-ai/stream"
+      "toolArgs": [
+        "--dart-define-from-file=${workspaceFolder}\\config\\eden.local.json"
       ]
     }
   ]

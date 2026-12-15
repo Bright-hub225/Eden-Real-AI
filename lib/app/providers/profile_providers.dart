@@ -1,3 +1,4 @@
+import 'dart:developer' as developer;
 import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,20 +19,26 @@ final profileRepositoryProvider = Provider<ProfileRepository?>((ref) {
   return SupabaseProfileRepository(Supabase.instance.client);
 });
 
-final profileStorageRepositoryProvider = Provider<ProfileStorageRepository?>((ref) {
+final profileStorageRepositoryProvider =
+    Provider<ProfileStorageRepository?>((ref) {
   if (!AppConfig.hasSupabaseConfig) return null;
   return ProfileStorageRepository(Supabase.instance.client);
 });
 
-final profileCacheRepositoryProvider = Provider<ProfileCacheStore>((ref) => ProfileCacheRepository(ref.watch(userDatabaseServiceProvider)));
+final profileCacheRepositoryProvider = Provider<ProfileCacheStore>(
+    (ref) => ProfileCacheRepository(ref.watch(userDatabaseServiceProvider)));
 
-final profileProvider = AsyncNotifierProvider<ProfileController, Profile?>(ProfileController.new);
+final profileProvider =
+    AsyncNotifierProvider<ProfileController, Profile?>(ProfileController.new);
 
-final profileStudySummaryProvider = FutureProvider<UserStudySummary>((ref) => ref.watch(userStudyRepositoryProvider).summary());
+final profileStudySummaryProvider = FutureProvider<UserStudySummary>(
+    (ref) => ref.watch(userStudyRepositoryProvider).summary());
 
 class ProfileController extends AsyncNotifier<Profile?> {
   ProfileRepository? get _repository => ref.read(profileRepositoryProvider);
-  ProfileCacheStore get _cacheRepository => ref.read(profileCacheRepositoryProvider);
+  ProfileCacheStore get _cacheRepository =>
+      ref.read(profileCacheRepositoryProvider);
+  int _profileMutationVersion = 0;
 
   @override
   Future<Profile?> build() async {
@@ -39,16 +46,25 @@ class ProfileController extends AsyncNotifier<Profile?> {
     final accountId = authState.user?.id;
     if (accountId == null) return null;
 
-    try {
-      final cached = await _cacheRepository.load(accountId);
-      if (cached != null) {
-        state = AsyncData(cached);
-      }
+    final loadMutationVersion = _profileMutationVersion;
+    final cached = await _loadCachedProfile(accountId);
+    if (cached != null) {
+      state = AsyncData(cached);
+    }
 
+    try {
       final profile = await _repository?.loadForUser(accountId);
-      if (ref.read(authenticationStateProvider).user?.id != accountId) return null;
+      if (ref.read(authenticationStateProvider).user?.id != accountId) {
+        return null;
+      }
+      if (loadMutationVersion != _profileMutationVersion) {
+        return await _preserveCurrentProfile(accountId, profile ?? cached);
+      }
       if (profile != null) {
-        await _cacheRepository.save(accountId, profile);
+        await _cacheProfile(accountId, profile);
+      }
+      if (loadMutationVersion != _profileMutationVersion) {
+        return await _preserveCurrentProfile(accountId, profile ?? cached);
       }
       return profile ?? cached;
     } on ProfileException catch (error) {
@@ -56,7 +72,8 @@ class ProfileController extends AsyncNotifier<Profile?> {
         ref.read(authenticationStateProvider.notifier).markSessionExpired();
         rethrow;
       }
-      final cached = state.valueOrNull; // cache-first fallback while preserving session-expiration handling
+      final cached = state
+          .valueOrNull; // cache-first fallback while preserving session-expiration handling
       if (cached != null) return cached;
       rethrow;
     }
@@ -64,9 +81,15 @@ class ProfileController extends AsyncNotifier<Profile?> {
 
   Future<void> updateDisplayName(String displayName) async {
     final repository = _repository;
-    if (repository == null) throw StateError('Profile services are unavailable in this build.');
+    if (repository == null) {
+      throw StateError('Profile services are unavailable in this build.');
+    }
     final accountId = ref.read(authenticationStateProvider).user?.id;
-    if (accountId == null) throw const ProfileException(ProfileFailureKind.unauthenticated, 'An authenticated account is required.');
+    if (accountId == null) {
+      throw const ProfileException(ProfileFailureKind.unauthenticated,
+          'An authenticated account is required.');
+    }
+    _profileMutationVersion++;
     final previous = state.valueOrNull;
     if (previous != null) {
       final next = previous.copyWith(displayName: displayName.trim());
@@ -75,8 +98,8 @@ class ProfileController extends AsyncNotifier<Profile?> {
     try {
       final updated = await repository.updateDisplayName(displayName);
       if (ref.read(authenticationStateProvider).user?.id != accountId) return;
-      await _cacheRepository.save(accountId, updated);
       state = AsyncData(updated);
+      await _cacheProfile(accountId, updated);
     } catch (error, stackTrace) {
       if (previous != null) {
         state = AsyncData(previous);
@@ -87,14 +110,59 @@ class ProfileController extends AsyncNotifier<Profile?> {
     }
   }
 
-  Future<void> uploadAvatar({required String fileName, required List<int> bytes, String contentType = 'image/jpeg'}) async {
+  Future<Profile?> _preserveCurrentProfile(
+    String accountId,
+    Profile? fallback,
+  ) async {
+    final current = state.valueOrNull;
+    if (current != null) await _cacheProfile(accountId, current);
+    return current ?? fallback;
+  }
+
+  Future<Profile?> _loadCachedProfile(String accountId) async {
+    try {
+      return await _cacheRepository.load(accountId);
+    } catch (error, stackTrace) {
+      developer.log(
+        'Could not load the local profile cache; the remote profile will remain authoritative.',
+        name: 'eden.profile',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      return null;
+    }
+  }
+
+  Future<void> _cacheProfile(String accountId, Profile profile) async {
+    try {
+      await _cacheRepository.save(accountId, profile);
+    } catch (error, stackTrace) {
+      developer.log(
+        'Could not refresh the local profile cache after the remote profile operation.',
+        name: 'eden.profile',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
+  Future<void> uploadAvatar(
+      {required String fileName,
+      required List<int> bytes,
+      String contentType = 'image/jpeg'}) async {
     final repository = _repository;
     final storage = ref.read(profileStorageRepositoryProvider);
     final accountId = ref.read(authenticationStateProvider).user?.id;
-    if (repository == null || storage == null || accountId == null) throw const ProfileException(ProfileFailureKind.unauthenticated, 'An authenticated account is required.');
+    if (repository == null || storage == null || accountId == null) {
+      throw const ProfileException(ProfileFailureKind.unauthenticated,
+          'An authenticated account is required.');
+    }
     final previous = state.valueOrNull;
     try {
-      final url = await storage.uploadAvatar(userId: accountId, bytes: Uint8List.fromList(bytes), contentType: contentType);
+      final url = await storage.uploadAvatar(
+          userId: accountId,
+          bytes: Uint8List.fromList(bytes),
+          contentType: contentType);
       final updated = await repository.updateAvatarUrl(url);
       await _cacheRepository.save(accountId, updated);
       state = AsyncData(updated);
@@ -112,7 +180,10 @@ class ProfileController extends AsyncNotifier<Profile?> {
     final repository = _repository;
     final storage = ref.read(profileStorageRepositoryProvider);
     final accountId = ref.read(authenticationStateProvider).user?.id;
-    if (repository == null || storage == null || accountId == null) throw const ProfileException(ProfileFailureKind.unauthenticated, 'An authenticated account is required.');
+    if (repository == null || storage == null || accountId == null) {
+      throw const ProfileException(ProfileFailureKind.unauthenticated,
+          'An authenticated account is required.');
+    }
     final previous = state.valueOrNull;
     try {
       await storage.removeAvatar(accountId);

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 
 import '../../../app/providers/authentication_providers.dart';
 import '../../../core/constants/app_config.dart';
@@ -19,6 +20,7 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _nameController = TextEditingController();
+  bool _passwordVisible = false;
 
   @override
   void dispose() {
@@ -30,6 +32,21 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<AuthenticationState>(authenticationStateProvider,
+        (previous, next) {
+      if (next.status != AuthenticationStatus.authenticated ||
+          previous?.status == AuthenticationStatus.authenticated) {
+        return;
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (context.canPop()) {
+          context.pop();
+        } else {
+          context.go('/eden-ai');
+        }
+      });
+    });
     final isRegister = widget.mode == 'register';
     final authState = ref.watch(authenticationStateProvider);
     final authenticationConfigured = AppConfig.hasSupabaseConfig;
@@ -51,7 +68,21 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
           ],
           TextField(controller: _emailController, decoration: const InputDecoration(labelText: 'Email'), keyboardType: TextInputType.emailAddress),
           const SizedBox(height: 12),
-          TextField(controller: _passwordController, decoration: const InputDecoration(labelText: 'Password'), obscureText: true),
+          TextField(
+            controller: _passwordController,
+            decoration: InputDecoration(
+              labelText: 'Password',
+              suffixIcon: IconButton(
+                tooltip: _passwordVisible ? 'Hide password' : 'Show password',
+                icon: Icon(
+                  _passwordVisible ? Icons.visibility_off : Icons.visibility,
+                ),
+                onPressed: () =>
+                    setState(() => _passwordVisible = !_passwordVisible),
+              ),
+            ),
+            obscureText: !_passwordVisible,
+          ),
           if (isRegister) ...[
             const SizedBox(height: 12),
             TextField(controller: _nameController, decoration: const InputDecoration(labelText: 'Full name')),
@@ -65,7 +96,7 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
             const SizedBox(height: 12),
             TextButton(onPressed: () => _resetPassword(), child: const Text('Forgot password?')),
           ],
-          if (authState.message != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(authState.message!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
+          if (authState.message != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(authState.message!, style: TextStyle(color: authState.status == AuthenticationStatus.unauthenticated ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.error))),
           const SizedBox(height: 12),
           Text(authenticationConfigured ? 'Supabase authentication is configured for this build.' : 'Supabase authentication is not configured for this build.', textAlign: TextAlign.center),
         ],

@@ -1,5 +1,19 @@
+enum DatabaseRuntimeStatus {
+  validCurrent,
+  validOutdated,
+  incompatible,
+  corrupt,
+  identityUnverifiable,
+  missing,
+  packagedUnavailable,
+}
+
 class DatabaseObject {
-  const DatabaseObject({required this.type, required this.name, required this.tableName, this.sql});
+  const DatabaseObject(
+      {required this.type,
+      required this.name,
+      required this.tableName,
+      this.sql});
 
   final String type;
   final String name;
@@ -8,7 +22,8 @@ class DatabaseObject {
 }
 
 class DatabaseTableInfo {
-  const DatabaseTableInfo({required this.name, required this.columns, required this.rowCount});
+  const DatabaseTableInfo(
+      {required this.name, required this.columns, required this.rowCount});
 
   final String name;
   final List<String> columns;
@@ -30,6 +45,10 @@ class DatabaseDiagnostics {
     this.sampleVerse,
     this.sampleVerseError,
     this.error,
+    this.runtimeStatus = DatabaseRuntimeStatus.identityUnverifiable,
+    this.runtimeSha256,
+    this.packagedSha256,
+    this.identityExplanation,
   });
 
   final bool fileExists;
@@ -45,6 +64,10 @@ class DatabaseDiagnostics {
   final BibleVerse? sampleVerse;
   final String? sampleVerseError;
   final String? error;
+  final DatabaseRuntimeStatus runtimeStatus;
+  final String? runtimeSha256;
+  final String? packagedSha256;
+  final String? identityExplanation;
 
   Map<String, int> get categoryRowCounts {
     final counts = <String, int>{};
@@ -62,7 +85,11 @@ class DatabaseDiagnostics {
 }
 
 class BibleVerse {
-  const BibleVerse({required this.book, required this.chapter, required this.verse, required this.text});
+  const BibleVerse(
+      {required this.book,
+      required this.chapter,
+      required this.verse,
+      required this.text});
 
   final String book;
   final int chapter;

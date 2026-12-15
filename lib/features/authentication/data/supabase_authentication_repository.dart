@@ -1,5 +1,6 @@
 import 'package:supabase_flutter/supabase_flutter.dart' as supabase;
 
+import '../../../core/constants/app_config.dart';
 import '../domain/auth_user.dart';
 import '../domain/authentication_state.dart';
 import 'authentication_repository.dart';
@@ -10,7 +11,7 @@ class SupabaseAuthenticationRepository implements AuthenticationRepository {
   final supabase.SupabaseClient _client;
 
   @override
-  AuthUser? get currentUser => _mapUser(_client.auth.currentUser);
+  AuthUser? get currentUser => _mapUser(_client.auth.currentSession?.user);
 
   Stream<AuthenticationState> get authStateChanges => _client.auth.onAuthStateChange.map((event) {
     final user = _mapUser(event.session?.user);
@@ -20,19 +21,26 @@ class SupabaseAuthenticationRepository implements AuthenticationRepository {
   @override
   Future<AuthUser?> signIn({required String email, required String password}) async {
     final response = await _client.auth.signInWithPassword(email: email, password: password);
-    return _mapUser(response.user);
+    return _mapUser(response.session?.user);
   }
 
   @override
   Future<AuthUser?> register({required String email, required String password, String? displayName}) async {
-    final response = await _client.auth.signUp(email: email, password: password, data: {'display_name': displayName});
-    return _mapUser(response.user);
+    final response = await _client.auth.signUp(
+      email: email,
+      password: password,
+      data: {'display_name': displayName},
+      emailRedirectTo: AppConfig.emailConfirmationRedirectUrl,
+    );
+    return _mapUser(response.session?.user);
   }
 
   @override
   Future<void> updateEmail(String email) async {
     final normalized = email.trim();
-    if (normalized.isEmpty || !normalized.contains('@')) throw supabase.AuthException('Enter a valid email address.');
+    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$').hasMatch(normalized)) {
+      throw supabase.AuthException('Enter a valid email address.');
+    }
     await _client.auth.updateUser(supabase.UserAttributes(email: normalized));
   }
 

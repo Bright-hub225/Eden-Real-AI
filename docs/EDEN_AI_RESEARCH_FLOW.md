@@ -1,13 +1,12 @@
 # Eden AI research flow
 
-The intended grounded flow is:
+1. The controller preserves the current question and valid completed conversation history, then gathers only currently selected notes, bookmarks, and highlights.
+2. The mode workflow planner supports Ask, Study, Research, and Compare, and recognizes general, biblical, historical, current-information, mixed, and lexical intent. Research handles explicit lexical questions; deep Study is the `deep` depth selection rather than a separate mode. General subjects in Research Compare and non-biblical Theme Analysis do not trigger searches against Bible-only data.
+3. Relevant biblical references and topics are looked up using the selected or explicitly requested translation in the bundled Bible database. If no translation is selected, Bible text retrieval is skipped rather than silently defaulting to KJV. Research lexical questions and other relevant local workflows can query connected Strong’s, lexicon, morphology, derived cross-reference, and topic datasets. These records have varying coverage and provenance; derived links are candidates, not published scholarly sources. Independent queries run concurrently; results are bounded and deduplicated.
+4. The controller sends one evidence-aware request to the existing server gateway. A successful empty local search is distinct from an unavailable database.
+5. On the server, Research always requests outside sources. Other modes automatically request them when a question appears to need current, historical, academic, or explicitly researched evidence. Tavily is optional and configured only on the server. Missing configuration, retrieval errors, and empty results are reported as such; they are not successful source retrieval.
+6. Retrieved sources are supplied to the model and returned to the client with available title, publisher host, author/date metadata, URL, and checked-at time. Source cards are displayed with the answer and persisted with it. These are retrieval results, not independently verified evidence or proof that a source supports a generated claim; users should open and verify sources before relying on them.
+7. The gateway applies the selected mode contract and, when provided, the Research sub-option's specific method and answer structure (such as Theme Analysis). It streams the configured OpenAI-compatible provider response as newline-delimited events. A provider stream that ends without `[DONE]` fails rather than being marked complete.
+8. Flutter renders response tokens and marks extracted Bible citations verified only when the reference resolves and supplied text matches the local database. This does not prove that the passage entails the associated claim.
 
-1. Classify the user request.
-2. Retrieve bounded Scripture and available local research records.
-3. Label each context item by provenance.
-4. Send only relevant context to a secure server-side AI gateway.
-5. Render AI explanation separately from Scripture/database facts.
-6. Resolve verified citations back to the Bible reader.
-7. Save only when the user explicitly chooses a local study destination.
-
-This flow is documented now but not presented as working until authentication, retrieval, gateway, and persistence are implemented.
+External retrieval depends on a valid server-side `TAVILY_API_KEY`; `TAVILY_BASE_URL` can override the default endpoint. Without live retrieval, the model may still answer from general knowledge, but that is not sourced research and must not be presented as such. See [AI Gateway Setup](./AI_GATEWAY_SETUP.md) for configuration. Retrieval does not establish source quality, claim-level support, or independent verification.

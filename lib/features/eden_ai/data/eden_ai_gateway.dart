@@ -1,11 +1,13 @@
 import '../domain/eden_ai_models.dart';
+import '../domain/eden_ai_sources.dart';
 
 abstract interface class EdenAiGateway {
   Stream<EdenAiStreamEvent> streamRequest(EdenAiRequest request);
 
   void cancelActiveRequest();
 
-  Stream<String> streamAnswer({required String prompt, required EdenAiMode mode});
+  Stream<String> streamAnswer(
+      {required String prompt, required EdenAiMode mode});
 }
 
 sealed class EdenAiStreamEvent {
@@ -29,9 +31,23 @@ class EdenAiTextDelta extends EdenAiStreamEvent {
 }
 
 class EdenAiResearchStep extends EdenAiStreamEvent {
-  const EdenAiResearchStep(this.step);
+  const EdenAiResearchStep(
+    this.step, {
+    this.investigationId,
+    this.status,
+    this.evidenceCount,
+    this.findingCount,
+    this.unresolvedQuestionCount,
+    this.completionRationale,
+  });
 
   final String step;
+  final String? investigationId;
+  final String? status;
+  final int? evidenceCount;
+  final int? findingCount;
+  final int? unresolvedQuestionCount;
+  final String? completionRationale;
 }
 
 class EdenAiCitationEvent extends EdenAiStreamEvent {
@@ -40,14 +56,21 @@ class EdenAiCitationEvent extends EdenAiStreamEvent {
   final String reference;
 }
 
+class EdenAiSourcesAvailable extends EdenAiStreamEvent {
+  const EdenAiSourcesAvailable(this.bundle);
+
+  final EdenAiSourceBundle bundle;
+}
+
 class EdenAiCompleted extends EdenAiStreamEvent {
   const EdenAiCompleted();
 }
 
 class EdenAiError extends EdenAiStreamEvent {
-  const EdenAiError(this.message);
+  const EdenAiError(this.message, {this.stage});
 
   final String message;
+  final String? stage;
 }
 
 class UnconfiguredEdenAiGateway implements EdenAiGateway {
@@ -60,7 +83,8 @@ class UnconfiguredEdenAiGateway implements EdenAiGateway {
   }
 
   @override
-  Stream<String> streamAnswer({required String prompt, required EdenAiMode mode}) async* {
+  Stream<String> streamAnswer(
+      {required String prompt, required EdenAiMode mode}) async* {
     throw StateError('Eden AI gateway is not configured for this build.');
   }
 }

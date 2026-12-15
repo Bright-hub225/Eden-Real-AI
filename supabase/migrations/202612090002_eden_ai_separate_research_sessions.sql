@@ -1,0 +1,1 @@
+drop index if exists public.idx_research_sessions_user_conversation;

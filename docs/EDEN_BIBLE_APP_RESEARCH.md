@@ -4,7 +4,7 @@ This is a product-pattern review, not a copy of another app's branding or UI. So
 
 | Feature | App | What it does well | Why users need it | Eden decision | Eden implementation |
 |---|---|---|---|---|---|
-| Daily Scripture | YouVersion | Makes opening the app immediately useful with daily engagement | Gives readers a simple first action | Implement | Deterministic local database verse with reference and open-reader action |
+| Daily Scripture | YouVersion | Makes opening the app immediately useful with daily engagement | Gives readers a simple first action | Implement | Date-stable weighted-random local Bible verse (70% Pauline epistles, 15% Old Testament, 15% other New Testament) with reference and open-reader action |
 | Bible plans | YouVersion, Bible Gateway | Turns reading into a repeatable habit | Helps users know what to read next | Defer until local plan store exists | Add local plan repository and progress model before showing percentages |
 | Deep study and linked resources | Logos, Blue Letter Bible | Progressive access to lexical and study resources | Supports serious study without removing simple reading | Implement progressively | Study Mode and Deep Research expose only detected database-backed domains |
 | Strong's and original languages | Blue Letter Bible, Logos | Connects words, lemmas, definitions, and occurrences | Helps users investigate word meaning | Defer detail views until schema is verified | Build adapters from actual Strong's/lexicon/morphology tables |

@@ -5,7 +5,7 @@
 | Five-destination shell | IMPLEMENTED | Home, Bible, Eden AI, Settings, Profile |
 | Canonical read-only database service | IMPLEMENTED | Asset copy and read-only open |
 | Bible reader | IMPLEMENTED | Real schema-adaptive chapter loading |
-| Daily Scripture | IMPLEMENTED | Deterministic local query |
+| Daily Scripture | IMPLEMENTED | Date-stable weighted-random local query; 70% Pauline epistles, 15% Old Testament, 15% other New Testament |
 | Local user database | IMPLEMENTED | Separate versioned SQLite database |
 | Reading progress/history | IMPLEMENTED | Chapter-open persistence and Home continuation |
 | Bookmarks | IMPLEMENTED | Local verse toggle repository and action sheet |

@@ -1,24 +1,1725 @@
+import 'dart:async';
+
 import 'package:eden_bible/features/eden_ai/data/bible_context_retriever.dart';
 import 'package:eden_bible/features/eden_ai/domain/ai_context_builder.dart';
 import 'package:eden_bible/features/eden_ai/domain/eden_ai_models.dart';
+import 'package:eden_bible/features/eden_ai/domain/eden_ai_mode_workflow.dart';
+import 'package:eden_bible/features/bible/data/bible_research_repository.dart';
+import 'package:eden_bible/features/bible/domain/bible_concept_retrieval.dart';
+import 'package:eden_bible/features/bible/domain/bible_retrieval_planner.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _FakeRetriever implements BibleContextRetriever {
+class _FakeRetriever
+    implements BibleContextRetriever, TranslationAwareBibleContextRetriever {
+  final queries = <String>[];
+  final limits = <int>[];
+
   @override
-  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async => const BibleRetrievalResult(
-    query: 'John 3:16',
-    referenceDetected: true,
-    items: [EdenAiContextItem(sourceType: EdenAiSourceType.scripture, label: 'John 3:16', content: 'Verified verse')],
-  );
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) =>
+      _retrieve(query, limit: limit);
+
+  @override
+  Future<BibleRetrievalResult> retrieveForTranslation(String query,
+          {required String translation, int limit = 8}) =>
+      _retrieve(query, limit: limit, translation: translation);
+
+  Future<BibleRetrievalResult> _retrieve(String query,
+      {required int limit, String? translation}) async {
+    queries.add(query);
+    limits.add(limit);
+    final normalizedQuery = query.toLowerCase();
+    return BibleRetrievalResult(
+      query: query,
+      referenceDetected: normalizedQuery.contains('john 3') ||
+          normalizedQuery.contains('genesis 6'),
+      items: [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: normalizedQuery.contains('john 3')
+              ? 'John 3:16'
+              : normalizedQuery.contains('genesis 6')
+                  ? 'Genesis 6:1'
+                  : query,
+          content: 'Verified verse for $query',
+          translation: translation,
+        ),
+      ],
+    );
+  }
+}
+
+class _UnavailableRetriever implements BibleContextRetriever {
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async {
+    throw Exception('Local database is unavailable.');
+  }
+}
+
+class _EmptyResultRetriever implements BibleContextRetriever {
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async =>
+      BibleRetrievalResult(
+        items: const [],
+        query: query,
+        referenceDetected: true,
+      );
+}
+
+class _ConcurrentRetriever implements BibleContextRetriever {
+  final queries = <String>[];
+  var activeRequests = 0;
+  var maximumConcurrentRequests = 0;
+
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async {
+    queries.add(query);
+    activeRequests++;
+    if (activeRequests > maximumConcurrentRequests) {
+      maximumConcurrentRequests = activeRequests;
+    }
+    await Future<void>.delayed(
+      Duration(milliseconds: query == 'faith' ? 20 : 1),
+    );
+    activeRequests--;
+    return BibleRetrievalResult(
+      query: query,
+      referenceDetected: false,
+      items: [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: query,
+          content: 'Evidence for $query',
+          verified: true,
+          source: 'local Bible database',
+        ),
+      ],
+    );
+  }
+}
+
+class _WaitForResearchRetriever implements BibleContextRetriever {
+  _WaitForResearchRetriever(this.researchLookupsStarted);
+
+  final Future<void> researchLookupsStarted;
+
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async {
+    await researchLookupsStarted.timeout(const Duration(seconds: 2));
+    return BibleRetrievalResult(
+      query: query,
+      referenceDetected: false,
+      items: [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: query,
+          content: 'Evidence for $query',
+          verified: true,
+        ),
+      ],
+    );
+  }
+}
+
+class _SignalingResearchDataSource implements BibleResearchDataSource {
+  final searchStarted = Completer<void>();
+  final deepResearchStarted = Completer<void>();
+
+  @override
+  Future<List<BibleResearchItem>> search(String category, String query,
+      {int limit = 20}) async {
+    if (!searchStarted.isCompleted) searchStarted.complete();
+    return const [];
+  }
+
+  @override
+  Future<List<BibleResearchItem>> deepResearch(String query,
+      {int limit = 8}) async {
+    if (!deepResearchStarted.isCompleted) deepResearchStarted.complete();
+    return const [];
+  }
+}
+
+class _PartiallyUnavailableRetriever implements BibleContextRetriever {
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async {
+    if (query == 'hope') throw Exception('One lookup failed.');
+    return BibleRetrievalResult(
+      query: query,
+      referenceDetected: false,
+      items: [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: query,
+          content: 'Evidence for $query',
+          verified: true,
+          source: 'local Bible database',
+        ),
+      ],
+    );
+  }
+}
+
+class _CompoundPartialRetriever implements BibleContextRetriever {
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async {
+    if (query.toLowerCase().contains('ephesians')) {
+      throw Exception('One passage lookup failed.');
+    }
+    return BibleRetrievalResult(
+      query: query,
+      referenceDetected: true,
+      items: [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: query,
+          content: 'Verified verse for $query',
+          verified: true,
+          source: 'local Bible database',
+          translation: 'KJV',
+        ),
+      ],
+    );
+  }
+}
+
+class _FakeResearchDataSource
+    implements
+        BibleResearchDataSource,
+        BibleOccurrenceSummaryDataSource,
+        BibleEnglishOccurrenceDataSource {
+  final searches = <String>[];
+  final deepQueries = <String>[];
+  final occurrenceLookups = <String>[];
+  final englishWordLookups = <String>[];
+  final englishPhraseLookups = <String>[];
+  final responses = <String, List<BibleResearchItem>>{};
+  final deepResponses = <BibleResearchItem>[];
+  final occurrenceSummaries = <String, BibleResearchItem>{};
+  final englishWordSummaries = <String, BibleResearchItem>{};
+  final englishPhraseSummaries = <String, BibleResearchItem>{};
+  bool throwOnSearch = false;
+  bool throwOnDeepResearch = false;
+
+  @override
+  Future<List<BibleResearchItem>> search(String category, String query,
+      {int limit = 20}) async {
+    if (throwOnSearch) throw Exception('Local category query failed.');
+    searches.add('$category:$query:$limit');
+    return responses[category] ?? const [];
+  }
+
+  @override
+  Future<List<BibleResearchItem>> deepResearch(String query,
+      {int limit = 8}) async {
+    if (throwOnDeepResearch) {
+      throw Exception('Local deep-research query failed.');
+    }
+    deepQueries.add('$query:$limit');
+    return deepResponses;
+  }
+
+  @override
+  Future<BibleResearchItem?> occurrenceSummary(String strongNumber) async {
+    occurrenceLookups.add(strongNumber);
+    return occurrenceSummaries[strongNumber];
+  }
+
+  @override
+  Future<BibleResearchItem?> englishWordOccurrenceSummary(
+    String word, {
+    String? translation,
+    int limit = 8,
+  }) async {
+    englishWordLookups.add('$word:$translation:$limit');
+    return englishWordSummaries[word];
+  }
+
+  @override
+  Future<BibleResearchItem?> englishPhraseOccurrenceSummary(
+    String phrase, {
+    String? translation,
+    int limit = 8,
+  }) async {
+    englishPhraseLookups.add('$phrase:$translation:$limit');
+    return englishPhraseSummaries[phrase];
+  }
+}
+
+class _FakeConceptResearchDataSource extends _FakeResearchDataSource
+    implements BibleConceptEvidenceDataSource {
+  final concepts = <String>[];
+  final translations = <String>[];
+  final depths = <BibleConceptRetrievalDepth>[];
+
+  @override
+  Future<List<BibleResearchItem>> searchConceptEvidence(
+    String concept, {
+    required String translation,
+    required BibleConceptRetrievalDepth depth,
+    int limit = 8,
+  }) async {
+    concepts.add(concept);
+    translations.add(translation);
+    depths.add(depth);
+    return const [
+      BibleResearchItem(
+        title: 'Romans 5:1',
+        description: 'Therefore being justified by faith.',
+        provenance: 'KJV Scripture · layered concept retrieval',
+        fields: {
+          'Retrieval classification': 'phrase',
+          'Retrieval method': 'KJV phrase/full-text search',
+          'Concept relationship': 'direct wording',
+          'Reason': 'A directly matching phrase was found.',
+        },
+      ),
+    ];
+  }
 }
 
 void main() {
-  test('context builder preserves typed mode and adds bounded Scripture context', () async {
-    const request = EdenAiRequest(mode: EdenAiMode.research, userMessage: 'What does John 3:16 mean?');
-    final result = await AIContextBuilder(_FakeRetriever()).build(request, maxItems: 1);
+  test('Research detects multi-dimensional historical investigation types', () {
+    const planner = EdenAiModeWorkflowPlanner();
+    final plan = planner.plan(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage:
+          'Investigate the Babylonian exile, Jerusalem geography, archaeology and competing scholarly chronologies.',
+      translation: 'KJV',
+    ));
 
-    expect(result.request.mode, EdenAiMode.research);
+    expect(
+      plan.researchInvestigations,
+      containsAll(<EdenAiResearchInvestigation>[
+        EdenAiResearchInvestigation.worldHistory,
+        EdenAiResearchInvestigation.city,
+        EdenAiResearchInvestigation.geography,
+        EdenAiResearchInvestigation.archaeology,
+        EdenAiResearchInvestigation.chronology,
+        EdenAiResearchInvestigation.academicResearch,
+      ]),
+    );
+  });
+
+  test('Ask reports distinct typed Scripture retrieval outcomes', () async {
+    final notRequested = await AIContextBuilder(_FakeRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'How does photosynthesis work?',
+        translation: 'KJV',
+      ),
+    );
+    expect(
+      notRequested.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.notRequested,
+    );
+
+    final unavailable = await AIContextBuilder(_FakeRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Explain Genesis 6:1.',
+      ),
+    );
+    expect(
+      unavailable.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.unavailable,
+    );
+
+    final empty = await AIContextBuilder(_EmptyResultRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Explain Genesis 6:1.',
+        translation: 'KJV',
+      ),
+    );
+    expect(
+      empty.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.empty,
+    );
+
+    final failed = await AIContextBuilder(_UnavailableRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Explain Genesis 6:1.',
+        translation: 'KJV',
+      ),
+    );
+    expect(
+      failed.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.failed,
+    );
+    expect(failed.request.bibleRetrievalFailed, isTrue);
+
+    final complete = await AIContextBuilder(_FakeRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Explain John 3:16.',
+        translation: 'KJV',
+      ),
+    );
+    expect(
+      complete.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.complete,
+    );
+
+    final partial = await AIContextBuilder(
+      _CompoundPartialRetriever(),
+    ).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Compare Romans 5:1 and Ephesians 2:8-9.',
+        translation: 'KJV',
+      ),
+    );
+    expect(
+      partial.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.partial,
+    );
+  });
+
+  test(
+      'keeps supplied passage text when translation-specific retrieval is unavailable',
+      () async {
+    const passage =
+        'Acts 13:10 [selected verse]: And said, O full of all subtilty and all mischief.';
+    final result = await AIContextBuilder(_FakeRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.research,
+        researchOption: EdenAiResearchOption.themeAnalysis,
+        userMessage: 'Analyze the themes in Acts 13:10.',
+        context: [
+          EdenAiContextItem(
+            sourceType: EdenAiSourceType.scripture,
+            label: 'Selected verse and surrounding passage',
+            content: passage,
+            verified: true,
+            source: 'local Bible database; reader-selected text',
+          ),
+        ],
+      ),
+    );
+
+    expect(
+      result.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.unavailable,
+    );
+    expect(
+      result.request.context.any((item) => item.content == passage),
+      isTrue,
+    );
+    expect(
+      result.request.context.any(
+        (item) => item.label == 'Bible text not supplied',
+      ),
+      isFalse,
+    );
+  });
+
+  test('all four AI modes carry a typed, passage-aware retrieval plan',
+      () async {
+    for (final mode in EdenAiMode.values) {
+      final result = await AIContextBuilder(_FakeRetriever()).build(
+        EdenAiRequest(
+          mode: mode,
+          userMessage: 'John 3:16',
+          translation: 'KJV',
+        ),
+      );
+
+      expect(
+        result.retrievalPlan?.intents,
+        contains(BibleRetrievalIntent.exactPassage),
+        reason: mode.name,
+      );
+      expect(result.request.context, isNotEmpty, reason: mode.name);
+      expect(result.evidencePackage.primaryScripture, isNotEmpty,
+          reason: mode.name);
+      expect(result.evidencePackage.uniqueScriptureReferences, greaterThan(0),
+          reason: mode.name);
+    }
+  });
+
+  test(
+      'topic evidence selection differs across Ask, Study, Research and Compare',
+      () async {
+    for (final scenario in [
+      (
+        mode: EdenAiMode.ask,
+        depth: BibleConceptRetrievalDepth.focused,
+        question: 'What is justification by faith?',
+      ),
+      (
+        mode: EdenAiMode.study,
+        depth: BibleConceptRetrievalDepth.study,
+        question: 'Study justification by faith.',
+      ),
+      (
+        mode: EdenAiMode.research,
+        depth: BibleConceptRetrievalDepth.research,
+        question: 'Research justification by faith across Scripture.',
+      ),
+    ]) {
+      final source = _FakeConceptResearchDataSource();
+      final result = await AIContextBuilder(
+        _FakeRetriever(),
+        researchDataSource: source,
+      ).build(EdenAiRequest(
+        mode: scenario.mode,
+        userMessage: scenario.question,
+        translation: 'KJV',
+      ));
+
+      expect(source.concepts, [scenario.question], reason: scenario.mode.name);
+      expect(source.translations, ['KJV'], reason: scenario.mode.name);
+      expect(source.depths, [scenario.depth], reason: scenario.mode.name);
+      expect(
+        result.evidencePackage.researchRecords
+            .any((item) => item.content.contains('phrase/full-text search')),
+        isTrue,
+        reason: scenario.mode.name,
+      );
+      expect(
+        result.request.context.any((item) =>
+            item.label == 'Romans 5:1' &&
+            item.retrievalMethod == 'KJV phrase/full-text search' &&
+            item.retrievalClassification == 'phrase'),
+        isTrue,
+        reason: scenario.mode.name,
+      );
+    }
+
+    final lexicalResearchSource = _FakeConceptResearchDataSource();
+    await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: lexicalResearchSource,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage: 'Word study of G4102 and justification by faith.',
+      translation: 'KJV',
+    ));
+    expect(lexicalResearchSource.concepts, isEmpty);
+    expect(
+        lexicalResearchSource.searches, contains(startsWith('strongs:G4102:')));
+  });
+
+  test('ordinary writing requests do not trigger Bible retrieval in any mode',
+      () async {
+    for (final mode in EdenAiMode.values) {
+      final retriever = _FakeRetriever();
+      final source = _FakeConceptResearchDataSource();
+      final result = await AIContextBuilder(
+        retriever,
+        researchDataSource: source,
+      ).build(EdenAiRequest(
+        mode: mode,
+        userMessage: 'Write a short poem about hope.',
+        translation: 'KJV',
+      ));
+
+      expect(retriever.queries, isEmpty, reason: mode.name);
+      expect(source.concepts, isEmpty, reason: mode.name);
+      expect(source.deepQueries, isEmpty, reason: mode.name);
+      expect(source.searches, isEmpty, reason: mode.name);
+      expect(result.evidencePackage.primaryScripture, isEmpty,
+          reason: mode.name);
+    }
+  });
+
+  test('preserves long supplied context without a character ceiling', () async {
+    final longNote = List.filled(10001, 'x').join();
+    final result = await AIContextBuilder(_FakeRetriever()).build(
+      EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Tell me something encouraging.',
+        context: [
+          EdenAiContextItem(
+            sourceType: EdenAiSourceType.note,
+            label: 'Long note',
+            content: longNote,
+          ),
+        ],
+      ),
+    );
+
+    expect(result.request.context, hasLength(1));
+    expect(result.request.context.single.label, 'Long note');
+    expect(result.request.context.single.content, longNote);
+  });
+
+  test('Ask retrieves every explicit passage in a compound request', () async {
+    final retriever = _FakeRetriever();
+    final result = await AIContextBuilder(retriever).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Compare Romans 5:1 and Ephesians 2:8-9.',
+        translation: 'KJV',
+      ),
+    );
+
+    expect(retriever.queries, ['Romans 5:1', 'Ephesians 2:8-9']);
+    expect(
+      result.retrievalPlan?.passageReferences,
+      ['Romans 5:1', 'Ephesians 2:8-9'],
+    );
+    expect(
+        result.researchTrail, contains(startsWith('Bible retrieval intents:')));
+  });
+
+  test('Ask makes one focused retrieval request with a small evidence budget',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'What does John 3:16 mean?',
+      translation: 'KJV',
+    );
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(result.request.mode, EdenAiMode.ask);
+    expect(retriever.queries, ['John 3:16']);
+    expect(retriever.limits, [3]);
     expect(result.request.context.single.label, 'John 3:16');
     expect(result.researchTrail, contains('Bible reference detected'));
+  });
+
+  test('Ask retrieves Scripture for explicit Bible topics, not ambiguous words',
+      () {
+    const planner = EdenAiModeWorkflowPlanner();
+
+    final general = planner.plan(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'What is love?',
+    ));
+    final scientific = planner.plan(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'What is the God particle?',
+    ));
+    final biblical = planner.plan(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'What does the Bible say about love?',
+    ));
+
+    expect(general.intent, EdenAiQuestionIntent.general);
+    expect(general.queries, isEmpty);
+    expect(scientific.intent, EdenAiQuestionIntent.general);
+    expect(scientific.queries, isEmpty);
+    expect(biblical.intent, EdenAiQuestionIntent.biblical);
+    expect(biblical.queries, isNotEmpty);
+  });
+
+  test('Ask keeps ordinary conversation out of unnecessary source retrieval',
+      () {
+    const planner = EdenAiModeWorkflowPlanner();
+    final plan = planner.plan(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'How are you today?',
+    ));
+
+    expect(plan.intent, EdenAiQuestionIntent.general);
+    expect(plan.queries, isEmpty);
+  });
+
+  test('Study requests verse-centered context for the identified passage',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study John 3:16 in context.',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(
+      retriever.queries,
+      ['John 3:16', 'John 3:16'],
+    );
+    expect(retriever.limits, [1, 5]);
+    expect(result.request.context, hasLength(2));
+    expect(result.request.context.first.label, 'Deep research');
+    expect(result.retrievalPlan?.contextRequirement,
+        BibleContextRequirement.surroundingVerses);
+    expect(result.request.mode, EdenAiMode.study);
+    expect(result.researchTrail, contains('Bible reference detected'));
+  });
+
+  test(
+      'Study retrieves a passage without treating its book as a lexical target',
+      () async {
+    final retriever = _FakeRetriever();
+    final research = _FakeResearchDataSource()
+      ..responses['strongs'] = [
+        const BibleResearchItem(
+          title: 'Genesis 6:1 Greek lexical evidence',
+          description: 'Passage-linked original-language records.',
+          provenance: 'local Bible research data',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'logos',
+            'Strong identifier': 'G3056',
+          },
+        ),
+      ]
+      ..occurrenceSummaries['G3056'] = const BibleResearchItem(
+        title: 'G3056 occurrence summary',
+        description: 'Counts from packaged Strong-linked records.',
+        provenance: 'Packaged Strong-linked occurrence table',
+        fields: {
+          'Occurrence records in packaged database': '330',
+          'Distinct verse records in packaged database': '300',
+        },
+      );
+
+    final result = await AIContextBuilder(
+      retriever,
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Explain Genesis 6',
+      translation: 'KJV',
+    ));
+
+    expect(result.request.mode, EdenAiMode.study);
+    expect(retriever.queries, contains('Genesis 6'));
+    expect(research.searches, isEmpty);
+  });
+
+  test('Study gathers lexical evidence for an explicit word question',
+      () async {
+    final research = _FakeResearchDataSource();
+    final result = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'What does the Greek word translated as agape mean?',
+      translation: 'KJV',
+    ));
+
+    expect(result.retrievalPlan, isNotNull);
+    expect(
+      result.researchTrail,
+      contains(startsWith('Question intent:')),
+    );
+    expect(
+      research.searches,
+      containsAll(<Matcher>[
+        contains('strongs:agape'),
+        contains('hebrew_lexicon:agape'),
+        contains('greek_lexicon:agape'),
+      ]),
+    );
+  });
+
+  test('Study Strong lookup uses the exact identifier', () async {
+    final research = _FakeResearchDataSource();
+    await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study Strong G26 in John 3:16.',
+      translation: 'KJV',
+    ));
+
+    expect(research.searches, contains(startsWith('strongs:G26')));
+  });
+
+  test('Study Cross-Reference requests route cross-reference retrieval',
+      () async {
+    final research = _FakeResearchDataSource();
+    await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Give me cross-references for John 3:16.',
+      translation: 'KJV',
+    ));
+
+    expect(
+        research.searches, contains(startsWith('cross_references:John 3:16')));
+  });
+
+  test(
+      'Study plans multiple investigation types for a multi-dimensional question',
+      () {
+    const planner = EdenAiModeWorkflowPlanner();
+    final plan = planner.plan(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage:
+          'Explain John 8:58 in its Greek, historical, and theological context, with cross-references.',
+      translation: 'KJV',
+    ));
+
+    expect(
+      plan.studyInvestigations,
+      containsAll(<EdenAiStudyInvestigation>[
+        EdenAiStudyInvestigation.passage,
+        EdenAiStudyInvestigation.originalLanguage,
+        EdenAiStudyInvestigation.historical,
+        EdenAiStudyInvestigation.theology,
+        EdenAiStudyInvestigation.crossReferences,
+      ]),
+    );
+  });
+
+  test('Study recognizes manuscript and textual criticism investigations', () {
+    final plan = const EdenAiModeWorkflowPlanner().plan(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage:
+          'Compare the Dead Sea Scrolls, Septuagint and Masoretic textual traditions.',
+    ));
+
+    expect(
+      plan.studyInvestigations,
+      containsAll(<EdenAiStudyInvestigation>[
+        EdenAiStudyInvestigation.manuscript,
+        EdenAiStudyInvestigation.textualCriticism,
+        EdenAiStudyInvestigation.comparison,
+      ]),
+    );
+  });
+
+  test('Study adaptive depth distinguishes direct, focused and deep requests',
+      () {
+    const planner = EdenAiModeWorkflowPlanner();
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.study,
+            userMessage: 'Who was Moses?',
+          ))
+          .depth,
+      EdenAiStudyDepth.standard,
+    );
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.study,
+            userMessage: 'What does the Greek word agape mean?',
+          ))
+          .depth,
+      EdenAiStudyDepth.standard,
+    );
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.study,
+            userMessage: 'Explain John 3:16 briefly.',
+          ))
+          .depth,
+      EdenAiStudyDepth.standard,
+    );
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.study,
+            userMessage:
+                'Investigate in full detail the historical, theological and literary context of Romans 10.',
+          ))
+          .depth,
+      EdenAiStudyDepth.deep,
+    );
+  });
+
+  test('Study retrieval resolves a short follow-up from the conversation',
+      () async {
+    final retriever = _FakeRetriever();
+    await AIContextBuilder(retriever).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'What happened after that?',
+      previousMessages: [
+        EdenAiMessage(
+          text: 'Explain the Babylonian exile.',
+          fromUser: true,
+        ),
+        EdenAiMessage(
+          text: 'The exile followed Jerusalem’s conquest.',
+          fromUser: false,
+        ),
+      ],
+      translation: 'KJV',
+    ));
+
+    expect(
+      retriever.queries.any(
+        (query) =>
+            query.toLowerCase().contains('babylonian') ||
+            query.toLowerCase().contains('exile'),
+      ),
+      isTrue,
+    );
+  });
+
+  test('Study retrieval does not reuse history for an unrelated new question',
+      () async {
+    final retriever = _FakeRetriever();
+    await AIContextBuilder(retriever).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Explain photosynthesis.',
+      previousMessages: [
+        EdenAiMessage(
+          text: 'Explain the Babylonian exile.',
+          fromUser: true,
+        ),
+        EdenAiMessage(
+          text: 'The exile followed Jerusalem’s conquest.',
+          fromUser: false,
+        ),
+      ],
+      translation: 'KJV',
+    ));
+
+    expect(retriever.queries, isEmpty);
+  });
+
+  test('Research gathers lexical evidence for an explicit word question',
+      () async {
+    final research = _FakeResearchDataSource();
+    await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage: 'Word study of love in John 3:16',
+      translation: 'KJV',
+    ));
+
+    expect(research.searches, contains('strongs:John 3:16:4'));
+    expect(research.searches, contains('hebrew_lexicon:love:4'));
+    expect(research.searches, contains('greek_lexicon:love:4'));
+    expect(research.deepQueries, isEmpty);
+  });
+
+  test('Research writing does not require or retrieve a lexical target',
+      () async {
+    for (final writingRequest in [
+      'Write a Facebook post about my new bakery.',
+      'Improve my English: I has a new bakery.',
+      'Make this sound more professional.',
+      'Turn these notes into an article.',
+    ]) {
+      final retriever = _FakeRetriever();
+      final research = _FakeResearchDataSource();
+      final result = await AIContextBuilder(
+        retriever,
+        researchDataSource: research,
+      ).build(EdenAiRequest(
+        mode: EdenAiMode.research,
+        userMessage: writingRequest,
+      ));
+
+      expect(result.request.mode, EdenAiMode.research, reason: writingRequest);
+      expect(result.request.context, isEmpty, reason: writingRequest);
+      expect(retriever.queries, isEmpty, reason: writingRequest);
+      expect(research.searches, isEmpty, reason: writingRequest);
+    }
+  });
+
+  test('Study passage summaries retrieve Scripture without lexical lookup',
+      () async {
+    final retriever = _FakeRetriever();
+    final research = _FakeResearchDataSource();
+
+    final result = await AIContextBuilder(
+      retriever,
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Summarize Genesis 6.',
+      translation: 'KJV',
+    ));
+
+    expect(result.request.mode, EdenAiMode.study);
+    expect(retriever.queries, contains('Genesis 6'));
+    expect(research.searches, isEmpty);
+  });
+
+  test('unexpected local research exceptions are surfaced as retrieval status',
+      () async {
+    final research = _FakeResearchDataSource()..throwOnDeepResearch = true;
+    final result = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study John 3:16 in context',
+      translation: 'KJV',
+    ));
+
+    expect(result.request.researchRetrievalFailed, isTrue);
+    expect(
+      result.request.context.any(
+        (item) => item.label == 'Deep research dataset',
+      ),
+      isTrue,
+    );
+    expect(
+      result.researchTrail,
+      contains(
+          'At least one requested local research query could not be completed'),
+    );
+  });
+
+  test('clearly general and current questions do not trigger Bible retrieval',
+      () async {
+    for (final question in [
+      'How does photosynthesis work?',
+      'What is 25 percent of 800?',
+      'What are the latest developments in space exploration?',
+    ]) {
+      final retriever = _FakeRetriever();
+      final result = await AIContextBuilder(retriever).build(EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: question,
+      ));
+
+      expect(retriever.queries, isEmpty);
+      expect(result.request.context, isEmpty);
+      expect(result.researchTrail,
+          contains('Local Bible retrieval was not used for this question'));
+    }
+  });
+
+  test('chooses focused or deeper response depth from the request', () async {
+    final builder = AIContextBuilder(_FakeRetriever());
+    final direct = await builder.build(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'What is hope?',
+    ));
+    final analytical = await builder.build(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage:
+          'Compare the arguments for and against divine sovereignty and human responsibility.',
+    ));
+    final conciseStudy = await builder.build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Explain John 3:16 briefly.',
+    ));
+
+    expect(direct.request.depth, EdenAiStudyDepth.standard);
+    expect(analytical.request.depth, EdenAiStudyDepth.deep);
+    expect(conciseStudy.request.depth, EdenAiStudyDepth.standard);
+  });
+
+  test('reports retrieval failure and preserves a provider-ready request',
+      () async {
+    final result = await AIContextBuilder(_UnavailableRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'Who is Jesus?',
+        translation: 'KJV',
+      ),
+    );
+
+    expect(result.request.context, isEmpty);
+    expect(result.request.bibleRetrievalFailed, isTrue);
+    expect(
+      result.researchTrail,
+      contains('Local Bible retrieval failed; no search result is available'),
+    );
+    expect(
+      result.researchTrail,
+      isNot(contains('No matching local Scripture record found')),
+    );
+  });
+
+  test(
+      'deep-research KJV records are not substituted for an unselected version',
+      () async {
+    final research = _FakeResearchDataSource()
+      ..deepResponses.add(const BibleResearchItem(
+        title: 'John 3:16',
+        description: 'KJV-only text',
+        provenance: 'KJV Scripture',
+      ));
+
+    final result = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study John 3:16 in context',
+    ));
+
+    expect(result.request.translation, isNull);
+    expect(
+      result.request.context.any((item) => item.content == 'KJV-only text'),
+      isFalse,
+    );
+    expect(
+      result.request.context.any(
+        (item) => item.label == 'Bible text not supplied',
+      ),
+      isTrue,
+    );
+  });
+
+  test('reserves evidence space for fresh Scripture when study context exists',
+      () async {
+    final retriever = _FakeRetriever();
+    final request = EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'Who is Jesus?',
+      translation: 'KJV',
+      context: [
+        for (var index = 0; index < 5; index++)
+          EdenAiContextItem(
+            sourceType: EdenAiSourceType.note,
+            label: 'Note $index',
+            content: 'Study note $index',
+          ),
+      ],
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(result.request.context, hasLength(3));
+    expect(
+      result.request.context.map((item) => item.label),
+      ['Note 0', 'Note 1', 'jesus'],
+    );
+    expect(result.request.context.last.sourceType, EdenAiSourceType.scripture);
+    expect(retriever.limits, [1]);
+  });
+
+  test('runs independent lookups concurrently and keeps plan ordering',
+      () async {
+    final retriever = _ConcurrentRetriever();
+
+    final result = await AIContextBuilder(retriever).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.study,
+        userMessage: 'Study the biblical themes of faith and hope',
+        translation: 'KJV',
+      ),
+    );
+
+    expect(retriever.maximumConcurrentRequests, 2);
+    expect(retriever.queries, ['faith', 'hope']);
+    expect(
+      result.request.context.map((item) => item.label),
+      ['Deep research', 'faith', 'hope'],
+    );
+  });
+
+  test('runs local Scripture retrieval with concurrent research evidence',
+      () async {
+    final researchDataSource = _SignalingResearchDataSource();
+    final researchLookupsStarted = Future.wait([
+      researchDataSource.searchStarted.future,
+      researchDataSource.deepResearchStarted.future,
+    ]).then<void>((_) {});
+    final result = await AIContextBuilder(
+      _WaitForResearchRetriever(researchLookupsStarted),
+      researchDataSource: researchDataSource,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.themeAnalysis,
+      userMessage: 'Analyze the theme of love in John 3:16',
+      translation: 'KJV',
+    ));
+
+    expect(result.request.context, isNotEmpty);
+  });
+
+  test('keeps successful evidence when another concurrent lookup fails',
+      () async {
+    final result = await AIContextBuilder(_PartiallyUnavailableRetriever())
+        .build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study the biblical themes of faith and hope',
+      translation: 'KJV',
+    ));
+
+    expect(result.request.context.map((item) => item.label),
+        ['Deep research', 'faith']);
+    expect(result.request.bibleRetrievalFailed, isTrue);
+    expect(
+      result.researchTrail,
+      contains(
+          '1 local KJV Scripture record(s) supplied before a retrieval failure; evidence may be incomplete'),
+    );
+  });
+
+  test('recognizes a biblical-person question as suitable for Bible retrieval',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'What does Moses teach about the law?',
+      translation: 'KJV',
+    );
+
+    await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, ['moses OR law']);
+  });
+
+  test('Research Compare retrieves each explicit passage separately', () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Research John 3:16 and Romans 8:1',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(
+      retriever.queries,
+      ['John 3:16', 'Romans 8:1'],
+    );
+    expect(retriever.limits, [6, 6]);
+    expect(
+      result.request.context
+          .where((item) => item.sourceType == EdenAiSourceType.scripture)
+          .map((item) => item.subject),
+      ['John 3:16', 'Romans 8:1'],
+    );
+  });
+
+  test('Research Compare gathers balanced evidence separately for references',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Compare John 3:16 with Romans 8:1',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, ['John 3:16', 'Romans 8:1']);
+    expect(retriever.limits, [6, 6]);
+    expect(
+      result.request.context
+          .where((item) => item.sourceType == EdenAiSourceType.scripture)
+          .map((item) => item.subject),
+      ['John 3:16', 'Romans 8:1'],
+    );
+  });
+
+  test('Research Compare reserves a bounded slot for existing study context',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Compare John 3:16 with Romans 8:1',
+      translation: 'KJV',
+      context: [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.note,
+          label: 'My note',
+          content: 'Keep my study note.',
+        ),
+      ],
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.limits, [6, 6]);
+    expect(result.request.context, hasLength(4));
+    expect(
+      result.request.context.any((item) => item.label == 'My note'),
+      isTrue,
+    );
+  });
+
+  test('Research Compare extracts and retains two named subjects independently',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Compare faith and works',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, ['faith', 'works']);
+    expect(retriever.limits, [6, 6]);
+    expect(
+      result.request.context
+          .where((item) => item.sourceType == EdenAiSourceType.scripture)
+          .map((item) => item.subject),
+      ['faith', 'works'],
+    );
+  });
+
+  test('Research Compare does not search the Bible corpus for general subjects',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Compare the Apollo program and the Artemis program',
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, isEmpty);
+    expect(
+      result.researchTrail,
+      contains('Local Bible retrieval was not used for this question'),
+    );
+    expect(result.request.context, isEmpty);
+  });
+
+  test('Research Compare searches only biblical subjects in mixed comparisons',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Compare Abraham and the Roman Republic',
+      translation: 'KJV',
+    );
+
+    await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, ['Abraham']);
+  });
+
+  test('general Deep Theme Analysis does not query Bible-only topic data',
+      () async {
+    final retriever = _FakeRetriever();
+    final research = _FakeResearchDataSource();
+
+    final result = await AIContextBuilder(
+      retriever,
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.themeAnalysis,
+      depth: EdenAiStudyDepth.deep,
+      userMessage: 'Analyze the themes of Hamlet',
+    ));
+
+    expect(retriever.queries, isEmpty);
+    expect(research.searches, isEmpty);
+    expect(research.deepQueries, isEmpty);
+    expect(result.request.context, isEmpty);
+  });
+
+  test('Research Compare retrieves every named subject', () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage:
+          'Compare faith versus hope versus grace versus mercy in the Bible',
+      translation: 'KJV',
+    );
+
+    await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, ['faith', 'hope', 'grace', 'mercy']);
+  });
+
+  test('Research Compare understands difference and compare-to phrasings',
+      () async {
+    final differenceRetriever = _FakeRetriever();
+    final compareToRetriever = _FakeRetriever();
+
+    await AIContextBuilder(differenceRetriever).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'What is the difference between faith and works?',
+      translation: 'KJV',
+    ));
+    await AIContextBuilder(compareToRetriever).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'How does grace compare to law?',
+      translation: 'KJV',
+    ));
+
+    expect(differenceRetriever.queries, ['faith', 'works']);
+    expect(compareToRetriever.queries, ['grace', 'law']);
+  });
+
+  test('Research automatically handles an underspecified comparison', () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.compare,
+      userMessage: 'Compare Jesus’ message',
+      translation: 'KJV',
+    );
+
+    await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, isNotEmpty);
+  });
+
+  test('Research lexical requests retrieve lexical records and linked passage',
+      () async {
+    final retriever = _FakeRetriever();
+    final research = _FakeResearchDataSource()
+      ..responses['strongs'] = [
+        const BibleResearchItem(
+          title: 'H157 · Hebrew',
+          description: 'To love',
+          provenance:
+              'Strong-linked KJV occurrence; no verified Strong’s definition matched',
+          fields: {
+            'Language': 'Hebrew',
+            'Lemma': 'אָהַב',
+            'Strong identifier': 'H157',
+            'Transliteration': 'ahab',
+          },
+          references: [
+            BibleResearchReference(
+              book: 'John',
+              chapter: 3,
+              verse: 16,
+              text: 'For God so loved the world...',
+            ),
+          ],
+        ),
+      ]
+      ..responses['hebrew_lexicon'] = [
+        const BibleResearchItem(
+          title: 'אָהַב',
+          description: 'To love',
+          provenance: 'Hebrew lexicon · verified database record',
+          fields: {
+            'Language': 'Hebrew',
+            'Lemma': 'אָהַב',
+            'Strong identifiers': 'H157',
+            'Transliteration': 'ahab',
+          },
+        ),
+      ];
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage: 'Word study of love',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(
+      retriever,
+      researchDataSource: research,
+    ).build(request);
+
+    expect(retriever.queries, ['John 3:16']);
+    expect(
+      research.searches.map((entry) => entry.split(':').first),
+      containsAll(['strongs', 'hebrew_lexicon', 'greek_lexicon']),
+    );
+    expect(research.searches, isNot(contains(startsWith('morphology:'))));
+    expect(
+      research.searches,
+      contains('hebrew_lexicon:love:4'),
+    );
+    expect(
+      result.request.context.any(
+        (item) =>
+            item.sourceType == EdenAiSourceType.research &&
+            item.label.contains('H157'),
+      ),
+      isTrue,
+    );
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.research &&
+          item.label == 'אָהַב'),
+      isTrue,
+    );
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.scripture &&
+          item.label == 'John 3:16' &&
+          item.translation == 'KJV'),
+      isTrue,
+    );
+    expect(result.request.researchRetrievalFailed, isFalse);
+  });
+
+  test('Research retrieves Greek lexicon and contextual usage for a named word',
+      () async {
+    final research = _FakeResearchDataSource()
+      ..responses['strongs'] = [
+        const BibleResearchItem(
+          title: 'G3056 · Greek · λόγος',
+          description: 'KJV usage of the attested Greek form.',
+          provenance: 'Greek word morphology and Strong-linked KJV usage',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'λόγος',
+            'Strong identifier': 'G3056',
+          },
+        ),
+      ]
+      ..responses['greek_lexicon'] = [
+        const BibleResearchItem(
+          title: 'G3056 · λόγος',
+          description: 'Source-reported lexical definition.',
+          provenance: 'Updated Greek lexicon',
+        ),
+      ];
+
+    final result = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage:
+          'Explain the Greek word λόγος in John 1:1 and its usage in context.',
+      translation: 'KJV',
+    ));
+
+    expect(
+      research.searches.map((entry) => entry.split(':').first),
+      containsAll(['strongs', 'greek_lexicon']),
+    );
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.research &&
+          item.label == 'G3056 · λόγος'),
+      isTrue,
+    );
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.scripture &&
+          item.label == 'John 1:1'),
+      isTrue,
+    );
+    expect(result.request.researchRetrievalFailed, isFalse);
+  });
+
+  test('AI context includes exact translation-aware word and phrase evidence',
+      () async {
+    final wordResearch = _FakeResearchDataSource()
+      ..englishWordSummaries['love'] = const BibleResearchItem(
+        title: 'love · exact English occurrences',
+        description: '3 stored token occurrence(s) in 3 distinct verse(s).',
+        provenance: 'KJV word_occurrence',
+        fields: {
+          'Translation': 'KJV',
+          'Occurrence records in packaged database': '3',
+        },
+      );
+    final wordResult = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: wordResearch,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage: 'Word study of love',
+      translation: 'KJV',
+    ));
+
+    expect(wordResearch.englishWordLookups, ['love:KJV:8']);
+    expect(
+      wordResult.evidencePackage.researchRecords
+          .any((item) => item.label == 'love · exact English occurrences'),
+      isTrue,
+    );
+
+    final phraseResearch = _FakeResearchDataSource()
+      ..englishPhraseSummaries['new birth'] = const BibleResearchItem(
+        title: 'new birth · exact phrase occurrences',
+        description: '2 stored phrase occurrence(s) in 2 distinct verse(s).',
+        provenance: 'KJV exact phrase',
+      );
+    final phraseResult = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: phraseResearch,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.ask,
+      userMessage: 'Show every occurrence of "new birth"',
+      translation: 'KJV',
+    ));
+
+    expect(phraseResearch.englishPhraseLookups, ['new birth:KJV:8']);
+    expect(
+      phraseResult.evidencePackage.researchRecords
+          .any((item) => item.label == 'new birth · exact phrase occurrences'),
+      isTrue,
+    );
+  });
+
+  test('exact English occurrences are skipped when no translation is selected',
+      () async {
+    final research = _FakeResearchDataSource();
+    final result = await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.research,
+      userMessage: 'Word study of love',
+    ));
+
+    expect(research.englishWordLookups, isEmpty);
+    expect(result.request.researchRetrievalFailed, isFalse);
+    expect(
+      result.evidencePackage.coverageWarnings,
+      contains(
+        contains(
+            'no Bible translation is selected; no version was substituted'),
+      ),
+    );
+  });
+
+  test(
+      'Research identifies explicit natural-language and original-script terms',
+      () async {
+    for (final (question, target) in [
+      ('Word study of love', 'love'),
+      ('λόγος', 'λόγος'),
+      ('What does the Greek word λόγος mean?', 'λόγος'),
+      ('אֱלֹהִים', 'אֱלֹהִים'),
+      ('What does the Hebrew word אֱלֹהִים mean?', 'אֱלֹהִים'),
+      ('What does agape mean?', 'agape'),
+    ]) {
+      final research = _FakeResearchDataSource();
+      await AIContextBuilder(
+        _FakeRetriever(),
+        researchDataSource: research,
+      ).build(EdenAiRequest(
+        mode: EdenAiMode.research,
+        userMessage: question,
+      ));
+
+      final categories =
+          research.searches.map((entry) => entry.split(':').first).toSet();
+      final hasGreekScript =
+          RegExp(r'[\u0370-\u03FF\u1F00-\u1FFF]').hasMatch(target);
+      final hasHebrewScript = RegExp(r'[\u0590-\u05FF]').hasMatch(target);
+      if (hasGreekScript) {
+        expect(research.searches, isNot(contains('strongs:$target:6')),
+            reason: question);
+        expect(categories, isNot(contains('hebrew_lexicon')), reason: question);
+        expect(categories, contains('greek_lexicon'), reason: question);
+      }
+      if (hasHebrewScript) {
+        expect(research.searches, isNot(contains('strongs:$target:6')),
+            reason: question);
+        expect(categories, isNot(contains('greek_lexicon')), reason: question);
+        expect(categories, contains('hebrew_lexicon'), reason: question);
+      }
+      if (!hasGreekScript && !hasHebrewScript) {
+        expect(
+          research.searches,
+          contains('strongs:$target:6'),
+          reason: question,
+        );
+        expect(categories, contains('hebrew_lexicon'), reason: question);
+        expect(categories, contains('greek_lexicon'), reason: question);
+      }
+    }
+  });
+
+  test('Cross-Reference uses stored derived cross-reference records', () async {
+    final retriever = _FakeRetriever();
+    final research = _FakeResearchDataSource()
+      ..responses['cross_references'] = [
+        const BibleResearchItem(
+          title: 'Romans 8:1',
+          description: 'There is therefore now no condemnation...',
+          provenance:
+              'Derived lexical Strong’s overlap; not a published cross-reference source',
+          fields: {
+            'Relationship': 'LEXICAL_STRONG_OVERLAP',
+            'Shared Strong-linked terms': '2',
+          },
+          references: [
+            BibleResearchReference(
+              book: 'Romans',
+              chapter: 8,
+              verse: 1,
+              text: 'There is therefore now no condemnation...',
+            ),
+          ],
+        ),
+      ];
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.crossReference,
+      userMessage: 'Find cross references for John 3:16',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(
+      retriever,
+      researchDataSource: research,
+    ).build(request);
+
+    expect(research.searches.single, startsWith('cross_references:John 3:16:'));
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.research &&
+          item.source.contains('not a published cross-reference source')),
+      isTrue,
+    );
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.scripture &&
+          item.label == 'Romans 8:1'),
+      isTrue,
+    );
+  });
+
+  test('Theme Analysis retrieves a verse when its theme is not named yet',
+      () async {
+    final retriever = _FakeRetriever();
+    const request = EdenAiRequest(
+      mode: EdenAiMode.research,
+      researchOption: EdenAiResearchOption.themeAnalysis,
+      userMessage: 'Analyze the themes in John 3:16',
+      translation: 'KJV',
+    );
+
+    final result = await AIContextBuilder(retriever).build(request);
+
+    expect(retriever.queries, ['John 3:16']);
+    expect(
+      result.request.context.any((item) =>
+          item.sourceType == EdenAiSourceType.scripture &&
+          item.label == 'John 3:16'),
+      isTrue,
+    );
+    expect(
+      result.researchTrail,
+      contains('Automatically selected local research strategy: themeAnalysis'),
+    );
+  });
+
+  test('mode determines depth without a separate depth selection', () {
+    const planner = EdenAiModeWorkflowPlanner();
+
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.ask,
+            depth: EdenAiStudyDepth.deep,
+            userMessage: 'Who is Jesus?',
+          ))
+          .depth,
+      EdenAiStudyDepth.standard,
+    );
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.study,
+            userMessage: 'Study faith',
+          ))
+          .depth,
+      EdenAiStudyDepth.deep,
+    );
+    expect(
+      planner
+          .plan(const EdenAiRequest(
+            mode: EdenAiMode.research,
+            userMessage: 'Study faith',
+          ))
+          .depth,
+      EdenAiStudyDepth.deep,
+    );
   });
 }

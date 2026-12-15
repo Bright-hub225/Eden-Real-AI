@@ -28,7 +28,6 @@ class Profile {
   String get roleLabel => switch (role) {
         'admin' => 'Administrator',
         'researcher' => 'Researcher',
-        'customer' => 'Eden customer',
         'user' => 'Eden user',
         _ => 'Role unavailable',
       };

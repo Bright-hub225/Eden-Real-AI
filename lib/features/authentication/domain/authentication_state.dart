@@ -5,7 +5,8 @@ enum AuthenticationStatus { unauthenticated, authenticating, authenticated, erro
 class AuthenticationState {
   const AuthenticationState({required this.status, this.user, this.message});
 
-  const AuthenticationState.unauthenticated() : this(status: AuthenticationStatus.unauthenticated);
+  const AuthenticationState.unauthenticated({String? message})
+      : this(status: AuthenticationStatus.unauthenticated, message: message);
 
   final AuthenticationStatus status;
   final AuthUser? user;

@@ -2,6 +2,8 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { randomUUID } from 'node:crypto';
 import type { GatewayConfig } from './config.js';
 import type { EdenRequest } from './request.js';
+import { parseInvestigationState, type InvestigationState } from './investigation.js';
+import { measureRequestStage } from './performance_telemetry.js';
 
 export type UsageRecord = {
   userId: string;
@@ -17,6 +19,15 @@ export type UsageRecord = {
 };
 
 export type ResearchEvent = { type: string; data: Record<string, unknown> };
+export type InvestigationItem = {
+  type: 'action' | 'evidence' | 'finding' | 'question' | 'stage' | 'interpretation' | 'contradiction';
+  key: string;
+  payload: Record<string, unknown>;
+};
+export type StoredInvestigation = {
+  state: InvestigationState;
+  revision: number;
+};
 
 export class SupabasePersistenceError extends Error {
   readonly operation: 'select' | 'insert' | 'update' | 'delete';
@@ -58,11 +69,27 @@ export class AccessDeniedError extends Error {
 export interface GatewayPersistence {
   resolveConversation(userId: string, request: EdenRequest): Promise<string | null>;
   saveMessage(userId: string, conversationId: string, role: 'user' | 'assistant', content: string, metadata?: Record<string, unknown>): Promise<string>;
-  saveCitation(userId: string, messageId: string, citation: { label: string; content: string; sourceType: string }): Promise<void>;
-  startResearch(userId: string, request: EdenRequest): Promise<string | null>;
+  replaceMessageTurn(userId: string, conversationId: string, userSequenceNumber: number, question: string, answer: string, mode: string, model: string): Promise<void>;
+  saveCitation(userId: string, messageId: string, citation: { label: string; content: string; sourceType: string; source?: string }): Promise<void>;
+  startResearch(userId: string, request: EdenRequest, conversationId?: string | null): Promise<string | null>;
   recordResearchEvent(userId: string, sessionId: string | null, event: ResearchEvent): Promise<void>;
   completeResearch(userId: string, sessionId: string | null, status: 'completed' | 'archived'): Promise<void>;
+  loadInvestigation(userId: string, sessionId: string | null): Promise<StoredInvestigation | null>;
+  saveInvestigation(
+    userId: string,
+    sessionId: string | null,
+    state: InvestigationState,
+    items: InvestigationItem[],
+    expectedRevision: number,
+  ): Promise<number>;
   recordUsage(record: UsageRecord): Promise<void>;
+}
+
+export class InvestigationRevisionConflictError extends Error {
+  constructor() {
+    super('Investigation checkpoint changed during continuation');
+    this.name = 'InvestigationRevisionConflictError';
+  }
 }
 
 export class SupabasePersistence implements GatewayPersistence {
@@ -81,47 +108,131 @@ export class SupabasePersistence implements GatewayPersistence {
       if (!data) throw new AccessDeniedError();
       return data.id as string;
     }
-    const { data, error } = await this.client.from('ai_conversations').insert({ user_id: userId, title: request.question.slice(0, 80), mode: request.mode, is_incognito: false }).select('id').single();
+    const { data, error } = await this.client.from('ai_conversations').insert({ user_id: userId, title: request.question.slice(0, 80), mode: request.mode, incognito: false }).select('id').single();
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_conversations', 'Conversation creation failed');
     if (!data) throw new SupabasePersistenceError('Conversation creation failed', { operation: 'insert', table: 'ai_conversations', errorMessage: 'No conversation data returned' });
     return data.id as string;
   }
 
   async saveMessage(userId: string, conversationId: string, role: 'user' | 'assistant', content: string, metadata: Record<string, unknown> = {}): Promise<string> {
-    const sequenceNumber = await this.getNextSequenceNumber(conversationId, userId);
-    const { data, error } = await this.client.from('ai_messages').insert({ user_id: userId, conversation_id: conversationId, role, content, sequence_number: sequenceNumber, metadata }).select('id').single();
+    const sequenceNumber = await measureRequestStage(
+      'persistence.sequence_lookup',
+      () => this.getNextSequenceNumber(conversationId, userId),
+    );
+    const { data, error } = await measureRequestStage(
+      'persistence.message_insert',
+      async () => await this.client.from('ai_messages').insert({
+        user_id: userId,
+        conversation_id: conversationId,
+        role,
+        content,
+        sequence_number: sequenceNumber,
+        metadata,
+      }).select('id').single(),
+    );
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_messages', 'Message persistence failed');
     if (!data) throw new SupabasePersistenceError('Message persistence failed', { operation: 'insert', table: 'ai_messages', errorMessage: 'No message data returned' });
-    await this.touchConversation(userId, conversationId);
+    await measureRequestStage(
+      'persistence.conversation_touch',
+      () => this.touchConversation(userId, conversationId),
+    );
     return data.id as string;
   }
 
+  async replaceMessageTurn(
+    userId: string,
+    conversationId: string,
+    userSequenceNumber: number,
+    question: string,
+    answer: string,
+    mode: string,
+    model: string,
+  ): Promise<void> {
+    const { error } = await this.client.rpc('replace_eden_ai_message_turn', {
+      p_user_id: userId,
+      p_conversation_id: conversationId,
+      p_user_sequence_number: userSequenceNumber,
+      p_question: question,
+      p_answer: answer,
+      p_mode: mode,
+      p_model: model,
+    });
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'update',
+        'ai_messages',
+        'Edited message persistence failed',
+      );
+    }
+  }
+
   async saveCitation(userId: string, messageId: string, citation: { label: string; content: string; sourceType: string; source?: string }): Promise<void> {
-    const { data: message, error: messageError } = await this.client.from('ai_messages').select('id, conversation_id, user_id').eq('id', messageId).eq('user_id', userId).maybeSingle();
+    const { data: message, error: messageError } = await measureRequestStage(
+      'persistence.citation_ownership_lookup',
+      async () => await this.client.from('ai_messages')
+        .select('id, conversation_id, user_id')
+        .eq('id', messageId)
+        .eq('user_id', userId)
+        .maybeSingle(),
+    );
     if (messageError) throw wrapSupabaseError(messageError, 'select', 'ai_messages', 'Citation message ownership check failed');
     if (!message) throw new AccessDeniedError();
 
     const payload = {
       message_id: messageId,
-      conversation_id: message.conversation_id,
       user_id: userId,
-      citation_type: citation.sourceType,
-      reference: citation.label,
-      source: citation.source ?? null,
       source_type: citation.sourceType,
-      metadata: {
-        content: citation.content,
-        label: citation.label,
-      },
+      source_label: citation.label,
+      content: citation.content,
+      reference: citation.source ?? null,
     };
 
-    const { error } = await this.client.from('ai_citations').insert(payload);
+    const { error } = await measureRequestStage(
+      'persistence.citation_insert',
+      async () => await this.client.from('ai_citations').insert(payload),
+    );
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_citations', 'Citation persistence failed');
   }
 
-  async startResearch(userId: string, request: EdenRequest): Promise<string | null> {
+  async startResearch(
+    userId: string,
+    request: EdenRequest,
+    conversationId: string | null = request.conversationId ?? null,
+  ): Promise<string | null> {
     if (request.incognito) return null;
-    const { data, error } = await this.client.from('research_sessions').insert({ user_id: userId, title: request.question.slice(0, 80), description: `Eden AI ${request.mode} request`, status: 'active' }).select('id').single();
+    if (request.resumeInvestigationId) {
+      const { data, error } = await this.client
+        .from('research_sessions')
+        .select('id, conversation_id')
+        .eq('id', request.resumeInvestigationId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (error) {
+        throw wrapSupabaseError(
+          error,
+          'select',
+          'research_sessions',
+          'Investigation ownership lookup failed',
+        );
+      }
+      if (!data || data.conversation_id !== conversationId) {
+        throw new AccessDeniedError();
+      }
+      return data.id as string;
+    }
+    const { data, error } = await this.client
+      .from('research_sessions')
+      .insert({
+        user_id: userId,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+        title: request.question.slice(0, 80),
+        description: `Eden AI ${request.mode} investigation`,
+        status: 'active',
+        completed_at: null,
+      })
+      .select('id')
+      .single();
     if (error) throw wrapSupabaseError(error, 'insert', 'research_sessions', 'Research session creation failed');
     if (!data) throw new SupabasePersistenceError('Research session creation failed', { operation: 'insert', table: 'research_sessions', errorMessage: 'No research session data returned' });
     return data.id as string;
@@ -133,21 +244,13 @@ export class SupabasePersistence implements GatewayPersistence {
     if (sessionError) throw wrapSupabaseError(sessionError, 'select', 'research_sessions', 'Research session ownership check failed');
     if (!session) throw new AccessDeniedError();
 
-    const payload = {
+    const { error } = await this.client.from('research_events').insert({
       session_id: sessionId,
       user_id: userId,
-      item_type: event.type,
-      metadata: event.data,
-      content: typeof event.data.content === 'string' ? event.data.content : JSON.stringify(event.data),
-      reference: typeof event.data.reference === 'string' ? event.data.reference : null,
-      title: typeof event.data.title === 'string' ? event.data.title : null,
-      source: typeof event.data.source === 'string' ? event.data.source : null,
-      provenance_type: typeof event.data.provenanceType === 'string' ? event.data.provenanceType : null,
-      source_identifier: typeof event.data.sourceIdentifier === 'string' ? event.data.sourceIdentifier : null,
-    };
-
-    const { error } = await this.client.from('research_session_items').insert(payload);
-    if (error) throw wrapSupabaseError(error, 'insert', 'research_session_items', 'Research event persistence failed');
+      event_type: event.type,
+      event_data: event.data,
+    });
+    if (error) throw wrapSupabaseError(error, 'insert', 'research_events', 'Research event persistence failed');
   }
 
   async completeResearch(userId: string, sessionId: string | null, status: 'completed' | 'archived'): Promise<void> {
@@ -156,28 +259,110 @@ export class SupabasePersistence implements GatewayPersistence {
     if (error) throw wrapSupabaseError(error, 'update', 'research_sessions', 'Research session update failed');
   }
 
+  async loadInvestigation(
+    userId: string,
+    sessionId: string | null,
+  ): Promise<StoredInvestigation | null> {
+    if (!sessionId) return null;
+    const { data, error } = await this.client
+      .from('research_sessions')
+      .select('investigation_state, investigation_revision')
+      .eq('id', sessionId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) throw wrapSupabaseError(error, 'select', 'research_sessions', 'Investigation checkpoint lookup failed');
+    if (!data) throw new AccessDeniedError();
+    const rawState = data.investigation_state;
+    const revision = data.investigation_revision;
+    if (
+      rawState &&
+      typeof rawState === 'object' &&
+      !Array.isArray(rawState) &&
+      Object.keys(rawState).length === 0 &&
+      revision === 0
+    ) {
+      return null;
+    }
+    const state = parseInvestigationState(rawState);
+    if (
+      !state ||
+      !Number.isSafeInteger(revision) ||
+      revision < 0
+    ) {
+      throw new SupabasePersistenceError(
+        'Stored investigation checkpoint is invalid',
+        { operation: 'select', table: 'research_sessions' },
+      );
+    }
+    return {
+      state,
+      revision: revision as number,
+    };
+  }
+
+  async saveInvestigation(
+    userId: string,
+    sessionId: string | null,
+    state: InvestigationState,
+    items: InvestigationItem[],
+    expectedRevision: number,
+  ): Promise<number> {
+    if (!sessionId) {
+      throw new SupabasePersistenceError(
+        'Cannot persist an investigation without a research session',
+        { operation: 'update', table: 'research_sessions' },
+      );
+    }
+    const { data, error } = await this.client.rpc(
+      'save_eden_ai_investigation_checkpoint',
+      {
+        p_user_id: userId,
+        p_session_id: sessionId,
+        p_expected_revision: expectedRevision,
+        p_state: state,
+        p_items: items.map((item) => ({
+          type: item.type,
+          key: item.key,
+          payload: item.payload,
+        })),
+      },
+    );
+    if (error?.code === '40001') throw new InvestigationRevisionConflictError();
+    if (error?.code === '42501') throw new AccessDeniedError();
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'update',
+        'research_sessions',
+        'Investigation checkpoint save failed',
+      );
+    }
+    if (
+      typeof data !== 'number' ||
+      !Number.isSafeInteger(data) ||
+      data !== expectedRevision + 1
+    ) {
+      throw new SupabasePersistenceError(
+        'Investigation checkpoint save returned an invalid revision',
+        { operation: 'update', table: 'research_sessions' },
+      );
+    }
+    return data;
+  }
+
   async recordUsage(record: UsageRecord): Promise<void> {
-    const totalTokens = record.inputTokens != null && record.outputTokens != null ? record.inputTokens + record.outputTokens : null;
-    const payload = {
+    const { error } = await this.client.from('ai_usage_events').insert({
       user_id: record.userId,
+      request_id: record.requestId,
       conversation_id: record.conversationId,
-      event_type: record.status === 'completed' ? 'request_completed' : 'request_failed',
-      model_name: record.model,
+      model: record.model,
+      provider: record.provider,
       input_tokens: record.inputTokens,
       output_tokens: record.outputTokens,
-      total_tokens: totalTokens,
       latency_ms: record.latencyMs,
-      success: record.status === 'completed',
-      error_code: record.status === 'failed' ? 'request_failed' : null,
-      metadata: {
-        requestId: record.requestId,
-        provider: record.provider,
-        status: record.status,
-        ...(record.errorMessage ? { errorMessage: record.errorMessage } : {}),
-      },
-    };
-
-    const { error } = await this.client.from('ai_usage_events').insert(payload);
+      status: record.status,
+      error_message: record.errorMessage ?? null,
+    });
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_usage_events', 'Usage persistence failed');
   }
 

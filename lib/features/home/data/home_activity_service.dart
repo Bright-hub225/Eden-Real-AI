@@ -1,5 +1,6 @@
 import '../../bible/data/bible_repository.dart';
 import '../../study/data/user_study_repository.dart';
+import '../../../core/database/database_models.dart';
 import '../domain/home_dashboard.dart';
 
 class HomeActivityService {
@@ -9,8 +10,16 @@ class HomeActivityService {
   final UserStudyRepository _userStudyRepository;
 
   Future<HomeDashboardData> load() async {
-    final dailyVerse = await _bibleRepository.loadDailyVerse();
-    final summary = await _userStudyRepository.summary();
+    late final BibleVerse? dailyVerse;
+    late final UserStudySummary summary;
+    await Future.wait<void>([
+      _bibleRepository.loadDailyVerse().then<void>((value) {
+        dailyVerse = value;
+      }),
+      _userStudyRepository.summary().then<void>((value) {
+        summary = value;
+      }),
+    ]);
     return HomeDashboardData(dailyVerse: dailyVerse, studySummary: summary, isOffline: true);
   }
 }

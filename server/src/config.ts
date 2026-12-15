@@ -6,6 +6,8 @@ export type GatewayConfig = {
   openAiModel: string;
   openAiBaseUrl: string;
   edenAllowedOrigin: string;
+  tavilyApiKey?: string;
+  tavilyBaseUrl?: string;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
@@ -17,12 +19,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
 
   return {
     port: parsePort(required('PORT')),
-    supabaseUrl: required('SUPABASE_URL'),
+    supabaseUrl: parseHttpUrl(required('SUPABASE_URL'), 'SUPABASE_URL', true),
     supabaseServiceRoleKey: required('SUPABASE_SERVICE_ROLE_KEY'),
     openAiApiKey: required('OPENAI_API_KEY'),
     openAiModel: required('OPENAI_MODEL'),
-    openAiBaseUrl: required('OPENAI_BASE_URL').replace(/\/$/, ''),
-    edenAllowedOrigin: required('EDEN_ALLOWED_ORIGIN'),
+    openAiBaseUrl: parseHttpUrl(required('OPENAI_BASE_URL'), 'OPENAI_BASE_URL').replace(/\/+$/, ''),
+    edenAllowedOrigin: parseAllowedOrigin(required('EDEN_ALLOWED_ORIGIN')),
+    tavilyApiKey: env.TAVILY_API_KEY?.trim() || undefined,
+    tavilyBaseUrl: parseHttpUrl(
+      env.TAVILY_BASE_URL?.trim() || 'https://api.tavily.com',
+      'TAVILY_BASE_URL',
+    ).replace(/\/+$/, ''),
   };
 }
 
@@ -30,4 +37,35 @@ function parsePort(value: string): number {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be an integer between 1 and 65535');
   return port;
+}
+
+function parseHttpUrl(value: string, name: string, originOnly = false): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${name} must be a valid HTTP(S) URL`);
+  }
+
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw new Error(`${name} must be a valid HTTP(S) URL without credentials, query, or fragment`);
+  }
+  if (url.protocol === 'http:' && !isLoopbackHost(url.hostname)) {
+    throw new Error(`${name} must use HTTPS except for loopback development URLs`);
+  }
+  if (originOnly && url.pathname !== '/') {
+    throw new Error(`${name} must be an origin without a path`);
+  }
+
+  return url.toString().replace(/\/+$/, '');
+}
+
+function parseAllowedOrigin(value: string): string {
+  if (value === '*') throw new Error('EDEN_ALLOWED_ORIGIN must be an explicit origin');
+  return parseHttpUrl(value, 'EDEN_ALLOWED_ORIGIN', true);
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
 }

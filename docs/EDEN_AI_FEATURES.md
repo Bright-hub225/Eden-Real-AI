@@ -7,8 +7,6 @@
 | Study mode | DEFERRED | No structured generation service |
 | Research mode | DEFERRED | No retrieval/context builder |
 | Compare mode | DEFERRED | No comparison workflow |
-| Word Study mode | DEFERRED | Research data adapters are not implemented |
-| Deep Study mode | DEFERRED | Research workspace and generator are not implemented |
 | Conversation composer | UNAVAILABLE | Sending cannot be truthful without a configured backend |
 | Streaming | PARTIALLY IMPLEMENTED | Interface exists; implementation is unconfigured |
 | Conversation history | UNAVAILABLE | No AI conversation storage/repository |

@@ -1,7 +1,7 @@
 # Eden Home intelligence
 
 ## Activity signals
-Home currently reads only real local signals that exist: latest reading progress, bookmark count, highlight count, note count, and the deterministic local Daily Scripture. Authentication and connectivity are not yet backed by live providers; Home therefore reports the current local-first mode without claiming cloud state.
+Home currently reads only real local signals that exist: latest reading progress, bookmark count, highlight count, note count, and the date-stable weighted-random Daily Scripture. Verse selection favors Pauline epistles (70%), with the Old Testament and other New Testament books each receiving 15%. Authentication and connectivity are not yet backed by live providers; Home therefore reports the current local-first mode without claiming cloud state.
 
 ## Recommendation rules
 `HomeRecommendationService` is deterministic:

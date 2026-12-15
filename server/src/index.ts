@@ -1,13 +1,78 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { AuthenticationError, verifySupabaseToken } from './auth.js';
 import type { GatewayConfig } from './config.js';
 import { ProviderEmptyResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
-import { AccessDeniedError, createRequestId, SupabasePersistenceError, type GatewayPersistence, type UsageRecord } from './persistence.js';
+import { extractUploadedDocuments } from './document_extraction.js';
+import { AccessDeniedError, createRequestId, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageRecord } from './persistence.js';
+import {
+  findUnmatchedSourceMarkers,
+  mergeSourceLookups,
+  planSearchQueries,
+  retrieveSources,
+  shouldRetrieveSources,
+  type RetrievedSource,
+} from './source_retrieval.js';
+import {
+  createWorkflowPlan,
+  ExecutionBudget,
+  planResearchFollowUp,
+  planTaskUnderstanding,
+  shouldUseExternalEvidence,
+  studyRetrievalQuestion,
+  createAuthoritativeRequestUnderstanding,
+  createAuthoritativeConversationState,
+  type WorkflowPlan,
+} from './orchestration.js';
+import {
+  buildCorrectionMessages,
+  buildEvidenceLedger,
+  buildReviewMessages,
+  findAskFormatViolations,
+  findResearchEvidenceIntegrityViolations,
+  findResearchFormatViolations,
+  findStudyFormatViolations,
+  parseAnswerReview,
+  unavailableAnswerReview,
+  type AnswerReview,
+  type EvidenceRecord,
+} from './answer_review.js';
+import {
+  assessInvestigationCompletion,
+  beginInvestigationStage,
+  completeInvestigationStage,
+  createInvestigation,
+  finishInvestigationStage,
+  formatInvestigationMemory,
+  markEvidenceExamined,
+  markEvidenceSelected,
+  nextPendingInvestigationAction,
+  prepareInvestigationForContinuation,
+  queueInvestigationAction,
+  recordDiscoveredEvidence,
+  recordInvestigationContradiction,
+  recordInvestigationFindings,
+  updateInvestigationAction,
+  type InvestigationEvidence,
+  type InvestigationFinding,
+  type InvestigationContradiction,
+  type InvestigationState,
+} from './investigation.js';
+import {
+  instrumentPersistence,
+  measureRequestStage,
+  recordRequestStage,
+  RequestPerformanceTelemetry,
+  withProviderStage,
+  withRequestPerformanceTelemetry,
+} from './performance_telemetry.js';
 
-const MAX_BODY_BYTES = 256_000;
+const MAX_BODY_BYTES = 15 * 1024 * 1024;
 const PROVIDER_CONCURRENCY_LIMIT = 2;
 const REQUESTS_PER_MINUTE_LIMIT = 20;
+const MAX_WORKFLOW_DURATION_MS = 300_000;
 
 export type GatewayDependencies = {
   persistence: GatewayPersistence;
@@ -15,106 +80,1774 @@ export type GatewayDependencies = {
   authenticate?: typeof verifySupabaseToken;
 };
 
-export function createGatewayServer(config: GatewayConfig, dependencies: GatewayDependencies) {
-  const provider = dependencies.provider ?? streamProviderAnswer;
-  const authenticate = dependencies.authenticate ?? verifySupabaseToken;
+export function createGatewayServer(config: GatewayConfig, gatewayDependencies: GatewayDependencies) {
+  const provider = gatewayDependencies.provider ?? streamProviderAnswer;
+  const authenticate = gatewayDependencies.authenticate ?? verifySupabaseToken;
+  const dependencies: GatewayDependencies = {
+    ...gatewayDependencies,
+    persistence: instrumentPersistence(gatewayDependencies.persistence),
+  };
+  const providerForStage = (stage: string): typeof streamProviderAnswer =>
+    (messages, providerConfig, signal) =>
+      withProviderStage(stage, () => provider(messages, providerConfig, signal));
   const limiter = new InMemoryRateLimiter();
-  return createServer(async (request, response) => {
+  return createServer((request, response) => {
     setCors(response, config.edenAllowedOrigin);
     if (request.method === 'OPTIONS') return response.end();
     if (request.method === 'GET' && request.url === '/health') return writeJson(response, 200, { status: 'ok' });
     if (request.method !== 'POST' || request.url !== '/api/eden-ai/stream') return writeJson(response, 404, { error: 'Not found' });
 
-    const requestId = createRequestId();
+    const clientRequestId = getClientRequestId(request);
+    const requestId = clientRequestId ?? createRequestId();
+    const telemetry = new RequestPerformanceTelemetry(requestId);
+    const requestStatus = { value: 'failed' };
     const startedAt = Date.now();
+    const requestMonotonicStartedAt = performance.now();
     let userId: string | undefined;
     let edenRequest: EdenRequest | undefined;
     let conversationId: string | null = null;
     let researchSessionId: string | null = null;
+    let investigation: InvestigationState | undefined;
+    let investigationRevision = 0;
+    let investigationStageId: string | undefined;
+    let currentStageEvidenceIds: string[] = [];
+    let investigationPlannerFailed = false;
+    let investigationPlannerCompleted = false;
     let inputTokens: number | null = null;
     let outputTokens: number | null = null;
     let tokenCount = 0;
     let acquired = false;
+    const abort = new AbortController();
+    let workflowTimedOut = false;
+    let workflowTimeout: ReturnType<typeof setTimeout> | undefined;
+    let persistenceSetupMs: number | null = null;
+    let sourceLookupMs: number | null = null;
+    let preProviderMs: number | null = null;
+    let providerSetupMs: number | null = null;
+    let firstTokenMs: number | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let failureStage = 'authentication';
 
+    return withRequestPerformanceTelemetry(telemetry, async () => {
+    recordRequestStage('request_received', undefined, {
+      clientRequestIdAccepted: clientRequestId !== null,
+    });
     try {
-      const user = await authenticate(request.headers.authorization ?? null, config);
+      const user = await measureRequestStage(
+        'authentication_completed',
+        () => authenticate(request.headers.authorization ?? null, config),
+      );
       userId = user.id;
       if (!limiter.acquire(userId)) throw new RateLimitError();
       acquired = true;
-      edenRequest = parseEdenRequest(await readJson(request));
-      conversationId = await dependencies.persistence.resolveConversation(userId, edenRequest);
-      if (conversationId) await dependencies.persistence.saveMessage(userId, conversationId, 'user', edenRequest.question, { mode: edenRequest.mode });
-      researchSessionId = await dependencies.persistence.startResearch(userId, edenRequest);
-
-      const abort = new AbortController();
+      failureStage = 'request_validation';
+      edenRequest = await measureRequestStage(
+        'request_validation_completed',
+        async () => parseEdenRequest(await readJson(request)),
+      );
+      if (!edenRequest) throw new Error('Request validation did not produce an Eden request');
+      let workflowPlan = createWorkflowPlan(edenRequest);
+      let workflowBudget = new ExecutionBudget(workflowPlan);
+      workflowTimeout = setTimeout(() => {
+        workflowTimedOut = true;
+        abort.abort(new Error('Eden AI workflow time budget exceeded'));
+      }, MAX_WORKFLOW_DURATION_MS);
+      const requestForWorkflow = edenRequest;
       response.on('close', () => {
         if (!response.writableEnded) abort.abort();
       });
-      const tokens = await provider(buildProviderMessages(edenRequest), {
-        apiKey: config.openAiApiKey,
-        model: config.openAiModel,
-        baseUrl: config.openAiBaseUrl,
-      }, abort.signal);
-
+      request.on('aborted', () => abort.abort());
       response.writeHead(200, {
         'content-type': 'application/x-ndjson; charset=utf-8',
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       });
       writeEvent(response, { type: 'started' });
-      await emitResearch(response, dependencies.persistence, userId, researchSessionId, 'request_started');
-      await emitResearch(response, dependencies.persistence, userId, researchSessionId, 'context_processed', { count: edenRequest.context?.length ?? 0 });
-      for (const citation of edenRequest.context?.filter((item) => item.sourceType === 'scripture') ?? []) {
-        writeEvent(response, { type: 'citation', reference: citation.label });
-        await emitResearch(response, dependencies.persistence, userId, researchSessionId, 'citation_discovered', { reference: citation.label });
+      recordRequestStage('first_response_event_emitted', undefined, {
+        eventType: 'started',
+      });
+      heartbeat = setInterval(() => {
+        if (!abort.signal.aborted && !response.destroyed && !response.writableEnded) {
+          writeEvent(response, { type: 'heartbeat' });
+        }
+      }, 15000);
+      if (edenRequest.attachments?.length) {
+        const attachments = edenRequest.attachments;
+        edenRequest.documents = await measureRequestStage(
+          'document_extraction',
+          () => extractUploadedDocuments(attachments),
+          {
+            mode: edenRequest.mode,
+            attachmentPresent: true,
+            attachmentCount: attachments.length,
+          },
+        );
+        delete edenRequest.attachments;
       }
-      await emitResearch(response, dependencies.persistence, userId, researchSessionId, 'generation_started');
+      failureStage = 'conversation_setup';
+
+      let sourceLookupStartedAt: number | undefined;
+      let sourceLookupPromise: ReturnType<typeof retrieveSources> | undefined;
+      const startSourceLookup = (
+        searchPlan?: { requiresCurrentInformation?: boolean; queries?: string[] },
+      ) => {
+        sourceLookupStartedAt = Date.now();
+        const requiresCurrentInformation = searchPlan?.requiresCurrentInformation ?? false;
+        const searchQuestion = studyRetrievalQuestion(requestForWorkflow);
+        const searchQueries = planSearchQueries(
+          requestForWorkflow.mode,
+          searchQuestion,
+          searchPlan?.queries,
+        );
+        if (shouldUseExternalEvidence(workflowPlan, requestForWorkflow, requiresCurrentInformation) &&
+            searchQueries.length > 0) {
+          workflowBudget.claimSearchRound(searchQueries.length);
+        }
+        const lookup = () => retrieveSources(
+          requestForWorkflow.mode,
+          searchQuestion,
+          {
+            tavilyApiKey: config.tavilyApiKey,
+            tavilyBaseUrl: config.tavilyBaseUrl ?? 'https://api.tavily.com',
+          },
+          fetch,
+          abort.signal,
+          { requiresCurrentInformation, queries: searchQueries },
+        );
+        const shouldRunLookup = shouldUseExternalEvidence(
+          workflowPlan,
+          requestForWorkflow,
+          requiresCurrentInformation,
+        ) && searchQueries.length > 0;
+        if (!shouldRunLookup) return lookup();
+        return measureRequestStage(
+          'external_source_lookup_pipeline',
+          async () => {
+            const result = await lookup();
+            recordRequestStage('external_source_lookup_results', undefined, {
+              mode: requestForWorkflow.mode,
+              queryCount: searchQueries.length,
+              sourceCount: result.sources.length,
+              status: result.status,
+            });
+            return result;
+          },
+          {
+            mode: requestForWorkflow.mode,
+            queryCount: searchQueries.length,
+          },
+        );
+      };
+      if (!workflowPlan.requiresTaskPlanning &&
+          !edenRequest.resumeInvestigationId) {
+        failureStage = 'source_retrieval';
+        sourceLookupPromise = startSourceLookup();
+        failureStage = 'conversation_setup';
+      }
+      const setupStartedAt = performance.now();
+      const persistenceStartedAt = Date.now();
+      conversationId = await dependencies.persistence.resolveConversation(
+        userId,
+        edenRequest!,
+      );
+      researchSessionId = await dependencies.persistence.startResearch(
+        userId,
+        edenRequest,
+        conversationId,
+      );
+      if (researchSessionId) {
+        const checkpoint = await dependencies.persistence.loadInvestigation(
+          userId,
+          researchSessionId,
+        );
+        if (edenRequest.resumeInvestigationId) {
+          if (!checkpoint ||
+              checkpoint.state.id !== edenRequest.resumeInvestigationId) {
+            throw new AccessDeniedError();
+          }
+          if (checkpoint.state.mode !== edenRequest.mode) {
+            throw new RequestValidationError(
+              'Resume requests must match the saved investigation mode.',
+            );
+          }
+          edenRequest.question = checkpoint.state.originalQuestion;
+          workflowPlan = createWorkflowPlan(edenRequest);
+          workflowBudget = new ExecutionBudget(workflowPlan);
+        }
+        investigationRevision = checkpoint?.revision ?? 0;
+        investigation = prepareInvestigationForContinuation(
+          checkpoint?.state ?? createInvestigation({
+          id: researchSessionId,
+          originalQuestion: edenRequest.question,
+          mode: edenRequest.mode,
+          now: new Date().toISOString(),
+          }),
+          new Date().toISOString(),
+          Boolean(edenRequest.resumeInvestigationId),
+        );
+        investigationStageId = requestId;
+        investigation = beginInvestigationStage(investigation, {
+          id: investigationStageId,
+          purpose: `${edenRequest.mode} request: ${edenRequest.question}`,
+        });
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+      }
+      if (conversationId && edenRequest.replaceSequenceNumber === undefined) {
+        await dependencies.persistence.saveMessage(
+          userId,
+          conversationId,
+          'user',
+          edenRequest.question,
+          { mode: edenRequest.mode },
+        );
+      }
+      persistenceSetupMs = Date.now() - persistenceStartedAt;
+      recordRequestStage(
+        'conversation_research_setup_completed',
+        performance.now() - setupStartedAt,
+        {
+          mode: edenRequest.mode,
+          conversationType: edenRequest.incognito
+            ? 'incognito'
+            : conversationId
+              ? 'existing'
+              : 'new',
+        },
+      );
+      recordRequestStage('backend_persistence_setup_completed', persistenceSetupMs);
+
+      const planningEventWrites: Promise<void>[] = [];
+      let taskUnderstanding: Awaited<ReturnType<typeof planTaskUnderstanding>>['understanding'] | undefined;
+      if (workflowPlan.requiresTaskPlanning) {
+        failureStage = 'task_understanding';
+        planningEventWrites.push(emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'task_planning_started',
+          { mode: workflowPlan.mode, complexity: workflowPlan.complexity },
+          requestId,
+        ));
+        workflowBudget.claimProviderCall('task_understanding');
+        const planning = await measureRequestStage(
+          'task_understanding_planning',
+          () => planTaskUnderstanding(
+            edenRequest!,
+            workflowPlan,
+            providerForStage('task_understanding'),
+            {
+              apiKey: config.openAiApiKey,
+              model: config.openAiModel,
+              baseUrl: config.openAiBaseUrl,
+            },
+            abort.signal,
+            true,
+          ),
+          { mode: workflowPlan.mode, providerStage: 'task_understanding' },
+        );
+        taskUnderstanding = planning.understanding;
+        if (workflowPlan.mode === 'research') {
+          edenRequest.researchPlanningStatus = planning.status === 'planned'
+            ? 'planned'
+            : 'fallback';
+        }
+        inputTokens = addUsage(inputTokens, planning.usage?.inputTokens ?? null);
+        outputTokens = addUsage(outputTokens, planning.usage?.outputTokens ?? null);
+        const planningStep = planning.status === 'planned'
+          ? 'task_planning_completed'
+          : 'task_planning_fallback';
+        planningEventWrites.push(emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          planningStep,
+          planning.status === 'fallback'
+            ? { reason: planning.fallbackReason ?? 'provider_failure' }
+            : { taskCategory: planning.understanding.taskCategory },
+          requestId,
+        ));
+        if (planning.status === 'fallback') {
+          console.warn(JSON.stringify({
+            type: 'task_planning_fallback',
+            requestId,
+            mode: workflowPlan.mode,
+            reason: planning.fallbackReason ?? 'provider_failure',
+          }));
+        }
+      }
+      const authoritativeInterpretation =
+        createAuthoritativeRequestUnderstanding(
+          edenRequest,
+          taskUnderstanding ?? workflowPlan,
+        );
+      edenRequest.authoritativeInterpretation = authoritativeInterpretation;
+      edenRequest.conversationState =
+        edenRequest.conversationState ??
+        createAuthoritativeConversationState(edenRequest);
+      if (investigation && investigationStageId) {
+        investigation = {
+          ...investigation,
+          structuredInterpretation: {
+            ...authoritativeInterpretation,
+          },
+          objectives: [
+            ...new Set([
+              ...investigation.objectives,
+              authoritativeInterpretation.primaryIntent,
+            ]),
+          ],
+          dimensions: [
+            ...new Set([
+              ...investigation.dimensions,
+              ...authoritativeInterpretation.knowledgeDomains,
+              ...(taskUnderstanding?.requiredEvidence ?? []),
+            ]),
+          ],
+          unresolvedQuestions: [
+            ...new Set([
+              ...investigation.unresolvedQuestions,
+              ...(taskUnderstanding?.subQuestions ?? []),
+            ]),
+          ],
+          updatedAt: new Date().toISOString(),
+        };
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'investigation_understood',
+          {
+            investigationId: investigation.id,
+            dimensions: investigation.dimensions,
+            revision: investigationRevision,
+          },
+          requestId,
+        );
+      }
+      failureStage = 'source_retrieval';
+      const sourcePipelineStartedAt = performance.now();
+      const sourceLookupRequest = sourceLookupPromise ?? startSourceLookup({
+        requiresCurrentInformation: taskUnderstanding?.requiresCurrentInformation,
+        queries: taskUnderstanding?.searchQueries,
+      });
+      let sourceLookup = await sourceLookupRequest;
+      if (abort.signal.aborted) {
+        await checkpointInvestigationInterruption(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationStageId,
+          investigationRevision,
+          workflowTimedOut ? 'partially_completed' : 'interrupted',
+          workflowTimedOut
+            ? 'The gateway workflow deadline elapsed before retrieval completed.'
+            : 'The request was cancelled before retrieval completed.',
+        );
+        response.end();
+        return;
+      }
+      const taskCategory = taskUnderstanding?.taskCategory ??
+        workflowPlan.taskCategory;
+      const isWritingTask = taskCategory === 'writing' ||
+        taskCategory === 'editing';
+      const shouldPlanProgressively = !isWritingTask && (
+        edenRequest.mode === 'research' ||
+        (edenRequest.mode === 'study' && edenRequest.depth === 'deep') ||
+        (edenRequest.mode === 'ask' &&
+          shouldRetrieveSources(
+            'ask',
+            edenRequest.question,
+            taskUnderstanding?.requiresCurrentInformation,
+          ))
+      );
+      if (!shouldPlanProgressively) investigationPlannerCompleted = true;
+      if (investigation && investigationStageId) {
+        const stageId = investigationStageId;
+        const initialEvidence = [
+          ...(edenRequest.context ?? []).map((item) =>
+            investigationEvidenceFromContext(item, stageId)),
+          ...sourceLookup.sources.map((source) =>
+            investigationEvidenceFromSource(source, stageId)),
+        ];
+        currentStageEvidenceIds = initialEvidence.map((item) => item.id);
+        investigation = recordDiscoveredEvidence(
+          investigation,
+          investigationStageId,
+          initialEvidence,
+        );
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+      }
+
+      while (
+        shouldPlanProgressively &&
+        investigation &&
+        investigationStageId &&
+        !abort.signal.aborted
+      ) {
+        const stageId = investigationStageId;
+        let action = nextPendingInvestigationAction(investigation);
+        if (!action) {
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'research_action_planning_started',
+            {
+              evidenceCount: investigation.evidence.length,
+              findingCount: investigation.findings.length,
+            },
+            requestId,
+          );
+          const actionPlan = await measureRequestStage(
+            'investigation_action_planning',
+            () => planResearchFollowUp(
+              edenRequest!,
+              taskUnderstanding ?? workflowPlan,
+              sourceLookup.sources,
+              providerForStage('investigation_action_planning'),
+              {
+                apiKey: config.openAiApiKey,
+                model: config.openAiModel,
+                baseUrl: config.openAiBaseUrl,
+              },
+              abort.signal,
+              investigation,
+            ),
+            { mode: edenRequest.mode, providerStage: 'investigation_action_planning' },
+          );
+          inputTokens = addUsage(inputTokens, actionPlan.usage?.inputTokens ?? null);
+          outputTokens = addUsage(outputTokens, actionPlan.usage?.outputTokens ?? null);
+          if (actionPlan.status === 'fallback') {
+            investigationPlannerFailed = true;
+            edenRequest.researchGapAnalysisStatus = 'fallback';
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              'research_action_planning_failed',
+              { reason: actionPlan.fallbackReason ?? 'provider_failure' },
+              requestId,
+            );
+            break;
+          }
+          if (!actionPlan.action) {
+            investigationPlannerCompleted = true;
+            edenRequest.researchGapAnalysisStatus = 'completed';
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              'research_action_planning_completed',
+              { nextAction: 'none' },
+              requestId,
+            );
+            break;
+          }
+          const queued = queueInvestigationAction(
+            investigation,
+            stageId,
+            actionPlan.action,
+          );
+          investigation = queued.state;
+          if (!queued.inserted) {
+            investigationPlannerCompleted = queued.action.status === 'completed';
+            break;
+          }
+          action = queued.action;
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'research_action_planned',
+            {
+              actionId: action.id,
+              objective: action.objective,
+              question: action.question,
+              entityOrPassage: action.entityOrPassage,
+              requiredEvidenceCategory: action.requiredEvidenceCategory,
+              rationale: action.rationale,
+              expectedContribution: action.expectedContribution,
+            },
+            requestId,
+          );
+        }
+
+        if (!action || action.status !== 'pending') break;
+        investigation = updateInvestigationAction(
+          investigation,
+          action.id,
+          stageId,
+          'executing',
+        );
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'research_action_started',
+          { actionId: action.id, question: action.question },
+          requestId,
+        );
+        const followUpLookup = await retrieveSources(
+          edenRequest.mode,
+          action.searchQuery,
+          {
+            tavilyApiKey: config.tavilyApiKey,
+            tavilyBaseUrl: config.tavilyBaseUrl ?? 'https://api.tavily.com',
+          },
+          fetch,
+          abort.signal,
+          {
+            requiresCurrentInformation: true,
+            queries: [action.searchQuery],
+          },
+        );
+        if (abort.signal.aborted) {
+          investigation = updateInvestigationAction(
+            investigation,
+            action.id,
+            stageId,
+            workflowTimedOut ? 'blocked' : 'cancelled',
+            workflowTimedOut
+              ? 'The gateway workflow deadline elapsed during retrieval.'
+              : 'The request was cancelled during retrieval.',
+          );
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+          break;
+        }
+        const knownSourceIds = new Set(
+          sourceLookup.sources.map((source) =>
+            `${source.url}\u0000${source.excerpt}`,
+          ),
+        );
+        const newlyRetrievedSources = followUpLookup.sources.filter(
+          (source) => !knownSourceIds.has(
+            `${source.url}\u0000${source.excerpt}`,
+          ),
+        );
+        sourceLookup = mergeSourceLookups(sourceLookup, followUpLookup);
+        if (newlyRetrievedSources.length > 0) {
+          const newlyDiscoveredEvidence = newlyRetrievedSources.map((source) =>
+            investigationEvidenceFromSource(source, stageId));
+          currentStageEvidenceIds = [
+            ...new Set([
+              ...currentStageEvidenceIds,
+              ...newlyDiscoveredEvidence.map((item) => item.id),
+            ]),
+          ];
+          investigation = recordDiscoveredEvidence(
+            investigation,
+            stageId,
+            newlyDiscoveredEvidence,
+          );
+        }
+        const actionBlocked = followUpLookup.status === 'failed' ||
+          followUpLookup.status === 'not_configured' ||
+          followUpLookup.status === 'no_results';
+        const outcome = actionBlocked
+          ? followUpLookup.status === 'no_results'
+            ? 'The retrieval completed but returned no usable source.'
+            : `The retrieval was blocked: ${followUpLookup.status}.`
+          : newlyRetrievedSources.length > 0
+            ? `Retrieved ${newlyRetrievedSources.length} additional source(s).`
+            : 'Retrieval returned no source not already present in the investigation.';
+        investigation = updateInvestigationAction(
+          investigation,
+          action.id,
+          stageId,
+          actionBlocked ? 'blocked' : 'completed',
+          outcome,
+        );
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+        edenRequest.externalSources = sourceLookup.sources;
+        edenRequest.sourceLookupStatus = sourceLookup.status;
+        edenRequest.sourcesCheckedAt = sourceLookup.checkedAt;
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          actionBlocked ? 'research_action_blocked' : 'research_action_completed',
+          {
+            actionId: action.id,
+            question: action.question,
+            retrievalStatus: followUpLookup.status,
+            discoveredCount: newlyRetrievedSources.length,
+            outcome,
+            revision: investigationRevision,
+          },
+          requestId,
+        );
+        if (followUpLookup.status === 'failed' ||
+            followUpLookup.status === 'not_configured') {
+          break;
+        }
+      }
+      sourceLookupMs = Date.now() - (sourceLookupStartedAt ?? Date.now());
+      recordRequestStage(
+        'source_retrieval_pipeline_completed',
+        performance.now() - sourcePipelineStartedAt,
+        {
+          mode: edenRequest.mode,
+          sourceCount: sourceLookup.sources.length,
+          status: sourceLookup.status,
+        },
+      );
+      if (abort.signal.aborted) {
+        await checkpointInvestigationInterruption(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationStageId,
+          investigationRevision,
+          workflowTimedOut ? 'partially_completed' : 'interrupted',
+          workflowTimedOut
+            ? 'The gateway workflow deadline elapsed during retrieval.'
+            : 'The request was cancelled during retrieval.',
+        );
+        response.end();
+        return;
+      }
+      if (investigation && investigationStageId) {
+        const stageId = investigationStageId;
+        const discoveredEvidence = [
+          ...(edenRequest.context ?? []).map((item) =>
+            investigationEvidenceFromContext(item, stageId)),
+          ...sourceLookup.sources.map((source) =>
+            investigationEvidenceFromSource(source, stageId)),
+        ];
+        currentStageEvidenceIds = discoveredEvidence.map((item) => item.id);
+        investigation = recordDiscoveredEvidence(
+          investigation,
+          investigationStageId,
+          discoveredEvidence,
+        );
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'investigation_evidence_stored',
+          {
+            discoveredCount: discoveredEvidence.length,
+            storedCount: investigation.evidence.length,
+            revision: investigationRevision,
+          },
+          requestId,
+        );
+      }
+      edenRequest.externalSources = sourceLookup.sources;
+      edenRequest.sourceLookupStatus = sourceLookup.status;
+      edenRequest.sourcesCheckedAt = sourceLookup.checkedAt;
+      writeEvent(response, {
+        type: 'sources',
+        status: sourceLookup.status,
+        ...(sourceLookup.checkedAt ? { checkedAt: sourceLookup.checkedAt } : {}),
+        sources: sourceLookup.sources.map(({ excerpt: _excerpt, ...source }) => source),
+      });
+      const requestContextCount = edenRequest.context?.length ?? 0;
+      const lexicalRecordCount = edenRequest.context?.filter(
+        (item) => item.sourceType === 'database',
+      ).length ?? 0;
+      const workflowProgress = workflowProgressFor(
+        workflowPlan,
+        requestContextCount,
+        lexicalRecordCount,
+        sourceLookup.sources.length,
+      );
+      planningEventWrites.push(emitResearch(
+        response,
+        dependencies.persistence,
+        userId,
+        researchSessionId,
+        workflowProgress.step,
+        workflowProgress.data,
+        requestId,
+      ));
+      if (sourceLookup.status === 'failed' ||
+          sourceLookup.status === 'not_configured' ||
+          sourceLookup.status === 'partial') {
+        console.warn(JSON.stringify({
+          type: 'external_source_lookup',
+          requestId,
+          status: sourceLookup.status,
+          mode: edenRequest.mode,
+        }));
+      }
+      const generationStartedAt = Date.now();
+      preProviderMs = generationStartedAt - startedAt;
+      recordRequestStage(
+        'pre_provider_work_completed',
+        performance.now() - requestMonotonicStartedAt,
+        {
+          mode: edenRequest.mode,
+          contextItemCount: edenRequest.context?.length ?? 0,
+          contextSizeBytes: Buffer.byteLength(
+            JSON.stringify(edenRequest.context ?? []),
+            'utf8',
+          ),
+        },
+      );
+      failureStage = 'provider_generation';
+      const researchEventWrites = [
+        ...planningEventWrites,
+        emitResearch(response, dependencies.persistence, userId, researchSessionId, 'request_started', {}, requestId),
+        emitResearch(response, dependencies.persistence, userId, researchSessionId, 'context_processed', { count: edenRequest.context?.length ?? 0 }, requestId),
+        emitResearch(response, dependencies.persistence, userId, researchSessionId, 'generation_started', {}, requestId),
+      ];
+      workflowBudget.claimProviderCall('answer_generation');
+      if (investigation && investigationStageId) {
+        investigation = markEvidenceSelected(
+          investigation,
+          investigationStageId,
+          currentStageEvidenceIds,
+        );
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+      }
+      const investigationMemory = investigation
+        ? formatInvestigationMemory(investigation)
+        : undefined;
+      recordRequestStage('answer_generation_started', undefined, {
+        mode: edenRequest.mode,
+        providerStage: 'answer_generation',
+      });
+      const tokens = await measureRequestStage(
+        'provider_request_setup',
+        () => providerForStage('answer_generation')(
+          buildProviderMessages(
+            edenRequest!,
+            taskUnderstanding,
+            investigationMemory,
+          ),
+          {
+            apiKey: config.openAiApiKey,
+            model: config.openAiModel,
+            baseUrl: config.openAiBaseUrl,
+          },
+          abort.signal,
+        ),
+        { mode: edenRequest.mode, providerStage: 'answer_generation' },
+      );
+      const providerStreamReadyAt = Date.now();
+      providerSetupMs = providerStreamReadyAt - generationStartedAt;
 
       let answer = '';
-      if (conversationId) writeEvent(response, { type: 'conversation', id: conversationId });
       for await (const event of tokens) {
         if (event.type === 'token') {
-          tokenCount += 1;
           answer += event.text;
-          writeEvent(response, { type: 'token', text: event.text });
         } else {
-          inputTokens = event.inputTokens;
-          outputTokens = event.outputTokens;
+          inputTokens = addUsage(inputTokens, event.inputTokens);
+          outputTokens = addUsage(outputTokens, event.outputTokens);
         }
       }
 
       if (answer.trim().length === 0) {
         throw new ProviderEmptyResponseError(config.openAiBaseUrl, config.openAiModel, config.openAiApiKey.trim().length > 0);
       }
-
-      if (conversationId) {
-        const assistantMessageId = await dependencies.persistence.saveMessage(userId, conversationId, 'assistant', answer, { model: config.openAiModel });
-        for (const citation of edenRequest.context?.filter((item) => item.sourceType === 'scripture') ?? []) {
-          await dependencies.persistence.saveCitation(userId, assistantMessageId, citation);
+      let evidence = buildEvidenceLedger(edenRequest!, sourceLookup.sources);
+      const answerReviewPlan = taskUnderstanding
+        ? { ...workflowPlan, ...taskUnderstanding }
+        : workflowPlan;
+      const unknownMarkers = findUnmatchedSourceMarkers(answer, sourceLookup.sources);
+      const askFormatViolations = findAskFormatViolations(edenRequest!, answer);
+      const researchEvidenceIntegrityViolations =
+        findResearchEvidenceIntegrityViolations(edenRequest!, answer);
+      const researchFormatViolations =
+        findResearchFormatViolations(edenRequest!, answer);
+      const studyFormatViolations =
+        findStudyFormatViolations(edenRequest!, answer);
+      failureStage = 'answer_review';
+      recordRequestStage('initial_answer_review_started');
+      await emitResearch(
+        response,
+        dependencies.persistence,
+        userId,
+        researchSessionId,
+        'answer_review_started',
+        { evidenceCount: evidence.length },
+        requestId,
+      );
+      workflowBudget.claimProviderCall('answer_review');
+      let review = await measureRequestStage(
+        'initial_answer_review_completed',
+        () => runAnswerReview(
+          providerForStage('answer_review'),
+          buildReviewMessages(edenRequest!, answerReviewPlan, answer, evidence),
+          evidence,
+          answer,
+          {
+            apiKey: config.openAiApiKey,
+            model: config.openAiModel,
+            baseUrl: config.openAiBaseUrl,
+          },
+          abort.signal,
+          requestId,
+        ),
+        {
+          mode: edenRequest.mode,
+          providerStage: 'answer_review',
+        },
+      );
+      inputTokens = addUsage(inputTokens, review.usage.inputTokens);
+      outputTokens = addUsage(outputTokens, review.usage.outputTokens);
+      await emitResearch(
+        response,
+        dependencies.persistence,
+        userId,
+        researchSessionId,
+        review.result.available ? 'answer_review_completed' : 'answer_review_unavailable',
+        { status: review.result.status, claimCount: review.result.claims.length },
+        requestId,
+      );
+      const shouldCorrect = review.result.retryJustified ||
+        unknownMarkers.length > 0 ||
+        askFormatViolations.length > 0 ||
+        researchEvidenceIntegrityViolations.length > 0 ||
+        researchFormatViolations.length > 0 ||
+        studyFormatViolations.length > 0;
+      let correctionFailed = false;
+      if (shouldCorrect) {
+        const correctionReview = withCorrectionIssue(
+          review.result,
+          unknownMarkers,
+          askFormatViolations,
+          researchEvidenceIntegrityViolations,
+          researchFormatViolations,
+          studyFormatViolations,
+        );
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'answer_correction_started',
+          { deficiencyCount: correctionReview.deficiencies.length },
+          requestId,
+        );
+        recordRequestStage('answer_correction_started');
+        workflowBudget.claimProviderCall('answer_correction');
+        const corrected = await measureRequestStage(
+          'answer_correction_completed',
+          () => runAnswerCorrection(
+            providerForStage('answer_correction'),
+            buildCorrectionMessages(edenRequest!, answer, correctionReview, evidence),
+            {
+              apiKey: config.openAiApiKey,
+              model: config.openAiModel,
+              baseUrl: config.openAiBaseUrl,
+            },
+            abort.signal,
+            requestId,
+          ),
+          { mode: edenRequest.mode, providerStage: 'answer_correction' },
+        );
+        inputTokens = addUsage(inputTokens, corrected.usage.inputTokens);
+        outputTokens = addUsage(outputTokens, corrected.usage.outputTokens);
+        if (corrected.answer?.trim()) {
+          answer = corrected.answer.trim();
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'answer_correction_completed',
+            {},
+            requestId,
+          );
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'answer_review_started',
+            { evidenceCount: evidence.length, correctionReview: true },
+            requestId,
+          );
+          workflowBudget.claimProviderCall('answer_re_review');
+          recordRequestStage('answer_re_review_started');
+          const reReview = await measureRequestStage(
+            'answer_re_review_completed',
+            () => runAnswerReview(
+              providerForStage('answer_re_review'),
+              buildReviewMessages(edenRequest!, answerReviewPlan, answer, evidence),
+              evidence,
+              answer,
+              {
+                apiKey: config.openAiApiKey,
+                model: config.openAiModel,
+                baseUrl: config.openAiBaseUrl,
+              },
+              abort.signal,
+              requestId,
+            ),
+            { mode: edenRequest.mode, providerStage: 'answer_re_review' },
+          );
+          inputTokens = addUsage(inputTokens, reReview.usage.inputTokens);
+          outputTokens = addUsage(outputTokens, reReview.usage.outputTokens);
+          review = reReview;
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            review.result.available ? 'answer_review_completed' : 'answer_review_unavailable',
+            {
+              status: review.result.status,
+              claimCount: review.result.claims.length,
+              correctionReview: true,
+            },
+            requestId,
+          );
+        } else {
+          correctionFailed = true;
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'answer_correction_failed',
+            { reason: corrected.reason ?? 'empty_response' },
+            requestId,
+          );
         }
       }
-      await emitResearch(response, dependencies.persistence, userId, researchSessionId, 'generation_completed');
-      await dependencies.persistence.completeResearch(userId, researchSessionId, 'completed');
+
+      if (shouldPlanProgressively &&
+          investigation &&
+          investigationStageId &&
+          edenRequest.mode === 'research') {
+        const stageId = investigationStageId;
+        const seenReviewGapActionIds = new Set<string>();
+        let previousEvidenceCount = sourceLookup.sources.length;
+        while (
+          !abort.signal.aborted &&
+          (!review.result.deliverComplete ||
+            review.result.deficiencies.length > 0 ||
+            review.result.claims.some((claim) =>
+              claim.status === 'unsupported' ||
+              claim.status === 'contradicted'))
+        ) {
+          const reviewDeficiencies = [
+            ...review.result.deficiencies,
+            ...review.result.claims
+              .filter((claim) =>
+                claim.status === 'unsupported' ||
+                claim.status === 'contradicted' ||
+                claim.status === 'partially_supported')
+              .map((claim) => `Unsupported or unresolved claim: ${claim.text}`),
+          ];
+          const gapPlan = await measureRequestStage(
+            'review_gap_action_planning',
+            () => planResearchFollowUp(
+              edenRequest!,
+              taskUnderstanding ?? workflowPlan,
+              sourceLookup.sources,
+              providerForStage('review_gap_action_planning'),
+              {
+                apiKey: config.openAiApiKey,
+                model: config.openAiModel,
+                baseUrl: config.openAiBaseUrl,
+              },
+              abort.signal,
+              investigation,
+              reviewDeficiencies,
+            ),
+            { mode: edenRequest.mode, providerStage: 'review_gap_action_planning' },
+          );
+          inputTokens = addUsage(inputTokens, gapPlan.usage?.inputTokens ?? null);
+          outputTokens = addUsage(outputTokens, gapPlan.usage?.outputTokens ?? null);
+          if (gapPlan.status !== 'planned' || !gapPlan.action) break;
+          const queued = queueInvestigationAction(
+            investigation,
+            stageId,
+            gapPlan.action,
+          );
+          if (!queued.inserted || seenReviewGapActionIds.has(queued.action.id)) break;
+          seenReviewGapActionIds.add(queued.action.id);
+          investigation = queued.state;
+          let action = queued.action;
+          investigation = updateInvestigationAction(
+            investigation,
+            action.id,
+            stageId,
+            'executing',
+          );
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'review_gap_retrieval_started',
+            {
+              actionId: action.id,
+              deficiencies: reviewDeficiencies,
+            },
+            requestId,
+          );
+          const gapLookup = await retrieveSources(
+            edenRequest.mode,
+            action.searchQuery,
+            {
+              tavilyApiKey: config.tavilyApiKey,
+              tavilyBaseUrl: config.tavilyBaseUrl ?? 'https://api.tavily.com',
+            },
+            fetch,
+            abort.signal,
+            {
+              requiresCurrentInformation: true,
+              queries: [action.searchQuery],
+            },
+          );
+          const knownSources = new Set(
+            sourceLookup.sources.map((source) =>
+              `${source.url}\u0000${source.excerpt}`,
+            ),
+          );
+          const newGapSources = gapLookup.sources.filter((source) =>
+            !knownSources.has(`${source.url}\u0000${source.excerpt}`),
+          );
+          sourceLookup = mergeSourceLookups(sourceLookup, gapLookup);
+          if (newGapSources.length > 0) {
+            const gapEvidence = newGapSources.map((source) =>
+              investigationEvidenceFromSource(source, stageId));
+            investigation = recordDiscoveredEvidence(
+              investigation,
+              stageId,
+              gapEvidence,
+            );
+          }
+          investigation = updateInvestigationAction(
+            investigation,
+            action.id,
+            stageId,
+            newGapSources.length > 0 ? 'completed' : 'blocked',
+            newGapSources.length > 0
+              ? `Review-gap retrieval added ${newGapSources.length} source(s).`
+              : `Review-gap retrieval returned no new evidence: ${gapLookup.status}.`,
+          );
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+          edenRequest.externalSources = sourceLookup.sources;
+          edenRequest.sourceLookupStatus = sourceLookup.status;
+          edenRequest.sourcesCheckedAt = sourceLookup.checkedAt;
+          evidence = buildEvidenceLedger(edenRequest!, sourceLookup.sources);
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            newGapSources.length > 0
+              ? 'review_gap_retrieval_completed'
+              : 'review_gap_retrieval_blocked',
+            {
+              actionId: action.id,
+              discoveredCount: newGapSources.length,
+              evidenceCount: evidence.length,
+            },
+            requestId,
+          );
+          if (newGapSources.length === 0 ||
+              sourceLookup.sources.length === previousEvidenceCount) {
+            break;
+          }
+          previousEvidenceCount = sourceLookup.sources.length;
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'answer_review_started',
+            { evidenceCount: evidence.length, reviewGapRetrieval: true },
+            requestId,
+          );
+          const revisionReview = withCorrectionIssue(
+            review.result,
+            [],
+            [],
+            [],
+            [],
+            [],
+          );
+          workflowBudget.claimProviderCall('review_gap_answer_revision');
+          recordRequestStage('review_gap_answer_revision_started');
+          const revision = await measureRequestStage(
+            'review_gap_answer_revision_completed',
+            () => runAnswerCorrection(
+              providerForStage('review_gap_answer_revision'),
+              buildCorrectionMessages(
+                edenRequest!,
+                answer,
+                revisionReview,
+                evidence,
+              ),
+              {
+                apiKey: config.openAiApiKey,
+                model: config.openAiModel,
+                baseUrl: config.openAiBaseUrl,
+              },
+              abort.signal,
+              requestId,
+            ),
+            { mode: edenRequest.mode, providerStage: 'review_gap_answer_revision' },
+          );
+          inputTokens = addUsage(inputTokens, revision.usage.inputTokens);
+          outputTokens = addUsage(outputTokens, revision.usage.outputTokens);
+          if (revision.answer?.trim()) {
+            answer = revision.answer.trim();
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              'answer_correction_completed',
+              { source: 'review_gap_retrieval', evidenceCount: evidence.length },
+              requestId,
+            );
+          }
+          recordRequestStage('answer_re_review_started');
+          const reassessment = await measureRequestStage(
+            'answer_re_review_completed',
+            () => runAnswerReview(
+              providerForStage('answer_re_review'),
+              buildReviewMessages(edenRequest!, answerReviewPlan, answer, evidence),
+              evidence,
+              answer,
+              {
+                apiKey: config.openAiApiKey,
+                model: config.openAiModel,
+                baseUrl: config.openAiBaseUrl,
+              },
+              abort.signal,
+              requestId,
+            ),
+            { mode: edenRequest.mode, providerStage: 'answer_re_review' },
+          );
+          inputTokens = addUsage(inputTokens, reassessment.usage.inputTokens);
+          outputTokens = addUsage(outputTokens, reassessment.usage.outputTokens);
+          review = reassessment;
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            review.result.available
+              ? 'answer_review_completed'
+              : 'answer_review_unavailable',
+            {
+              status: review.result.status,
+              claimCount: review.result.claims.length,
+              reviewGapRetrieval: true,
+            },
+            requestId,
+          );
+        }
+      }
+
+      const finalResearchEvidenceIntegrityViolations =
+        findResearchEvidenceIntegrityViolations(edenRequest!, answer);
+      const finalResearchFormatViolations =
+        findResearchFormatViolations(edenRequest!, answer);
+      const finalStudyFormatViolations =
+        findStudyFormatViolations(edenRequest!, answer);
+      if (
+        finalResearchEvidenceIntegrityViolations.length > 0 ||
+        finalResearchFormatViolations.length > 0 ||
+        finalStudyFormatViolations.length > 0
+      ) {
+        review = {
+          ...review,
+          result: withCorrectionIssue(
+            review.result,
+            [],
+            [],
+            finalResearchEvidenceIntegrityViolations,
+            finalResearchFormatViolations,
+            finalStudyFormatViolations,
+          ),
+        };
+      }
+      if (finalResearchFormatViolations.length > 0) {
+        answer = removeResearchFormatHeadings(answer);
+      }
+      if (finalStudyFormatViolations.length > 0) {
+        answer = removeStudyFormatHeadings(answer);
+      }
+
+      const unmatchedSourceMarkers = findUnmatchedSourceMarkers(
+        answer,
+        sourceLookup.sources,
+      );
+      if (unmatchedSourceMarkers.length > 0) {
+        answer = removeUnmatchedSourceMarkers(answer, sourceLookup.sources);
+      }
+      answer = appendReviewDisclosure(
+        answer,
+        review.result,
+        workflowPlan,
+        correctionFailed,
+        unknownMarkers.length > 0 || unmatchedSourceMarkers.length > 0,
+      );
+      const unreadableAttachmentCount = edenRequest.documents?.filter(
+        (document) => document.status === 'unreadable',
+      ).length ?? 0;
+      const partialAttachmentCount = edenRequest.documents?.filter(
+        (document) => document.status === 'partial' || document.truncated,
+      ).length ?? 0;
+      if (unreadableAttachmentCount > 0 || partialAttachmentCount > 0) {
+        const notices = [
+          unreadableAttachmentCount > 0
+            ? `I could not read ${unreadableAttachmentCount} attached file${unreadableAttachmentCount === 1 ? '' : 's'}, so I did not use its contents.`
+            : '',
+          partialAttachmentCount > 0
+            ? `Only part of ${partialAttachmentCount} attached file${partialAttachmentCount === 1 ? ' was' : 's were'} processed; information from omitted content may be missing.`
+            : '',
+        ].filter(Boolean);
+        answer += `\n\n**Attachment note:** ${notices.join(' ')}`;
+      }
+      const sourceMarkerCheckStep = unknownMarkers.length > 0 ||
+          unmatchedSourceMarkers.length > 0
+        ? 'source_markers_unmatched'
+        : /\[S\d+\]/.test(answer)
+          ? 'source_markers_matched'
+          : 'source_markers_not_used';
+      await emitResearch(
+        response,
+        dependencies.persistence,
+        userId,
+        researchSessionId,
+        sourceMarkerCheckStep,
+        {
+          suppliedSourceCount: sourceLookup.sources.length,
+          unmatchedMarkers: [...new Set([...unknownMarkers, ...unmatchedSourceMarkers])],
+        },
+        requestId,
+      );
+      let investigationStatus: InvestigationState['status'] | undefined;
+      if (investigation && investigationStageId) {
+        const stageId = investigationStageId;
+        const evidenceIdsByReviewId = investigationEvidenceIdsByReviewId(
+          edenRequest,
+          sourceLookup.sources,
+        );
+        const examinedEvidenceIds = [...new Set(
+          review.result.claims.flatMap((claim) =>
+            claim.evidenceQuotes
+              .map((quote) => evidenceIdsByReviewId.get(quote.sourceId))
+              .filter((id): id is string => id !== undefined),
+          ),
+        )];
+        if (examinedEvidenceIds.length > 0) {
+          investigation = markEvidenceExamined(
+            investigation,
+            stageId,
+            examinedEvidenceIds,
+          );
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+        }
+        const priorInvestigationFindings = investigation.findings;
+        const supportedClaims = review.result.claims.filter((claim) =>
+          claim.verificationStrength === 'exact_excerpt_checked' &&
+          claim.evidenceQuotes.length > 0 &&
+          claim.sourceIds.length > 0 &&
+          claim.status !== 'unsupported' &&
+          claim.status !== 'not_independently_verifiable',
+        );
+        const findings: InvestigationFinding[] = supportedClaims.flatMap(
+          (claim, index) => {
+            const evidenceIds = [...new Set(
+              claim.evidenceQuotes
+                .map((quote) => evidenceIdsByReviewId.get(quote.sourceId))
+                .filter((id): id is string => id !== undefined),
+            )];
+            if (evidenceIds.length === 0) return [];
+            const priorFindings = priorInvestigationFindings.filter(
+              (finding) =>
+                normalizeFindingStatement(finding.statement) ===
+                normalizeFindingStatement(claim.text),
+            );
+            const finding: InvestigationFinding = {
+              id: `${stageId}:claim:${index}`,
+              statement: claim.text,
+              evidenceIds,
+              confidence: claim.status === 'supported'
+                ? 'high'
+                : claim.status === 'contradicted'
+                  ? 'disputed'
+                  : 'moderate',
+              interpretation: claim.category === 'interpretation' ||
+                claim.category === 'theological_inference',
+              stageId,
+              supersedesFindingIds: priorFindings.map((finding) => finding.id),
+            };
+            return [finding];
+          },
+        );
+        if (findings.length > 0) {
+          investigation = recordInvestigationFindings(
+            investigation,
+            stageId,
+            findings,
+          );
+        }
+        const sourceIdentityByEvidenceId = new Map(
+          investigation.evidence.map((item) =>
+            [item.id, item.sourceIdentity] as const),
+        );
+        investigation = {
+          ...investigation,
+          competingInterpretations: [
+            ...new Set([
+              ...investigation.competingInterpretations,
+              ...review.result.claims
+                .filter((claim) =>
+                  claim.status === 'contradicted' ||
+                  claim.status === 'partially_supported',
+                )
+                .map((claim) => claim.text),
+            ]),
+          ],
+        };
+        for (const claim of review.result.claims) {
+          if (claim.status !== 'contradicted' &&
+              claim.status !== 'partially_supported') {
+            continue;
+          }
+          const evidenceIds = [...new Set(
+            claim.evidenceQuotes
+              .map((quote) => evidenceIdsByReviewId.get(quote.sourceId))
+              .filter((id): id is string => id !== undefined),
+          )];
+          if (evidenceIds.length === 0) continue;
+          const sourceIdentities = [...new Set(
+            evidenceIds
+              .map((id) => sourceIdentityByEvidenceId.get(id))
+              .filter((identity): identity is string => Boolean(identity)),
+          )];
+          const kind: InvestigationContradiction['kind'] =
+            claim.category === 'interpretation' ||
+            claim.category === 'theological_inference'
+              ? 'interpretive'
+              : claim.category === 'historical'
+                ? 'chronology'
+                : 'genuine';
+          const identity = [
+            claim.text,
+            claim.explanation,
+            ...evidenceIds.slice().sort(),
+          ].join('\u0000');
+          const contradiction: InvestigationContradiction = {
+            id: `IC-${createHash('sha256').update(identity).digest('hex').slice(0, 24)}`,
+            kind,
+            claims: [claim.text],
+            evidenceIds,
+            sourceIdentities,
+            context: claim.explanation,
+            assessment: claim.status === 'contradicted'
+              ? 'unresolved'
+              : 'insufficient_evidence',
+            rationale: claim.explanation,
+            resolutionEvidenceNeeded: [
+              `Independent evidence sufficient to assess: ${claim.text}`,
+            ],
+            independentSources: sourceIdentities.length > 1,
+            stageId,
+          };
+          investigation = recordInvestigationContradiction(
+            investigation,
+            contradiction,
+          );
+        }
+        const reviewGaps = [
+          ...review.result.deficiencies,
+          ...review.result.claims
+            .filter((claim) =>
+              claim.status === 'unsupported' ||
+              claim.status === 'partially_supported' ||
+              claim.status === 'contradicted',
+            )
+            .map((claim) => `Claim needs further review: ${claim.text}`),
+        ];
+        const requiredEvidenceUnavailable =
+          taskUnderstanding?.requiredEvidence.some((need) =>
+            need === 'historical_sources' ||
+            need === 'academic_sources' ||
+            need === 'current_sources',
+          ) === true &&
+          (sourceLookup.status === 'failed' ||
+            sourceLookup.status === 'not_configured' ||
+            sourceLookup.status === 'partial');
+        const currentQuestions = taskUnderstanding?.subQuestions ?? [];
+        const currentQuestionKeys = new Set(
+          currentQuestions.map(normalizeFindingStatement),
+        );
+        const previousQuestions = investigation.unresolvedQuestions.filter(
+          (question) =>
+            !currentQuestionKeys.has(normalizeFindingStatement(question)),
+        );
+        const remainingQuestions = [
+          ...previousQuestions,
+          ...(review.result.deliverComplete ? [] : currentQuestions),
+          ...reviewGaps.map((gap) => `Review gap: ${gap}`),
+        ];
+        investigation = {
+          ...investigation,
+          unresolvedQuestions: [...new Set(remainingQuestions)],
+        };
+        const likelyMaterialContinuation =
+          !investigationPlannerCompleted &&
+          ((edenRequest.mode === 'research' &&
+              (taskUnderstanding?.complexity ?? workflowPlan.complexity) >= 3) ||
+            (edenRequest.mode === 'study' &&
+              workflowPlan.requiresGapAnalysis &&
+              sourceLookup.status === 'partial'));
+        investigation = completeInvestigationStage(
+          investigation,
+          stageId,
+        );
+        investigation = assessInvestigationCompletion(investigation, {
+          questionAddressed: review.result.deliverComplete,
+          requiredDimensionsInvestigated:
+            !workflowPlan.requiresTaskPlanning ||
+            (taskUnderstanding !== undefined &&
+              taskUnderstanding.source !== 'heuristic'),
+          significantEvidenceGaps: [
+            ...reviewGaps,
+            ...(requiredEvidenceUnavailable
+              ? ['Required external evidence was unavailable or only partially retrieved.']
+              : []),
+          ],
+          competingInterpretationsConsidered:
+            !workflowPlan.completionCriteria.some((criterion) =>
+              criterion.includes('disagreement') ||
+              criterion.includes('interpretations'),
+            ) ||
+            review.result.claims.some((claim) =>
+              claim.category === 'interpretation' ||
+              claim.category === 'theological_inference',
+            ),
+          materialClaimsSupported:
+            review.result.available &&
+            (review.result.claims.length > 0 || !shouldPlanProgressively) &&
+            review.result.claims.every((claim) =>
+              claim.status === 'supported' ||
+              claim.category === 'writing',
+            ),
+          relevantQuestionsRemain: remainingQuestions,
+          furtherResearchLikelyMaterial: likelyMaterialContinuation,
+          outstandingActions: investigation.actions,
+          userClarificationRequired:
+            authoritativeInterpretation.clarificationRequired,
+          ...(investigationPlannerFailed
+            ? {
+              technicalConstraint:
+                'Autonomous investigation planning could not be completed.',
+            }
+            : {}),
+        });
+        investigationStatus = investigation.status;
+        investigationRevision = await persistInvestigation(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationRevision,
+        );
+        if (investigationStatus !== 'completed') {
+          answer += '\n\nThis is a preliminary answer; the investigation has not met its completion criteria.';
+        }
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'investigation_checkpoint_saved',
+          {
+            investigationId: investigation.id,
+            status: investigation.status,
+            stageCount: investigation.stages.length,
+            evidenceCount: investigation.evidence.length,
+            findingCount: investigation.findings.length,
+            unresolvedQuestionCount: investigation.unresolvedQuestions.length,
+            completionRationale: investigation.completionRationale,
+            revision: investigationRevision,
+          },
+          requestId,
+        );
+        if (investigationStatus !== 'completed') {
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            `investigation_${investigationStatus}`,
+            {
+              investigationId: investigation.id,
+              completionRationale: investigation.completionRationale,
+              revision: investigationRevision,
+            },
+            requestId,
+          );
+        }
+      }
+      if (edenRequest!.mode === 'ask') {
+        answer = removeAskFormatHeadings(answer);
+        if (answer.length === 0) {
+          failureStage = 'provider_generation';
+          throw new ProviderEmptyResponseError(
+            config.openAiBaseUrl,
+            config.openAiModel,
+            config.openAiApiKey.trim().length > 0,
+          );
+        }
+      }
+      failureStage = 'response_persistence';
+      if (conversationId) writeEvent(response, { type: 'conversation', id: conversationId });
+      if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+      tokenCount = 1;
+      writeEvent(response, { type: 'token', text: answer });
+      recordRequestStage('backend_final_answer_emitted', undefined, {
+        eventType: 'token',
+      });
+
+      if (conversationId) {
+        const storedAnswer = attachSourceBundle(answer, sourceLookup, review.result);
+        if (edenRequest.replaceSequenceNumber !== undefined) {
+          await dependencies.persistence.replaceMessageTurn(
+            userId,
+            conversationId,
+            edenRequest.replaceSequenceNumber,
+            edenRequest.question,
+            storedAnswer,
+            edenRequest.mode,
+            config.openAiModel,
+          );
+        } else {
+          const assistantMessageId = await dependencies.persistence.saveMessage(
+            userId,
+            conversationId,
+            'assistant',
+            storedAnswer,
+            {
+              model: config.openAiModel,
+              sources: sourceLookup.sources.map(({ excerpt: _excerpt, ...source }) => source),
+              sourceLookupStatus: sourceLookup.status,
+              ...(sourceLookup.checkedAt ? { sourcesCheckedAt: sourceLookup.checkedAt } : {}),
+            },
+          );
+          await persistReviewedCitations(
+            dependencies.persistence,
+            userId,
+            assistantMessageId,
+            review.result,
+            evidence,
+          );
+        }
+      }
+      await Promise.all(researchEventWrites);
+      await emitResearch(
+        response,
+        dependencies.persistence,
+        userId,
+        researchSessionId,
+        'generation_completed',
+        {
+          investigationStatus: investigationStatus ?? 'in_progress',
+          answerGenerationIsNotInvestigationCompletion: true,
+        },
+        requestId,
+      );
+      if (investigationStatus === 'completed') {
+        await dependencies.persistence.completeResearch(
+          userId,
+          researchSessionId,
+          'completed',
+        );
+      }
       await recordUsage(dependencies.persistence, { userId, requestId, conversationId, model: config.openAiModel, provider: 'openai-compatible', status: 'completed', latencyMs: Date.now() - startedAt, inputTokens, outputTokens });
-      console.info(JSON.stringify({ requestId, userId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt }));
+      console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs }));
+      requestStatus.value = 'completed';
       writeEvent(response, { type: 'completed' });
+      recordRequestStage('backend_completion_event_emitted', undefined, {
+        eventType: 'completed',
+      });
       response.end();
     } catch (error) {
+      if ((!workflowTimedOut && abort.signal.aborted) || response.destroyed) {
+        requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
+        recordRequestStage('request_cancelled', undefined, {
+          status: requestStatus.value,
+        });
+        await checkpointInvestigationInterruption(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationStageId,
+          investigationRevision,
+          workflowTimedOut
+            ? 'partially_completed'
+            : abort.signal.aborted
+              ? 'interrupted'
+              : 'failed',
+          workflowTimedOut
+            ? 'The gateway workflow deadline elapsed.'
+            : abort.signal.aborted
+              ? 'The request was cancelled.'
+              : `The request ended at ${failureStage}.`,
+        );
+        if (!response.destroyed && !response.writableEnded) response.end();
+        return;
+      }
+      requestStatus.value = 'failed';
+      recordRequestStage('request_failed', undefined, {
+        errorCategory: failureStage,
+      });
       const safeMessage = 'Eden AI generation failed.';
-      logProviderFailure(error, requestId, config);
+      logProviderFailure(error, requestId, config, failureStage);
       if (userId) {
-        await safeRecordFailure(dependencies.persistence, userId, requestId, conversationId, config.openAiModel, Date.now() - startedAt, error);
-        await safeCompleteResearch(dependencies.persistence, userId, researchSessionId);
+        await checkpointInvestigationInterruption(
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          investigation,
+          investigationStageId,
+          investigationRevision,
+          workflowTimedOut ? 'partially_completed' : 'failed',
+          workflowTimedOut
+            ? 'The gateway workflow deadline elapsed.'
+            : `The request failed during ${failureStage}.`,
+        );
+        await safeRecordFailure(
+          dependencies.persistence,
+          userId,
+          requestId,
+          conversationId,
+          config.openAiModel,
+          Date.now() - startedAt,
+          error,
+          inputTokens,
+          outputTokens,
+        );
       }
       if (response.headersSent) {
-        writeEvent(response, { type: 'error', message: safeMessage });
+        writeEvent(response, {
+          type: 'error',
+          message: safeMessage,
+          stage: failureStage,
+        });
         response.end();
         return;
       }
-      writeJson(response, statusForError(error), { error: publicError(error) });
+      writeJson(response, statusForError(error), {
+        error: publicError(error),
+        errorCode: failureStage,
+      });
     } finally {
+      if (heartbeat) clearInterval(heartbeat);
+      if (workflowTimeout) clearTimeout(workflowTimeout);
       if (acquired && userId) limiter.release(userId);
+      if (requestStatus.value === 'failed' && abort.signal.aborted) {
+        requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
+        recordRequestStage('request_cancelled', undefined, {
+          status: requestStatus.value,
+        });
+      }
+      recordRequestStage(
+        'request_completed',
+        performance.now() - requestMonotonicStartedAt,
+        {
+          success: requestStatus.value === 'completed',
+          status: requestStatus.value,
+        },
+      );
+      telemetry.finish(requestStatus.value);
     }
+    });
   });
 }
 
@@ -134,10 +1867,11 @@ function publicError(error: unknown): string {
   return 'AI provider unavailable';
 }
 
-function logProviderFailure(error: unknown, requestId: string, config: GatewayConfig): void {
+function logProviderFailure(error: unknown, requestId: string, config: GatewayConfig, stage: string): void {
   const details = error instanceof ProviderRequestError
     ? {
         requestId,
+        stage,
         provider: error.provider,
         baseUrl: error.baseUrl,
         model: error.model,
@@ -149,6 +1883,7 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
     : error instanceof SupabasePersistenceError
       ? {
           requestId,
+        stage,
           provider: 'openai-compatible',
           baseUrl: config.openAiBaseUrl,
           model: config.openAiModel,
@@ -162,6 +1897,7 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
         }
       : {
           requestId,
+          stage,
           provider: 'openai-compatible',
           baseUrl: config.openAiBaseUrl,
           model: config.openAiModel,
@@ -182,28 +1918,605 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
   }));
 }
 
-async function emitResearch(response: ServerResponse, persistence: GatewayPersistence, userId: string, sessionId: string | null, type: string, data: Record<string, unknown> = {}): Promise<void> {
-  writeEvent(response, { type: 'research_step', step: type });
-  await persistence.recordResearchEvent(userId, sessionId, { type, data });
+function emitResearch(response: ServerResponse, persistence: GatewayPersistence, userId: string, sessionId: string | null, type: string, data: Record<string, unknown> = {}, requestId = 'unknown'): Promise<void> {
+  writeEvent(response, {
+    type: 'research_step',
+    step: type,
+    data,
+  });
+  return persistence.recordResearchEvent(userId, sessionId, { type, data }).catch((error: unknown) => {
+    console.error(JSON.stringify({
+      type: 'research_event_persistence_failure',
+      requestId,
+      eventType: type,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    }));
+  });
+}
+
+function workflowProgressFor(
+  plan: WorkflowPlan,
+  contextCount: number,
+  lexicalRecordCount: number,
+  sourceCount: number,
+): { step: string; data: Record<string, unknown> } {
+  switch (plan.mode) {
+    case 'ask':
+      return {
+        step: 'ask_response_path_selected',
+        data: {
+          path: sourceCount > 0
+            ? 'retrieved_evidence'
+            : contextCount > 0
+              ? 'request_context'
+              : 'direct',
+          contextCount,
+          sourceCount,
+        },
+      };
+    case 'study':
+      return {
+        step: contextCount > 0 ? 'study_context_supplied' : 'study_context_unavailable',
+        data: { contextCount },
+      };
+    case 'research':
+      if (plan.requiresLexicalEvidence) {
+        return {
+          step: lexicalRecordCount > 0
+            ? 'research_lexical_records_supplied'
+            : 'research_lexical_evidence_unavailable',
+          data: { lexicalRecordCount, sourceCount },
+        };
+      }
+      return {
+        step: sourceCount > 0 ? 'research_sources_retrieved' : 'research_sources_unavailable',
+        data: { sourceCount },
+      };
+    case 'compare':
+      return {
+        step: contextCount > 0
+          ? 'compare_subject_context_supplied'
+          : 'compare_subject_context_unavailable',
+        data: { contextCount, sourceCount },
+      };
+  }
+}
+
+async function runAnswerReview(
+  provider: NonNullable<GatewayDependencies['provider']>,
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  evidence: EvidenceRecord[],
+  answer: string,
+  providerConfig: { apiKey: string; model: string; baseUrl: string },
+  signal: AbortSignal,
+  requestId: string,
+): Promise<{
+  result: AnswerReview;
+  usage: { inputTokens: number | null; outputTokens: number | null };
+}> {
+  try {
+    const collected = await collectProviderText(
+      provider,
+      messages,
+      providerConfig,
+      signal,
+      12000,
+    );
+    const result = collected.overflow
+      ? unavailableAnswerReview()
+      : parseAnswerReview(collected.text, evidence, answer) ?? unavailableAnswerReview();
+    if (!result.available) {
+      console.warn(JSON.stringify({
+        type: 'answer_review_unavailable',
+        requestId,
+        reason: collected.overflow ? 'output_limit_or_invalid_output' : 'invalid_output',
+      }));
+    }
+    return { result, usage: collected.usage };
+  } catch (error) {
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('Answer review was cancelled');
+    }
+    console.warn(JSON.stringify({
+      type: 'answer_review_unavailable',
+      requestId,
+      reason: 'provider_failure',
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    }));
+    return {
+      result: unavailableAnswerReview(),
+      usage: { inputTokens: null, outputTokens: null },
+    };
+  }
+}
+
+async function runAnswerCorrection(
+  provider: NonNullable<GatewayDependencies['provider']>,
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  providerConfig: { apiKey: string; model: string; baseUrl: string },
+  signal: AbortSignal,
+  requestId: string,
+): Promise<{
+  answer?: string;
+  reason?: string;
+  usage: { inputTokens: number | null; outputTokens: number | null };
+}> {
+  try {
+    const collected = await collectProviderText(
+      provider,
+      messages,
+      providerConfig,
+      signal,
+      Number.MAX_SAFE_INTEGER,
+    );
+    if (collected.overflow) {
+      return { reason: 'output_limit', usage: collected.usage };
+    }
+    if (!collected.text.trim()) {
+      return { reason: 'empty_response', usage: collected.usage };
+    }
+    return { answer: collected.text, usage: collected.usage };
+  } catch (error) {
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('Answer correction was cancelled');
+    }
+    console.warn(JSON.stringify({
+      type: 'answer_correction_unavailable',
+      requestId,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    }));
+    return {
+      reason: 'provider_failure',
+      usage: { inputTokens: null, outputTokens: null },
+    };
+  }
+}
+
+async function collectProviderText(
+  provider: NonNullable<GatewayDependencies['provider']>,
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  providerConfig: { apiKey: string; model: string; baseUrl: string },
+  signal: AbortSignal,
+  maximumCharacters: number,
+): Promise<{
+  text: string;
+  overflow: boolean;
+  usage: { inputTokens: number | null; outputTokens: number | null };
+}> {
+  const stream = await provider(messages, providerConfig, signal);
+  let text = '';
+  let overflow = false;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  for await (const event of stream) {
+    if (event.type === 'usage') {
+      inputTokens = addUsage(inputTokens, event.inputTokens);
+      outputTokens = addUsage(outputTokens, event.outputTokens);
+    } else if (text.length + event.text.length > maximumCharacters) {
+      overflow = true;
+    } else if (!overflow) {
+      text += event.text;
+    }
+  }
+  return {
+    text,
+    overflow,
+    usage: { inputTokens, outputTokens },
+  };
+}
+
+async function persistInvestigation(
+  persistence: GatewayPersistence,
+  userId: string,
+  sessionId: string | null,
+  state: InvestigationState,
+  expectedRevision: number,
+): Promise<number> {
+  const items: InvestigationItem[] = [
+    {
+      type: 'interpretation',
+      key: 'current',
+      payload: {
+        question: state.originalQuestion,
+        mode: state.mode,
+        structuredInterpretation: state.structuredInterpretation,
+        objectives: state.objectives,
+        dimensions: state.dimensions,
+        unresolvedQuestions: state.unresolvedQuestions,
+        competingInterpretations: state.competingInterpretations,
+        contradictions: state.contradictions,
+        actions: state.actions,
+        status: state.status,
+        completionRationale: state.completionRationale,
+      },
+    },
+    ...state.actions.map((item) => ({
+      type: 'action' as const,
+      key: item.id,
+      payload: { ...item },
+    })),
+    ...state.evidence.map((item) => ({
+      type: 'evidence' as const,
+      key: item.id,
+      payload: { ...item },
+    })),
+    ...state.findings.map((item) => ({
+      type: 'finding' as const,
+      key: item.id,
+      payload: { ...item },
+    })),
+    ...state.stages.map((item) => ({
+      type: 'stage' as const,
+      key: item.id,
+      payload: { ...item },
+    })),
+    ...state.contradictions.map((item) => ({
+      type: 'contradiction' as const,
+      key: item.id,
+      payload: { ...item },
+    })),
+  ];
+  return persistence.saveInvestigation(
+    userId,
+    sessionId,
+    state,
+    items,
+    expectedRevision,
+  );
+}
+
+async function checkpointInvestigationInterruption(
+  persistence: GatewayPersistence,
+  userId: string | undefined,
+  sessionId: string | null,
+  state: InvestigationState | undefined,
+  stageId: string | undefined,
+  revision: number,
+  status: 'partially_completed' | 'interrupted' | 'failed',
+  reason: string,
+): Promise<void> {
+  if (!userId || !sessionId || !state || !stageId || state.status === 'completed') {
+    return;
+  }
+  const updatedAt = new Date().toISOString();
+  const checkpoint = {
+    ...finishInvestigationStage(
+      state,
+      stageId,
+      status === 'interrupted' ? 'interrupted' : 'failed',
+      updatedAt,
+    ),
+    status,
+    completionRationale: reason,
+    updatedAt,
+  };
+  try {
+    await persistInvestigation(
+      persistence,
+      userId,
+      sessionId,
+      checkpoint,
+      revision,
+    );
+    await persistence.recordResearchEvent(userId, sessionId, {
+      type: `investigation_${status}`,
+      data: {
+        investigationId: checkpoint.id,
+        stageId,
+        completionRationale: reason,
+      },
+    });
+  } catch (error) {
+    console.error(JSON.stringify({
+      type: 'investigation_interruption_checkpoint_failure',
+      sessionId,
+      status,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    }));
+  }
+}
+
+function investigationEvidenceFromContext(
+  item: NonNullable<EdenRequest['context']>[number],
+  stageId: string,
+): InvestigationEvidence {
+  const envelope = item.evidence;
+  const sourceIdentity = envelope?.provenance.sourceIdentity ??
+    item.source ??
+    'unknown_source';
+  const id = envelope?.id ?? evidenceDigest(
+    [item.sourceType, sourceIdentity, item.label, item.content],
+  );
+  return {
+    id,
+    sourceIdentity,
+    sourceName: envelope?.provenance.sourceName ?? item.label,
+    retrievalMethod: envelope?.retrieval.method ??
+      item.retrievalMethod ??
+      'request_context',
+    verification: envelope?.verification ?? 'retrieved',
+    completeness: envelope?.completeness ?? 'unknown',
+    contentReference: `request_context:${item.sourceType}:${item.label}`,
+    content: item.content,
+    discoveredAtStage: stageId,
+    selectedAtStages: [],
+    examinedAtStages: [],
+    supportingFindingIds: [],
+    limitations: envelope?.limitations ?? [],
+  };
+}
+
+function investigationEvidenceFromSource(
+  source: RetrievedSource,
+  stageId: string,
+): InvestigationEvidence {
+  const id = evidenceDigest([source.url, source.excerpt]);
+  const completeness = source.sourceFormat === 'search_snippet'
+    ? 'search_snippet'
+    : source.sourceFormat === 'full_document'
+      ? 'complete_document'
+      : source.sourceFormat === 'partial_document'
+        ? 'partial_document'
+        : source.sourceFormat === 'section'
+          ? 'section'
+          : source.sourceFormat === 'abstract'
+            ? 'abstract'
+            : source.sourceFormat === 'inaccessible'
+              ? 'inaccessible'
+              : 'unknown';
+  return {
+    id,
+    sourceIdentity: source.url,
+    sourceName: source.title,
+    retrievalMethod: 'external_search',
+    verification: 'retrieved',
+    completeness,
+    contentReference: `external_source:${source.url}`,
+    content: source.excerpt,
+    discoveredAtStage: stageId,
+    selectedAtStages: [],
+    examinedAtStages: [],
+    supportingFindingIds: [],
+    limitations: source.sourceFormat === 'search_snippet'
+      ? ['search_snippet_only']
+      : source.sourceFormat === 'partial_document'
+        ? ['partial_document']
+        : source.sourceFormat === 'inaccessible'
+          ? ['source_inaccessible']
+          : [],
+    documentIdentity: source.url,
+    sectionReferences: source.section ? [source.section] : undefined,
+    documentCompleteness: completeness === 'complete_document' ||
+      completeness === 'partial_document' ||
+      completeness === 'section' ||
+      completeness === 'abstract' ||
+      completeness === 'search_snippet' ||
+      completeness === 'inaccessible'
+      ? completeness
+      : undefined,
+    retrievalCheckpoint: source.retrievalCheckpoint ??
+      (source.sourceFormat === 'full_document'
+      ? `url:${source.url}:complete`
+      : source.sourceFormat === 'search_snippet'
+        ? `url:${source.url}:snippet`
+        : undefined),
+  };
+}
+
+function investigationEvidenceIdsByReviewId(
+  request: EdenRequest,
+  sources: RetrievedSource[],
+): Map<string, string> {
+  const ids = new Map<string, string>();
+  (request.context ?? []).forEach((item, index) => {
+    ids.set(
+      `C${index + 1}`,
+      investigationEvidenceFromContext(item, 'review').id,
+    );
+  });
+  sources.forEach((source) => {
+    ids.set(
+      source.id,
+      investigationEvidenceFromSource(source, 'review').id,
+    );
+  });
+  return ids;
+}
+
+function evidenceDigest(parts: string[]): string {
+  return `EV1-${createHash('sha256')
+    .update(parts.join('\u0000'))
+    .digest('hex')
+    .slice(0, 24)}`;
+}
+
+function normalizeFindingStatement(statement: string): string {
+  return statement.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+function withCorrectionIssue(
+  review: AnswerReview,
+  unmatchedMarkers: string[],
+  askFormatViolations: string[] = [],
+  researchEvidenceIntegrityViolations: string[] = [],
+  researchFormatViolations: string[] = [],
+  studyFormatViolations: string[] = [],
+): AnswerReview {
+  if (
+    unmatchedMarkers.length === 0 &&
+    askFormatViolations.length === 0 &&
+    researchEvidenceIntegrityViolations.length === 0 &&
+    researchFormatViolations.length === 0 &&
+    studyFormatViolations.length === 0
+  ) {
+    return review;
+  }
+  const deficiencies = [
+    ...(unmatchedMarkers.length > 0
+      ? [`The draft cited source identifiers not present in the evidence set: ${unmatchedMarkers.join(', ')}.`]
+      : []),
+    ...askFormatViolations,
+    ...researchEvidenceIntegrityViolations,
+    ...researchFormatViolations,
+    ...studyFormatViolations,
+  ];
+  const correctiveActions = [
+    ...(unmatchedMarkers.length > 0
+      ? ['Remove unavailable source markers and qualify any claims that lack supplied evidence.']
+      : []),
+    ...(askFormatViolations.length > 0
+      ? ['Rewrite the Ask response naturally and follow any explicit sentence or line limit. Remove rigid Answer / Scripture / Brief Explanation-style sections and redundant explanations unless the user requested that format.']
+      : []),
+    ...(researchEvidenceIntegrityViolations.length > 0
+      ? ['Remove unsupported full-text, manuscript, archaeological or scholarly-consensus claims and qualify only what the supplied evidence establishes.']
+      : []),
+    ...(researchFormatViolations.length > 0
+      ? ['Rewrite the Research answer naturally around the actual question. Remove fixed report headings and the repeated Research Question / Relevant Scriptures / Findings / Interpretation / Supporting Evidence / Uncertainty-Limitations formula; retain only academically useful depth and evidence.']
+      : []),
+    ...(studyFormatViolations.length > 0
+      ? ['Rewrite the Study answer around the actual question. Remove the repeated Summary / Observation / Biblical Meaning / Key Scriptures / Application skeleton and any standard translation note; retain relevant exegesis, context, alternatives, evidence, and application only when genuinely useful.']
+      : []),
+  ];
+  return {
+    ...review,
+    status: 'needs_improvement',
+    deficiencies: [
+      ...review.deficiencies.slice(0, Math.max(0, 8 - deficiencies.length)),
+      ...deficiencies,
+    ],
+    correctiveAction: correctiveActions.join(' '),
+    retryJustified: true,
+    deliverComplete: false,
+  };
+}
+
+function removeResearchFormatHeadings(answer: string): string {
+  return answer
+    .replace(
+      /^\s*(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:[-*]\s*)?(?:\*\*|__)?(?:research\s+question|relevant\s+scriptures?|findings?|interpretation|supporting\s+evidence|uncertainty\s*(?:\/|&|\band\b)\s*limitations?)\s*:?\s*(?:\*\*|__)?\s*(?:\r?\n|$)/gim,
+      '',
+    )
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function removeStudyFormatHeadings(answer: string): string {
+  return answer
+    .replace(
+      /^\s*(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:[-*]\s*)?(?:\*\*|__)?(?:summary|observation|biblical\s+meaning|key\s+scriptures?|application)\s*:?\s*(?:\*\*|__)?\s*(?:\r?\n|$)/gim,
+      '',
+    )
+    .replace(/^\s*(?:\*+)?Note:\s*No Bible translation was selected[^\r\n]*\*?\s*$/gim, '')
+    .replace(/^\s*\*?The citations above reference standard canonical locations\.\*?\s*$/gim, '')
+    .replace(/^\s*\*?The citations reference standard canonical locations\.\*?\s*$/gim, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+const ASK_SECTION_HEADING_PATTERN =
+  /^\s*(?:#{1,6}\s*)?(?:(?:\d+[.)]|[-*])\s*)?(?:\*\*|__)?(?:answer|scripture|brief\s+explanation)(?:(?:\*\*|__)\s*:|:\s*(?:\*\*|__)?)?(?:\*\*|__)?\s*:?\s*$/i;
+const ASK_SECTION_PREFIX_PATTERN =
+  /^\s*(?:#{1,6}\s*)?(?:(?:\d+[.)]|[-*])\s*)?(?:\*\*|__)?(?:answer|scripture|brief\s+explanation)(?:(?:\*\*|__)\s*:|:\s*(?:\*\*|__)?)\s*/i;
+
+function removeAskFormatHeadings(answer: string): string {
+  return answer
+    .split(/\r?\n/)
+    .map((line) => {
+      if (ASK_SECTION_HEADING_PATTERN.test(line)) return '';
+      return line.replace(ASK_SECTION_PREFIX_PATTERN, '');
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function removeUnmatchedSourceMarkers(answer: string, sources: RetrievedSource[]): string {
+  const sourceIds = new Set(sources.map((source) => source.id));
+  return answer.replace(/\[(S\d+)\]/g, (marker, sourceId: string) =>
+    sourceIds.has(sourceId) ? marker : '');
+}
+
+function appendReviewDisclosure(
+  answer: string,
+  review: AnswerReview,
+  plan: WorkflowPlan,
+  correctionFailed: boolean,
+  unmatchedMarkersRemoved: boolean,
+): string {
+  const notes: string[] = [];
+  const evidenceSensitive = plan.mode === 'research' ||
+    plan.requiresLexicalEvidence ||
+    plan.complexity >= 3 ||
+    plan.requiredEvidence.some((item) => item !== 'none');
+  if (!review.available && evidenceSensitive) {
+    notes.push('Independent source and answer-quality review was unavailable; material claims should be treated as unverified.');
+  } else if (review.status === 'failed' || review.status === 'needs_improvement') {
+    notes.push('Some requested details or material claims could not be fully supported by the available evidence.');
+  } else if (review.status === 'pass_with_limitations' && evidenceSensitive) {
+    notes.push('Some material claims could not be independently verified against the supplied evidence.');
+  }
+  if (correctionFailed) {
+    notes.push('A bounded correction could not be completed, so this is the best available response.');
+  }
+  if (unmatchedMarkersRemoved) {
+    notes.push('Unavailable source markers were removed because they did not match retrieved evidence.');
+  }
+  if (notes.length === 0) return answer;
+  const disclosure = `Note: ${[...new Set(notes)].join(' ')}`;
+  return `${answer.trim()}\n\n${disclosure}`;
+}
+
+async function persistReviewedCitations(
+  persistence: GatewayPersistence,
+  userId: string,
+  messageId: string,
+  review: AnswerReview,
+  evidence: EvidenceRecord[],
+): Promise<void> {
+  if (!review.available) return;
+  const evidenceById = new Map(evidence.map((item) => [item.id, item]));
+  const saved = new Set<string>();
+  for (const claim of review.claims) {
+    if (claim.status !== 'supported' && claim.status !== 'partially_supported') continue;
+    for (const quote of claim.evidenceQuotes) {
+      const source = evidenceById.get(quote.sourceId);
+      if (!source || !source.content.includes(quote.quote)) continue;
+      const key = `${source.id}\u0000${quote.quote}`;
+      if (saved.has(key)) continue;
+      saved.add(key);
+      await persistence.saveCitation(userId, messageId, {
+        label: source.label,
+        content: quote.quote,
+        sourceType: source.sourceType,
+        source: source.reference,
+      });
+    }
+  }
 }
 
 async function recordUsage(persistence: GatewayPersistence, record: UsageRecord): Promise<void> {
   await persistence.recordUsage(record);
 }
 
-async function safeRecordFailure(persistence: GatewayPersistence, userId: string, requestId: string, conversationId: string | null, model: string, latencyMs: number, error: unknown): Promise<void> {
+async function safeRecordFailure(
+  persistence: GatewayPersistence,
+  userId: string,
+  requestId: string,
+  conversationId: string | null,
+  model: string,
+  latencyMs: number,
+  error: unknown,
+  inputTokens: number | null,
+  outputTokens: number | null,
+): Promise<void> {
   try {
-    await persistence.recordUsage({ userId, requestId, conversationId, model, provider: 'openai-compatible', status: 'failed', latencyMs, inputTokens: null, outputTokens: null, errorMessage: 'Request failed' });
+    await persistence.recordUsage({ userId, requestId, conversationId, model, provider: 'openai-compatible', status: 'failed', latencyMs, inputTokens, outputTokens, errorMessage: 'Request failed' });
   } catch {
     // Failure telemetry must never leak provider or database details to the client.
-  }
-}
-
-async function safeCompleteResearch(persistence: GatewayPersistence, userId: string, sessionId: string | null): Promise<void> {
-  try {
-    await persistence.completeResearch(userId, sessionId, 'archived');
-  } catch {
-    // The stream is already failing; do not replace its safe error response.
   }
 }
 
@@ -269,6 +2582,37 @@ function writeEvent(response: ServerResponse, event: Record<string, unknown>): v
   response.write(`${JSON.stringify(event)}\n`);
 }
 
+function attachSourceBundle(
+  answer: string,
+  lookup: Awaited<ReturnType<typeof retrieveSources>>,
+  review: AnswerReview,
+): string {
+  const bundle = {
+    status: lookup.status,
+    checkedAt: lookup.checkedAt,
+    sources: lookup.sources,
+    review: {
+      available: review.available,
+      status: review.status,
+      claims: review.claims.map((claim) => ({
+        text: claim.text.slice(0, 500),
+        category: claim.category,
+        sourceIds: claim.sourceIds,
+        status: claim.status,
+        verificationStrength: claim.verificationStrength,
+      })),
+      deficiencies: review.deficiencies.slice(0, 8),
+    },
+  };
+  const encoded = Buffer.from(JSON.stringify(bundle), 'utf8').toString('base64url');
+  return `${answer}\n[[EDEN_AI_SOURCE_BUNDLE_V1:${encoded}]]`;
+}
+
+function addUsage(current: number | null, incoming: number | null): number | null {
+  if (incoming === null) return current;
+  return current === null ? incoming : current + incoming;
+}
+
 function writeJson(response: ServerResponse, status: number, value: unknown): void {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
   response.end(JSON.stringify(value));
@@ -277,6 +2621,18 @@ function writeJson(response: ServerResponse, status: number, value: unknown): vo
 function setCors(response: ServerResponse, origin: string): void {
   response.setHeader('access-control-allow-origin', origin);
   response.setHeader('vary', 'Origin');
-  response.setHeader('access-control-allow-headers', 'authorization, content-type');
+  response.setHeader(
+    'access-control-allow-headers',
+    'authorization, content-type, x-eden-request-id',
+  );
   response.setHeader('access-control-allow-methods', 'POST, OPTIONS');
+}
+
+function getClientRequestId(request: IncomingMessage): string | null {
+  const value = request.headers['x-eden-request-id'];
+  return typeof value === 'string' &&
+    value.length === 36 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
+    ? value.toLowerCase()
+    : null;
 }

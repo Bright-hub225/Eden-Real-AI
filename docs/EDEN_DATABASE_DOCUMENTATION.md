@@ -1,12 +1,16 @@
 # Eden database documentation
 
-## Canonical research database
+## Canonical packaged Bible database
 
-- File: `assets/database/EDEN_BIBLE_FINAL_RESEARCH_1.0.db`
+- File: `tools/database_audit/eden_bible_complete.db`
+- Flutter asset path: `tools/database_audit/eden_bible_complete.db`
 - Ownership: bundled canonical source
 - Access: copied to app documents only when absent, then opened read-only
 - Writes: prohibited by `EdenDatabaseService`
+- Identity: SHA-256 is declared by `AppConfig.databaseAssetSha256` and validated when installing the packaged database.
 - Schema policy: repositories inspect `sqlite_master` and `PRAGMA table_info` at runtime; no table names or columns are renamed or assumed.
+
+The unused root-level `EDEN_BIBLE_FINAL_RESEARCH_1.0.db` legacy database and its stale profile-build copies have been removed. Older forensic reports may still refer to that database to document the earlier project state.
 
 ## Runtime inspection
 

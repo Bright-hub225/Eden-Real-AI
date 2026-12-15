@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <linearGradient id="face" x1="260" y1="220" x2="723" y2="800" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F7FAFD"/><stop offset=".13" stop-color="#7EB7E5"/><stop offset=".35" stop-color="#1769AA"/><stop offset=".72" stop-color="#1769AA"/><stop offset="1" stop-color="#0B3D6E"/>
+    </linearGradient>
+    <linearGradient id="side" x1="698" y1="285" x2="795" y2="830" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5D9CD0"/><stop offset=".28" stop-color="#0B3D6E"/><stop offset="1" stop-color="#06294D"/>
+    </linearGradient>
+    <linearGradient id="bevel" x1="255" y1="220" x2="650" y2="680" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F7FAFD"/><stop offset=".28" stop-color="#CBE5F8"/><stop offset=".65" stop-color="#4D97D0"/><stop offset="1" stop-color="#0B3D6E"/>
+    </linearGradient>
+    <linearGradient id="inner" x1="360" y1="270" x2="710" y2="748" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0B3D6E"/><stop offset=".56" stop-color="#1769AA"/><stop offset="1" stop-color="#082F55"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0" cy="0" r="1" gradientTransform="matrix(90 0 0 90 287 235)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff" stop-opacity=".95"/><stop offset=".15" stop-color="#F7FAFD" stop-opacity=".65"/><stop offset="1" stop-color="#F7FAFD" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="130" y="165" width="810" height="760" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="24"/><feOffset dx="14" dy="34"/><feComponentTransfer><feFuncA type="linear" slope=".32"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="softglow" x="145" y="95" width="290" height="290" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="14"/></filter>
+    <filter id="sparkblur" x="173" y="118" width="250" height="250" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="3"/></filter>
+  </defs>
+  <!-- Deep extruded body, shifted down and right for a gentle upper-left view. -->
+  <g filter="url(#shadow)" transform="rotate(-7 512 512)">
+    <path d="M288 194H746L824 267H368L288 194Z" fill="#8FC2E8"/>
+    <path d="M746 194V337L824 410V267L746 194Z" fill="#246FA9"/>
+    <path d="M746 337H490L568 410H824L746 337Z" fill="#135A94"/>
+    <path d="M746 337V481L824 554V410L746 337Z" fill="#0A3A67"/>
+    <path d="M746 481H490L568 554H824L746 481Z" fill="#0A3762"/>
+    <path d="M746 481V625L824 698V554L746 481Z" fill="#082F55"/>
+    <path d="M746 625H368L446 698H824L746 625Z" fill="#06294D"/>
+    <path d="M746 625V768L824 841V698L746 625Z" fill="#062544"/>
+    <path d="M368 768H746L824 841H446L368 768Z" fill="#0B3D6E"/>
+    <path d="M288 194H746V337H490V481H746V625H368V768H746V841H288V194Z" fill="url(#face)" stroke="url(#bevel)" stroke-width="16" stroke-linejoin="round"/>
+    <!-- inset rim catches a cool studio reflection -->
+    <path d="M318 224H716V307H460V511H716V595H338V738H716V811H318V224Z" stroke="#D9EEFC" stroke-opacity=".34" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M340 247H693" stroke="#F7FAFD" stroke-opacity=".42" stroke-width="5" stroke-linecap="round"/>
+  </g>
+  <!-- Concentrated glint at the upper-left corner, with restrained rays and pinpoints. -->
+  <circle cx="287" cy="235" r="94" fill="url(#glow)" filter="url(#softglow)"/>
+  <circle cx="287" cy="235" r="66" fill="url(#glow)"/>
+  <g stroke="#fff" stroke-linecap="round">
+    <path d="M287 181V226" stroke-width="4" opacity=".95"/><path d="M287 244V279" stroke-width="3" opacity=".75"/>
+    <path d="M233 235H276" stroke-width="4" opacity=".9"/><path d="M298 235H338" stroke-width="3" opacity=".72"/>
+    <path d="m249 197 28 28" stroke-width="3" opacity=".78"/><path d="m298 246 27 27" stroke-width="2.5" opacity=".6"/>
+    <path d="m326 197-28 28" stroke-width="2.5" opacity=".65"/>
+  </g>
+  <g fill="#fff">
+    <circle cx="287" cy="235" r="7"/><circle cx="230" cy="205" r="2.5" opacity=".9"/><circle cx="345" cy="221" r="2" opacity=".8"/>
+    <circle cx="263" cy="293" r="2" opacity=".8"/><circle cx="317" cy="166" r="2.5" opacity=".9"/><circle cx="365" cy="259" r="1.7" opacity=".72"/>
+    <circle cx="211" cy="251" r="1.8" opacity=".7"/><circle cx="331" cy="304" r="1.5" opacity=".68"/>
+  </g>
+</svg>

@@ -9,8 +9,6 @@
 | Study mode | BLOCKED BY BACKEND | No structured AI request/response service |
 | Research mode | BLOCKED BY BACKEND | No retrieval/context builder connected to gateway |
 | Compare mode | MISSING | No comparison workflow or provider |
-| Word Study mode | BLOCKED BY DATABASE | No verified populated Strong's/lexicon adapter |
-| Deep Study mode | MISSING | No structured research workspace |
 | Bible context attachment | MISSING | No typed navigation context flow |
 | Verse-to-Eden context route | PARTIALLY IMPLEMENTED | Reader passes a typed query context label; local preparation is displayed, generation remains gated |
 | Scripture Explorer | PARTIALLY IMPLEMENTED | Real verse and surrounding passage are shown; only populated runtime domains are listed |

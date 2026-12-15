@@ -1,0 +1,35 @@
+# Eden AI Phase 2 Final Acceptance Matrix
+
+This matrix covers the three finalization requirements and directly related citation/workflow preservation. “Test added” does not mean “test passed”: the backend Vitest executable is currently blocked by Defender. Runtime smoke checks are listed separately from the repository test suite.
+
+| Area | Acceptance scenario | Test/evidence | Current result |
+|---|---|---|---|
+| Claim verification | Genuine source, exact excerpt, supported claim | `answer_review.test.ts`: “accepts a source-backed claim only when its exact excerpt exists”; Node runtime smoke | Test added; exact-match runtime smoke passed. Vitest blocked. |
+| Claim verification | Invented source ID cannot be supported by a marker | `answer_review.test.ts`: invented-ID case; `index.test.ts`: unknown marker correction/removal | Test added; pure parser smoke passed. Vitest blocked. |
+| Claim verification | Genuine topical source that does not support the claim | `answer_review.test.ts`: mismatched quote and explicit unsupported topical excerpt cases | Test added; Vitest blocked. |
+| Claim verification | Partial support and contradictory evidence | `answer_review.test.ts`: partial and contradicted claims using distinct evidence | Test added; Vitest blocked. |
+| Claim verification | Direct Bible quotation vs interpretation/theological inference | `answer_review.test.ts`: supplied Scripture excerpt and unverified interpretation/historical claims | Test added; Vitest blocked. Client-supplied evidence is not treated as server-authenticated. |
+| Claim verification | Historical claim without evidence | `answer_review.test.ts`: not-independently-verifiable historical claim | Test added; Vitest blocked. |
+| Claim verification | Multiple claims use their own sources; mixed supported/unsupported answer | `answer_review.test.ts`: two-source claim association and mixed statuses | Test added; Vitest blocked. |
+| Claim verification | Reviewer/provider failure does not falsely verify or destroy a useful answer | `index.test.ts`: unavailable-review behavior; answer bundle records `unavailable` | Test added; Vitest blocked. Gateway smoke passed for the normal reviewed path. |
+| Quality evaluation | Concise answer can pass; formatting/length is not a pass criterion | `index.test.ts`: direct concise response; evaluator prompt and request-specific dimensions | Test added; Vitest blocked. |
+| Quality evaluation | Long/incomplete answer identifies deficiency and gets one correction | `index.test.ts`: bounded correction and re-review test | Test added; direct Node correction smoke passed. Vitest blocked. |
+| Quality evaluation | Correction budget is exhausted or correction fails honestly | `index.test.ts`: correction/re-review structure and unavailable-review case; `ExecutionBudget` tests | Test added; execution blocked. |
+| Quality evaluation | Writing/editing judged by requested deliverable rather than mode headings | `orchestration.test.ts`: writing across modes and evidence-backed writing; evaluator receives question/deliverable/audience/style | Test added; Vitest blocked. |
+| Ask workflow | Simple question follows direct path; evidence-seeking question retrieves sources | `index.test.ts`, `orchestration.test.ts`: runtime path and retrieval decisions | Test added; direct gateway smoke passed; Vitest blocked. |
+| Study workflow | Contextual learning path and transparent missing context | `index.test.ts`: Study progress event; `orchestration.test.ts`: contextual strategy | Test added; Vitest blocked. |
+| Research workflow | Non-writing research plans and retrieves evidence; ordinary writing avoids unnecessary search | `index.test.ts`, `orchestration.test.ts`: planning/search budgets and writing classifier | Test added; Vitest blocked. No live search credentials. |
+| Word Study workflow | Genuine lexical request requires supplied lexical records; passage summary and writing avoid forced lookup | `orchestration.test.ts`, `index.test.ts`, existing Flutter `ai_context_builder_test.dart` coverage | New server tests added; Vitest blocked. Existing packaged-database client tests remain in the full Flutter suite. |
+| Shared evaluation | All four modes execute shared evaluation before token delivery | `index.test.ts`: parameterized mode stream test; asserts review event precedes token | Test added; Vitest blocked. Node Ask gateway smoke passed. |
+| Streaming | No draft token or completion event precedes review; error/unavailable stages remain truthful | `index.test.ts`: buffering, correction, and interruption cases | Test added; runtime smoke confirms normal and corrected paths. Vitest blocked. |
+| Budgets | One correction/re-review maximum; planning, Research gap search, provider and elapsed-time budgets remain bounded | `orchestration.test.ts`, `index.test.ts`; five-minute workflow deadline and existing per-call timeout | Test added; static/runtime checks passed; Vitest blocked. |
+| Citation persistence | Store only exact, review-associated citations with the production migration schema | `persistence.test.ts` schema payload test; `index.test.ts` source-backed save test | Test added; Vitest blocked. Writer matches checked-in migration by inspection/typecheck. |
+| Citation restoration | Restore source excerpts and bounded claim-review status from stored answer bundle | `test/unit/eden_ai_models_test.dart` source-bundle round trip | **Passed:** targeted Flutter model suite (10 tests); scoped Dart analysis clean. |
+| Flutter regression suite | Run all Flutter tests serially after the default-concurrency run times out | `flutter test --concurrency=1` | **Failed:** 263 passed, 2 failed. `database diagnostics report packaged identity and SQLite integrity` exceeded its two-minute timeout; teardown also could not delete its still-open temporary SQLite directory. |
+| Preservation | Existing modes, packaged Bible database, translation handling, privacy/incognito, and client NDJSON event shapes remain intact | Existing and new Flutter tests; tracked changes inspected | Full suite: 263 passed, 2 failed as recorded below. No auth, Bible asset, translation policy, or migration changes were made. |
+| Backend test gate | Execute backend Vitest suite | `npm test` | **Blocked:** 8 suites discovered, 0 tests executed; Vite/esbuild `spawn UNKNOWN`; Defender severe detection. Do not treat typecheck or smoke checks as Vitest pass. |
+| Live integration | Real Ask/Study/Research/Word Study/provider/search/Supabase calls | Configuration inspection | **Not verified:** no `server/.env` or matching provider/search/Supabase environment-variable names were present. No live calls made. |
+
+## Release gate
+
+Implementation and static/runtime smoke checks are not equivalent to executing the backend acceptance suite or controlled live integration. Phase 2 remains **not release-verified** until backend tests run on a Defender-approved environment and the intended provider/search configuration is available for authorized integration checks.

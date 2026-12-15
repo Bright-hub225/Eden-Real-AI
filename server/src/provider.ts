@@ -1,3 +1,9 @@
+import { performance } from 'node:perf_hooks';
+import {
+  currentProviderStage,
+  recordRequestStage,
+} from './performance_telemetry.js';
+
 export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 export type ProviderStreamEvent =
   | { type: 'token'; text: string }
@@ -108,6 +114,11 @@ export async function streamProviderAnswer(
   const timeout = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
   const providerSignal = AbortSignal.any([signal, timeout]);
 
+  const providerRequestStartedAt = performance.now();
+  const providerStage = currentProviderStage();
+  recordRequestStage('provider_request_started', undefined, {
+    ...(providerStage ? { providerStage } : {}),
+  });
   let response: Response;
   try {
     response = await fetch(requestUrl, {
@@ -128,6 +139,15 @@ export async function streamProviderAnswer(
       errorMessage: error instanceof Error ? error.message : 'Unknown provider request failure',
     });
   }
+  const responseHeadersAt = performance.now();
+  recordRequestStage(
+    'provider_response_headers_received',
+    responseHeadersAt - providerRequestStartedAt,
+    {
+      ...(providerStage ? { providerStage } : {}),
+      httpStatus: response.status,
+    },
+  );
 
   if (!response.ok || !response.body) {
     const detail = await response.text().catch(() => '');
@@ -148,11 +168,48 @@ export async function streamProviderAnswer(
 
   return (async function* (): AsyncIterable<ProviderStreamEvent> {
     let sawToken = false;
-    for await (const event of parseOpenAiStream(response.body!)) {
-      if (event.type === 'token') sawToken = true;
-      yield event;
+    let firstTextTokenAt: number | undefined;
+    let lastTextTokenAt: number | undefined;
+    let completed = false;
+    const streamStartedAt = performance.now();
+    try {
+      for await (const event of parseOpenAiStream(response.body!)) {
+        if (event.type === 'token' && event.text.length > 0) {
+          sawToken = true;
+          const tokenAt = performance.now();
+          lastTextTokenAt = tokenAt;
+          if (firstTextTokenAt === undefined) {
+            firstTextTokenAt = tokenAt;
+            recordRequestStage(
+              'provider_first_text_token',
+              firstTextTokenAt - providerRequestStartedAt,
+              providerStage ? { providerStage } : {},
+            );
+          }
+        }
+        yield event;
+      }
+      if (!sawToken) {
+        throw new ProviderEmptyResponseError(baseUrl, model, hasApiKey);
+      }
+      completed = true;
+    } finally {
+      if (lastTextTokenAt !== undefined) {
+        recordRequestStage(
+          'provider_last_text_token',
+          lastTextTokenAt - providerRequestStartedAt,
+          providerStage ? { providerStage } : {},
+        );
+      }
+      recordRequestStage(
+        'provider_stream_completed',
+        performance.now() - streamStartedAt,
+        {
+          ...(providerStage ? { providerStage } : {}),
+          success: completed,
+        },
+      );
     }
-    if (!sawToken) throw new ProviderEmptyResponseError(baseUrl, model, hasApiKey);
   })();
 }
 
@@ -160,25 +217,33 @@ export async function* parseOpenAiStream(body: ReadableStream<Uint8Array>): Asyn
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawDone = false;
+  const markDone = () => {
+    sawDone = true;
+  };
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true }).replaceAll('\r\n', '\n');
-      yield* parseCompleteOpenAiEvents(buffer);
+      yield* parseCompleteOpenAiEvents(buffer, markDone);
       buffer = getIncompleteOpenAiEvent(buffer);
     }
     buffer += decoder.decode().replaceAll('\r\n', '\n');
-    if (buffer.trim()) yield* parseOpenAiEvent(buffer);
+    if (buffer.trim()) yield* parseOpenAiEvent(buffer, markDone);
+    if (!sawDone) throw new Error('AI provider stream ended before [DONE]');
   } finally {
     reader.releaseLock();
   }
 }
 
-function* parseCompleteOpenAiEvents(buffer: string): Iterable<ProviderStreamEvent> {
+function* parseCompleteOpenAiEvents(
+  buffer: string,
+  onDone: () => void,
+): Iterable<ProviderStreamEvent> {
   let separatorIndex = buffer.indexOf('\n\n');
   while (separatorIndex >= 0) {
-    yield* parseOpenAiEvent(buffer.slice(0, separatorIndex));
+    yield* parseOpenAiEvent(buffer.slice(0, separatorIndex), onDone);
     buffer = buffer.slice(separatorIndex + 2);
     separatorIndex = buffer.indexOf('\n\n');
   }
@@ -189,14 +254,21 @@ function getIncompleteOpenAiEvent(buffer: string): string {
   return separatorIndex >= 0 ? buffer.slice(separatorIndex + 2) : buffer;
 }
 
-function* parseOpenAiEvent(event: string): Iterable<ProviderStreamEvent> {
+function* parseOpenAiEvent(
+  event: string,
+  onDone: () => void,
+): Iterable<ProviderStreamEvent> {
   const data = event
     .split('\n')
     .filter((line) => line.startsWith('data:'))
     .map((line) => line.slice(5).startsWith(' ') ? line.slice(6) : line.slice(5))
     .join('\n')
     .trim();
-  if (!data || data === '[DONE]') return;
+  if (!data) return;
+  if (data === '[DONE]') {
+    onDone();
+    return;
+  }
 
   let payload: unknown;
   try {

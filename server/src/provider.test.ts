@@ -5,6 +5,11 @@ import {
   ProviderRequestError,
   streamProviderAnswer,
 } from './provider.js';
+import {
+  RequestPerformanceTelemetry,
+  withProviderStage,
+  withRequestPerformanceTelemetry,
+} from './performance_telemetry.js';
 
 describe('OpenAI-compatible stream parser', () => {
   afterEach(() => {
@@ -31,6 +36,232 @@ describe('OpenAI-compatible stream parser', () => {
       { type: 'token', text: ' world' },
       { type: 'usage', inputTokens: 4, outputTokens: 2 },
     ]);
+  });
+
+  it('measures delayed provider headers, first and last text chunks, and stream completion', async () => {
+    const headerDelayMs = 30;
+    const chunkDelayMs = 30;
+    let chunkIndex = 0;
+    vi.stubGlobal('fetch', async () => {
+      await delay(headerDelayMs);
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          await delay(chunkDelayMs);
+          if (chunkIndex === 0) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"content":"private answer"}}]}\n\n',
+              ),
+            );
+            chunkIndex += 1;
+            return;
+          }
+          if (chunkIndex === 1) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"content":" second"}}]}\n\n',
+              ),
+            );
+            chunkIndex += 1;
+            return;
+          }
+          controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    const records: string[] = [];
+    const requestId = '123e4567-e89b-42d3-a456-426614174000';
+    const telemetry = new RequestPerformanceTelemetry(
+      requestId,
+      (record) => records.push(record),
+    );
+    await withRequestPerformanceTelemetry(telemetry, async () => {
+      const events = await withProviderStage(
+        'answer_generation',
+        () => streamProviderAnswer(
+          [{ role: 'user', content: 'private question' }],
+          {
+            apiKey: 'test-api-key',
+            model: 'test-model',
+            baseUrl: 'https://provider.example.test/v1',
+          },
+          new AbortController().signal,
+        ),
+      );
+      await collectProviderEvents(events);
+      telemetry.finish('completed');
+    });
+
+    const log = JSON.parse(records[0] ?? '{}') as {
+      requestId?: string;
+      stages?: TelemetryStage[];
+    };
+    const stages = log.stages ?? [];
+    const headers = getTelemetryStage(stages, 'provider_response_headers_received');
+    const firstText = getTelemetryStage(stages, 'provider_first_text_token');
+    const lastText = getTelemetryStage(stages, 'provider_last_text_token');
+    const completion = getTelemetryStage(stages, 'provider_stream_completed');
+
+    expect(log.requestId).toBe(requestId);
+    for (const stage of [headers, firstText, lastText, completion]) {
+      expect(stage.providerStage).toBe('answer_generation');
+    }
+    expect(headers.durationMs).toBeGreaterThanOrEqual(headerDelayMs - 5);
+    expect(firstText.durationMs! - headers.durationMs!).toBeGreaterThanOrEqual(
+      chunkDelayMs - 5,
+    );
+    expect(lastText.durationMs! - firstText.durationMs!).toBeGreaterThanOrEqual(
+      chunkDelayMs - 5,
+    );
+    expect(completion.durationMs).toBeGreaterThanOrEqual(chunkDelayMs * 2 - 5);
+    expect(completion.success).toBe(true);
+    expect(records.join('\n')).not.toContain('private question');
+    expect(records.join('\n')).not.toContain('private answer');
+  });
+
+  it('records response-header timing when the provider rejects the request', async () => {
+    const headerDelayMs = 30;
+    vi.stubGlobal('fetch', async () => {
+      await delay(headerDelayMs);
+      return new Response(
+        JSON.stringify({ error: { message: 'provider error', type: 'upstream_error' } }),
+        { status: 503, headers: { 'content-type': 'application/json' } },
+      );
+    });
+
+    const records: string[] = [];
+    const telemetry = new RequestPerformanceTelemetry(
+      '123e4567-e89b-42d3-a456-426614174000',
+      (record) => records.push(record),
+    );
+    await withRequestPerformanceTelemetry(telemetry, async () => {
+      await expect(
+        withProviderStage(
+          'answer_generation',
+          () => streamProviderAnswer(
+            [{ role: 'user', content: 'Say hello.' }],
+            {
+              apiKey: 'test-api-key',
+              model: 'test-model',
+              baseUrl: 'https://provider.example.test/v1',
+            },
+            new AbortController().signal,
+          ),
+        ),
+      ).rejects.toBeInstanceOf(ProviderRequestError);
+      telemetry.finish('failed');
+    });
+
+    const log = JSON.parse(records[0] ?? '{}') as {
+      stages?: TelemetryStage[];
+    };
+    const headers = getTelemetryStage(
+      log.stages ?? [],
+      'provider_response_headers_received',
+    );
+    expect(headers.durationMs).toBeGreaterThanOrEqual(headerDelayMs - 5);
+    expect(headers.httpStatus).toBe(503);
+  });
+
+  it('records an unsuccessful stream completion when the request is aborted', async () => {
+    const abortController = new AbortController();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    vi.stubGlobal(
+      'fetch',
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"content":"first"}}]}\n\n',
+              ),
+            );
+          },
+        }, { highWaterMark: 0 });
+        init?.signal?.addEventListener(
+          'abort',
+          () => streamController?.error(new Error('stream aborted')),
+          { once: true },
+        );
+        return new Response(body, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      },
+    );
+
+    const records: string[] = [];
+    const telemetry = new RequestPerformanceTelemetry(
+      '123e4567-e89b-42d3-a456-426614174000',
+      (record) => records.push(record),
+    );
+    await withRequestPerformanceTelemetry(telemetry, async () => {
+      const events = await withProviderStage(
+        'answer_generation',
+        () => streamProviderAnswer(
+          [{ role: 'user', content: 'Say hello.' }],
+          {
+            apiKey: 'test-api-key',
+            model: 'test-model',
+            baseUrl: 'https://provider.example.test/v1',
+          },
+          abortController.signal,
+        ),
+      );
+      const iterator = events[Symbol.asyncIterator]();
+      await expect(iterator.next()).resolves.toMatchObject({
+        done: false,
+        value: { type: 'token', text: 'first' },
+      });
+      abortController.abort();
+      await expect(iterator.next()).rejects.toThrow('stream aborted');
+      telemetry.finish('cancelled');
+    });
+
+    const log = JSON.parse(records[0] ?? '{}') as {
+      stages?: TelemetryStage[];
+    };
+    const completion = getTelemetryStage(
+      log.stages ?? [],
+      'provider_stream_completed',
+    );
+    expect(completion.success).toBe(false);
+  });
+
+  it('rejects a truncated stream that ends after tokens but before DONE', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(
+        'data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ),
+    );
+
+    const events = await streamProviderAnswer(
+      [{ role: 'user', content: 'Say hello.' }],
+      {
+        apiKey: 'test-api-key',
+        model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+        baseUrl: 'https://openrouter.ai/api/v1',
+      },
+      new AbortController().signal,
+    );
+    const received: unknown[] = [];
+    const consuming = (async () => {
+      for await (const event of events) received.push(event);
+    })();
+
+    await expect(consuming).rejects.toThrow(
+      'AI provider stream ended before [DONE]',
+    );
+    expect(received).toEqual([{ type: 'token', text: 'partial answer' }]);
   });
 
   it('handles CRLF, blank lines, empty choices, null content, metadata, and multiple events per read', async () => {
@@ -152,4 +383,22 @@ async function collectProviderEvents(events: AsyncIterable<unknown>) {
   const collected = [];
   for await (const event of events) collected.push(event);
   return collected;
+}
+
+type TelemetryStage = {
+  event: string;
+  durationMs?: number;
+  httpStatus?: number;
+  providerStage?: string;
+  success?: boolean;
+};
+
+function getTelemetryStage(stages: TelemetryStage[], event: string): TelemetryStage {
+  const stage = stages.find((candidate) => candidate.event === event);
+  if (!stage) throw new Error(`Missing telemetry stage: ${event}`);
+  return stage;
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
