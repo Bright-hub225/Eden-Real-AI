@@ -6,7 +6,7 @@ import type { GatewayConfig } from './config.js';
 import { ProviderEmptyResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
 import { extractUploadedDocuments } from './document_extraction.js';
-import { AccessDeniedError, createRequestId, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageRecord } from './persistence.js';
+import { AccessDeniedError, createRequestId, InvestigationRevisionConflictError, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageRecord } from './persistence.js';
 import {
   findUnmatchedSourceMarkers,
   mergeSourceLookups,
@@ -2085,6 +2085,7 @@ function publicError(error: unknown): string {
 }
 
 function logProviderFailure(error: unknown, requestId: string, config: GatewayConfig, stage: string): void {
+  const persistenceError = underlyingPersistenceError(error);
   const details = error instanceof ProviderRequestError
     ? {
         requestId,
@@ -2097,15 +2098,14 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
         errorName: error.errorName,
         errorMessage: error.errorMessage ?? error.message,
       }
-    : error instanceof SupabasePersistenceError
+    : persistenceError
       ? {
           requestId,
-        stage,
-          provider: 'openai-compatible',
-          baseUrl: config.openAiBaseUrl,
-          model: config.openAiModel,
-          hasApiKey: config.openAiApiKey.trim().length > 0,
-          ...persistenceErrorLogFields(error),
+          stage,
+          ...persistenceErrorLogFields(persistenceError),
+          ...(error !== persistenceError && error instanceof Error
+            ? { failureName: error.name }
+            : {}),
         }
       : {
           requestId,
@@ -2118,7 +2118,7 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
           errorMessage: error instanceof Error ? error.message : 'Unknown provider failure',
         };
 
-  const logType = error instanceof SupabasePersistenceError
+  const logType = persistenceError
     ? 'persistence_failure'
     : error instanceof ProviderRequestError
       ? 'provider_failure'
@@ -2130,14 +2130,32 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
   }));
 }
 
+function underlyingPersistenceError(
+  error: unknown,
+): SupabasePersistenceError | undefined {
+  if (error instanceof SupabasePersistenceError) return error;
+  if (
+    error instanceof AccessDeniedError ||
+    error instanceof InvestigationRevisionConflictError
+  ) {
+    return error.persistenceError;
+  }
+  return undefined;
+}
+
 function persistenceErrorLogFields(error: SupabasePersistenceError): Record<string, string | number> {
   return {
     errorName: error.name,
     operation: error.operation,
     table: error.table,
+    ...(error.routine ? { routine: error.routine } : {}),
     ...(error.status ? { status: error.status } : {}),
     ...(error.code ? { code: error.code } : {}),
     errorMessage: redactPersistenceErrorMessage(error.errorMessage ?? error.message),
+    ...(error.details
+      ? { details: redactPersistenceErrorMessage(error.details) }
+      : {}),
+    ...(error.hint ? { hint: redactPersistenceErrorMessage(error.hint) } : {}),
   };
 }
 
@@ -2149,6 +2167,7 @@ function redactPersistenceErrorMessage(message: string): string {
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted email]')
     .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '[redacted id]')
     .replace(/\+?\d[\d ().-]{8,}\d/g, '[redacted number]')
+    .replace(/(["']?\b(?:password|passphrase|access[_-]?token|refresh[_-]?token|api[_-]?key|secret)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, '$1[redacted]')
     .replace(/\bKey\s+(\([^)]*\)=)\([^)]*\)/gi, 'Key $1([redacted])')
     .slice(0, 500);
 }

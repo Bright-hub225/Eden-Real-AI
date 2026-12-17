@@ -67,6 +67,64 @@ class EdenAiHistorySnapshot {
   final String? syncIssue;
 }
 
+int _conversationDateMillis(Object? value) {
+  if (value is int) return value;
+  if (value is DateTime) return value.millisecondsSinceEpoch;
+  return DateTime.parse(value! as String).toLocal().millisecondsSinceEpoch;
+}
+
+String _conversationDateIso(Object? value) {
+  final date = value is int
+      ? DateTime.fromMillisecondsSinceEpoch(value, isUtc: true)
+      : DateTime.parse(value! as String);
+  return date.toUtc().toIso8601String();
+}
+
+class EdenAiConversationCloudMapper {
+  static Map<String, dynamic> toCloudRow(
+    Map<String, Object?> row, {
+    required String userId,
+  }) =>
+      {
+        'id': row['id'],
+        'user_id': userId,
+        'title': row['title'],
+        'mode': row['mode'],
+        'created_at': _conversationDateIso(row['created_at']),
+        'updated_at': _conversationDateIso(row['updated_at']),
+        'is_incognito': row['incognito'] == true || row['incognito'] == 1,
+        'metadata': {
+          'context_summary': row['context_summary'] ?? '',
+          'folder_id': row['folder_id'],
+        },
+        'archived_at': row['archived_at'] == null
+            ? null
+            : _conversationDateIso(row['archived_at']),
+      };
+
+  static Map<String, Object?> fromCloudRow(Map<String, dynamic> row) {
+    final metadata = row['metadata'];
+    final contextSummary = metadata is Map ? metadata['context_summary'] : null;
+    final folderId = metadata is Map ? metadata['folder_id'] : null;
+
+    return {
+      'id': row['id'],
+      'user_id': row['user_id'],
+      'title': row['title'],
+      'mode': row['mode'],
+      'created_at': _conversationDateMillis(row['created_at']),
+      'updated_at': _conversationDateMillis(row['updated_at']),
+      'incognito': row['is_incognito'] == true ? 1 : 0,
+      'context_summary': contextSummary is String ? contextSummary : '',
+      'folder_id': folderId is String ? folderId : null,
+      'archived_at': row['archived_at'] == null
+          ? null
+          : _conversationDateMillis(row['archived_at']),
+      'sync_status': 'synced',
+    };
+  }
+}
+
 class EdenAiMemoryHistory {
   const EdenAiMemoryHistory({
     required this.messages,
@@ -941,7 +999,7 @@ class EdenAiConversationRepository {
     while (true) {
       dynamic query =
           _cloudClient!.from(table).select(columns).eq('user_id', _userId);
-      if (excludeIncognito) query = query.eq('incognito', false);
+      if (excludeIncognito) query = query.eq('is_incognito', false);
       final page = await query.range(offset, offset + pageSize - 1)
           as List<Map<String, dynamic>>;
       onPageFetched?.call();
@@ -1100,34 +1158,11 @@ class EdenAiConversationRepository {
         'sync_status': syncStatus,
       };
 
-  Map<String, dynamic> _conversationCloudValues(Map<String, Object?> row) => {
-        'id': row['id'],
-        'user_id': _userId,
-        'title': row['title'],
-        'mode': row['mode'],
-        'created_at': _dateIso(row['created_at']),
-        'updated_at': _dateIso(row['updated_at']),
-        'incognito': (row['incognito'] == true || row['incognito'] == 1),
-        'context_summary': row['context_summary'] ?? '',
-        'folder_id': row['folder_id'],
-        'archived_at':
-            row['archived_at'] == null ? null : _dateIso(row['archived_at']),
-      };
+  Map<String, dynamic> _conversationCloudValues(Map<String, Object?> row) =>
+      EdenAiConversationCloudMapper.toCloudRow(row, userId: _userId);
 
-  Map<String, Object?> _conversationFromCloud(Map<String, dynamic> row) => {
-        'id': row['id'],
-        'user_id': row['user_id'],
-        'title': row['title'],
-        'mode': row['mode'],
-        'created_at': _dateMillis(row['created_at']),
-        'updated_at': _dateMillis(row['updated_at']),
-        'incognito': row['incognito'] == true ? 1 : 0,
-        'context_summary': row['context_summary'] ?? '',
-        'folder_id': row['folder_id'],
-        'archived_at':
-            row['archived_at'] == null ? null : _dateMillis(row['archived_at']),
-        'sync_status': 'synced',
-      };
+  Map<String, Object?> _conversationFromCloud(Map<String, dynamic> row) =>
+      EdenAiConversationCloudMapper.fromCloudRow(row);
 
   EdenConversation _conversationFromRow(Map<String, Object?> row) =>
       EdenConversation(
@@ -1250,16 +1285,7 @@ class EdenAiConversationRepository {
       ]);
 
   int _dateMillis(Object? value) {
-    if (value is int) return value;
-    if (value is DateTime) return value.millisecondsSinceEpoch;
-    return DateTime.parse(value! as String).toLocal().millisecondsSinceEpoch;
-  }
-
-  String _dateIso(Object? value) {
-    final date = value is int
-        ? DateTime.fromMillisecondsSinceEpoch(value, isUtc: true)
-        : DateTime.parse(value! as String);
-    return date.toUtc().toIso8601String();
+    return _conversationDateMillis(value);
   }
 
   void _recordSyncIssue(Object error, StackTrace stackTrace, String operation) {

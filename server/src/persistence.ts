@@ -30,39 +30,48 @@ export type StoredInvestigation = {
 };
 
 export class SupabasePersistenceError extends Error {
-  readonly operation: 'select' | 'insert' | 'update' | 'delete';
+  readonly operation: 'select' | 'insert' | 'update' | 'delete' | 'rpc';
   readonly table: string;
+  readonly routine?: string;
   readonly code?: string;
   readonly status?: number;
   readonly errorMessage?: string;
-  readonly details?: unknown;
+  readonly details?: string;
+  readonly hint?: string;
 
   constructor(
     message: string,
     details: {
-      operation: 'select' | 'insert' | 'update' | 'delete';
+      operation: 'select' | 'insert' | 'update' | 'delete' | 'rpc';
       table: string;
+      routine?: string;
       code?: string;
       status?: number;
       errorMessage?: string;
-      details?: unknown;
+      details?: string;
+      hint?: string;
     },
   ) {
     super(message);
     this.name = 'SupabasePersistenceError';
     this.operation = details.operation;
     this.table = details.table;
+    this.routine = details.routine;
     this.code = details.code;
     this.status = details.status;
     this.errorMessage = details.errorMessage ?? message;
     this.details = details.details;
+    this.hint = details.hint;
   }
 }
 
 export class AccessDeniedError extends Error {
-  constructor() {
+  readonly persistenceError?: SupabasePersistenceError;
+
+  constructor(persistenceError?: SupabasePersistenceError) {
     super('Conversation access denied');
     this.name = 'AccessDeniedError';
+    this.persistenceError = persistenceError;
   }
 }
 
@@ -92,9 +101,12 @@ export interface GatewayPersistence {
 }
 
 export class InvestigationRevisionConflictError extends Error {
-  constructor() {
+  readonly persistenceError?: SupabasePersistenceError;
+
+  constructor(persistenceError?: SupabasePersistenceError) {
     super('Investigation checkpoint changed during continuation');
     this.name = 'InvestigationRevisionConflictError';
+    this.persistenceError = persistenceError;
   }
 }
 
@@ -288,9 +300,17 @@ export class SupabasePersistence implements GatewayPersistence {
       p_state: state,
       p_items: items,
     });
-    if (error?.code === '40001') throw new InvestigationRevisionConflictError();
-    if (error?.code === '42501') throw new AccessDeniedError();
-    if (error) throw wrapSupabaseError(error, 'update', 'research_sessions', 'Research finalization failed');
+    if (error?.code === '40001') {
+      throw new InvestigationRevisionConflictError(
+        wrapSupabaseError(error, 'rpc', 'research_sessions', 'Research finalization failed', 'finalize_eden_ai_research'),
+      );
+    }
+    if (error?.code === '42501') {
+      throw new AccessDeniedError(
+        wrapSupabaseError(error, 'rpc', 'research_sessions', 'Research finalization failed', 'finalize_eden_ai_research'),
+      );
+    }
+    if (error) throw wrapSupabaseError(error, 'rpc', 'research_sessions', 'Research finalization failed', 'finalize_eden_ai_research');
     if (
       typeof data !== 'number' ||
       !Number.isSafeInteger(data) ||
@@ -373,14 +393,23 @@ export class SupabasePersistence implements GatewayPersistence {
         })),
       },
     );
-    if (error?.code === '40001') throw new InvestigationRevisionConflictError();
-    if (error?.code === '42501') throw new AccessDeniedError();
+    if (error?.code === '40001') {
+      throw new InvestigationRevisionConflictError(
+        wrapSupabaseError(error, 'rpc', 'research_sessions', 'Investigation checkpoint save failed', 'save_eden_ai_investigation_checkpoint'),
+      );
+    }
+    if (error?.code === '42501') {
+      throw new AccessDeniedError(
+        wrapSupabaseError(error, 'rpc', 'research_sessions', 'Investigation checkpoint save failed', 'save_eden_ai_investigation_checkpoint'),
+      );
+    }
     if (error) {
       throw wrapSupabaseError(
         error,
-        'update',
+        'rpc',
         'research_sessions',
         'Investigation checkpoint save failed',
+        'save_eden_ai_investigation_checkpoint',
       );
     }
     if (
@@ -436,15 +465,17 @@ export class SupabasePersistence implements GatewayPersistence {
   }
 }
 
-function wrapSupabaseError(error: { message?: string; code?: string; status?: number; details?: unknown }, operation: 'select' | 'insert' | 'update' | 'delete', table: string, fallbackMessage: string): SupabasePersistenceError {
+function wrapSupabaseError(error: { message?: string; code?: string; status?: number; details?: string | null; hint?: string | null }, operation: 'select' | 'insert' | 'update' | 'delete' | 'rpc', table: string, fallbackMessage: string, routine?: string): SupabasePersistenceError {
   const message = typeof error?.message === 'string' && error.message.trim().length > 0 ? error.message : fallbackMessage;
   return new SupabasePersistenceError(message, {
     operation,
     table,
+    routine,
     code: typeof error?.code === 'string' ? error.code : undefined,
     status: typeof error?.status === 'number' ? error.status : undefined,
     errorMessage: message,
-    details: error?.details,
+    details: typeof error?.details === 'string' ? error.details : undefined,
+    hint: typeof error?.hint === 'string' ? error.hint : undefined,
   });
 }
 

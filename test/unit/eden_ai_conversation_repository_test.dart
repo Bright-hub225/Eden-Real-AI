@@ -76,6 +76,65 @@ void main() {
     expect(history.conversations.single.archivedAt, isNull);
   });
 
+  test('conversation cloud mapping uses production columns and metadata', () {
+    final payload = EdenAiConversationCloudMapper.toCloudRow({
+      'id': 'chat-1',
+      'title': 'A conversation',
+      'mode': 'ask',
+      'created_at': 1795132800000,
+      'updated_at': 1795132800000,
+      'incognito': 0,
+      'context_summary': 'A short context',
+      'folder_id': 'folder-1',
+      'archived_at': null,
+    }, userId: 'user-1');
+
+    expect(payload['is_incognito'], isFalse);
+    expect(payload['metadata'], {
+      'context_summary': 'A short context',
+      'folder_id': 'folder-1',
+    });
+    expect(payload.keys, isNot(contains('incognito')));
+    expect(payload.keys, isNot(contains('context_summary')));
+    expect(payload.keys, isNot(contains('folder_id')));
+  });
+
+  test('conversation cloud retrieval restores both privacy values and metadata',
+      () {
+    final normal = EdenAiConversationCloudMapper.fromCloudRow({
+      'id': 'chat-1',
+      'user_id': 'user-1',
+      'title': 'A conversation',
+      'mode': 'ask',
+      'created_at': '2026-11-20T00:00:00Z',
+      'updated_at': '2026-11-20T00:00:00Z',
+      'is_incognito': false,
+      'metadata': {
+        'context_summary': 'A short context',
+        'folder_id': 'folder-1',
+      },
+      'archived_at': null,
+    });
+    final incognito = EdenAiConversationCloudMapper.fromCloudRow({
+      'id': 'private-chat',
+      'user_id': 'user-1',
+      'title': 'Private conversation',
+      'mode': 'ask',
+      'created_at': '2026-11-20T00:00:00Z',
+      'updated_at': '2026-11-20T00:00:00Z',
+      'is_incognito': true,
+      'metadata': {},
+      'archived_at': null,
+    });
+
+    expect(normal['incognito'], 0);
+    expect(normal['context_summary'], 'A short context');
+    expect(normal['folder_id'], 'folder-1');
+    expect(incognito['incognito'], 1);
+    expect(incognito['context_summary'], '');
+    expect(incognito['folder_id'], isNull);
+  });
+
   test('history is scoped to its owner and incognito chats are not stored',
       () async {
     await repository.createConversation(_conversation('chat-user-1'));

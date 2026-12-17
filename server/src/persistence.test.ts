@@ -163,7 +163,12 @@ describe('Supabase persistence', () => {
     (persistence as any).client = {
       rpc: async () => ({
         data: null,
-        error: { code: '40001', message: 'revision conflict' },
+        error: {
+          code: '40001',
+          message: 'revision conflict',
+          details: 'revision did not match',
+          hint: 'Reload the investigation.',
+        },
       }),
     };
 
@@ -177,7 +182,18 @@ describe('Supabase persistence', () => {
       }),
       [],
       4,
-    )).rejects.toBeInstanceOf(InvestigationRevisionConflictError);
+    )).rejects.toMatchObject({
+      name: 'InvestigationRevisionConflictError',
+      persistenceError: {
+        operation: 'rpc',
+        table: 'research_sessions',
+        routine: 'save_eden_ai_investigation_checkpoint',
+        code: '40001',
+        errorMessage: 'revision conflict',
+        details: 'revision did not match',
+        hint: 'Reload the investigation.',
+      },
+    });
   });
 
   it('finalizes the checkpoint and Research session through one validated RPC', async () => {
@@ -782,7 +798,8 @@ describe('Supabase persistence', () => {
                 code: '42P01',
                 message: 'relation "public.ai_conversations" does not exist',
                 status: 400,
-                details: { table: 'public.ai_conversations' },
+                details: 'The requested relation was not found.',
+                hint: 'Check the configured table name.',
               },
             }),
           }),
@@ -803,6 +820,8 @@ describe('Supabase persistence', () => {
       code: '42P01',
       status: 400,
       errorMessage: 'relation "public.ai_conversations" does not exist',
+      details: 'The requested relation was not found.',
+      hint: 'Check the configured table name.',
     });
   });
 });

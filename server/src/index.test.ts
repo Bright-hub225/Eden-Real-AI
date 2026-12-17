@@ -1561,6 +1561,8 @@ describe('Eden gateway mode streaming', () => {
               table: 'ai_usage_events',
               code: 'PGRST204',
               status: 400,
+              details: 'Column detail for person@example.com. password=hunter2',
+              hint: 'Check mapping for 123e4567-e89b-12d3-a456-426614174000. access_token=private-token',
             },
           );
         },
@@ -1606,10 +1608,14 @@ describe('Eden gateway mode streaming', () => {
       code: 'PGRST204',
       status: 400,
       errorMessage: 'PGRST204: Could not find the incognito column for [redacted email], [redacted number] ([redacted id])',
+      details: 'Column detail for [redacted email]. password=[redacted]',
+      hint: 'Check mapping for [redacted id]. access_token=[redacted]',
     });
     expect(JSON.stringify(diagnostic)).not.toContain('person@example.com');
     expect(JSON.stringify(diagnostic)).not.toContain('+1 415 555 0132');
     expect(JSON.stringify(diagnostic)).not.toContain('123e4567-e89b-12d3-a456-426614174000');
+    expect(JSON.stringify(diagnostic)).not.toContain('hunter2');
+    expect(JSON.stringify(diagnostic)).not.toContain('private-token');
   });
 
   it('logs safe diagnostics when failed-request usage telemetry also fails', async () => {
