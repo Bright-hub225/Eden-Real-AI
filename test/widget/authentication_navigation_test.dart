@@ -122,6 +122,70 @@ void main() {
     expect(find.byType(AuthenticationScreen), findsNothing);
   });
 
+  testWidgets(
+      'returning after email confirmation replaces registration with sign-in',
+      (tester) async {
+    final router = GoRouter(
+      initialLocation: '/eden-ai',
+      routes: [
+        GoRoute(
+          path: '/eden-ai',
+          builder: (context, state) => Scaffold(
+            body: TextButton(
+              onPressed: () => context.push('/auth/register'),
+              child: const Text('Open registration'),
+            ),
+          ),
+        ),
+        GoRoute(
+          path: '/auth/login',
+          builder: (_, __) => const AuthenticationScreen(mode: 'login'),
+        ),
+        GoRoute(
+          path: '/auth/register',
+          builder: (_, __) => const AuthenticationScreen(mode: 'register'),
+        ),
+      ],
+    );
+    final container = ProviderContainer(
+      overrides: [
+        authenticationRepositoryProvider.overrideWithValue(
+          _PendingConfirmationAuthenticationRepository(),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.tap(find.text('Open registration'));
+    await tester.pumpAndSettle();
+
+    await container.read(authenticationStateProvider.notifier).register(
+          email: 'reader@example.com',
+          password: 'password',
+          displayName: 'Reader',
+        );
+    await tester.pumpAndSettle();
+    expect(find.text('Create an Eden account'), findsOneWidget);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Sign in to Eden'), findsOneWidget);
+    expect(find.text('Create an Eden account'), findsNothing);
+    expect(router.routeInformationProvider.value.uri.path, '/auth/login');
+    expect(router.canPop(), isFalse);
+  });
+
   test('registration without an active session requests email confirmation',
       () async {
     final repository = _PendingConfirmationAuthenticationRepository();
@@ -141,5 +205,6 @@ void main() {
     final state = container.read(authenticationStateProvider);
     expect(state.status, AuthenticationStatus.unauthenticated);
     expect(state.message, contains('Check your email to confirm your account'));
+    expect(state.requiresEmailConfirmation, isTrue);
   });
 }

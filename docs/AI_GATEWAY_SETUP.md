@@ -3,8 +3,10 @@
 The Flutter client uses `EdenAiGateway` and `EdenAiGatewayClient`. It sends the authenticated Supabase access token to the server route `/api/eden-ai/stream`. Configure the full endpoint at Flutter build time:
 
 ```text
---dart-define=EDEN_GATEWAY_URL=https://<trusted-eden-backend>/api/eden-ai/stream
+--dart-define=EDEN_GATEWAY_URL=https://wanderingbrook-c73ce.app.onebit.ng/api/eden-ai/stream
 ```
+
+The Android client posts directly to this complete streaming endpoint; it does not append the route path. The app's warm-up check derives `https://wanderingbrook-c73ce.app.onebit.ng/health` from the configured gateway URL.
 
 The server requires these runtime environment variables:
 

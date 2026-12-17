@@ -7,7 +7,9 @@ import '../data/reading_plan_providers.dart';
 import '../domain/reading_journey_progress.dart';
 
 class ReadingJourneyHomeCard extends ConsumerWidget {
-  const ReadingJourneyHomeCard({super.key});
+  const ReadingJourneyHomeCard({this.compact = false, super.key});
+
+  final bool compact;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -15,20 +17,23 @@ class ReadingJourneyHomeCard extends ConsumerWidget {
     return progress.when(
       loading: () => const SizedBox.shrink(),
       error: (_, __) => _JourneyErrorCard(
+        compact: compact,
         onRetry: () {
           ref.invalidate(activeReadingJourneyProvider);
           ref.invalidate(readingJourneyProgressProvider);
         },
       ),
       data: (journeyProgress) => journeyProgress == null
-          ? const _StartJourneyCard()
-          : _ActiveJourneyCard(progress: journeyProgress),
+          ? _StartJourneyCard(compact: compact)
+          : _ActiveJourneyCard(progress: journeyProgress, compact: compact),
     );
   }
 }
 
 class _StartJourneyCard extends StatelessWidget {
-  const _StartJourneyCard();
+  const _StartJourneyCard({required this.compact});
+
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -40,19 +45,23 @@ class _StartJourneyCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(EdenRadius.large),
         onTap: () => context.push('/reading-plans'),
         child: Padding(
-          padding: const EdgeInsets.all(EdenSpacing.lg),
+          padding: EdgeInsets.all(
+            compact ? EdenSpacing.md : EdenSpacing.lg,
+          ),
           child: Row(
             children: [
               Container(
-                width: 46,
-                height: 46,
+                width: compact ? 40 : 46,
+                height: compact ? 40 : 46,
                 decoration: BoxDecoration(
                   color: colors.primaryContainer,
                   borderRadius: BorderRadius.circular(EdenRadius.medium),
                 ),
                 child: Icon(Icons.menu_book_rounded, color: colors.primary),
               ),
-              const SizedBox(width: EdenSpacing.md),
+              SizedBox(
+                width: compact ? EdenSpacing.sm : EdenSpacing.md,
+              ),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -66,9 +75,10 @@ class _StartJourneyCard extends StatelessWidget {
                     const SizedBox(height: EdenSpacing.xs),
                     Text(
                       'Your journey through the Bible starts here.',
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                            fontWeight: FontWeight.w700,
-                          ),
+                      style: (compact
+                              ? Theme.of(context).textTheme.bodySmall
+                              : Theme.of(context).textTheme.bodyMedium)
+                          ?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: EdenSpacing.xs),
                     Text(
@@ -76,6 +86,8 @@ class _StartJourneyCard extends StatelessWidget {
                       'discover the entire Bible at your own pace.',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                             color: colors.onSurfaceVariant,
+                            fontSize: compact ? 11 : null,
+                            height: compact ? 1.2 : null,
                           ),
                     ),
                   ],
@@ -92,9 +104,13 @@ class _StartJourneyCard extends StatelessWidget {
 }
 
 class _ActiveJourneyCard extends StatelessWidget {
-  const _ActiveJourneyCard({required this.progress});
+  const _ActiveJourneyCard({
+    required this.progress,
+    required this.compact,
+  });
 
   final ReadingJourneyProgress progress;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -115,7 +131,9 @@ class _ActiveJourneyCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(EdenRadius.large),
         onTap: () => context.push('/reading-plans/active'),
         child: Padding(
-          padding: const EdgeInsets.all(EdenSpacing.lg),
+          padding: EdgeInsets.all(
+            compact ? EdenSpacing.md : EdenSpacing.lg,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -134,14 +152,14 @@ class _ActiveJourneyCard extends StatelessWidget {
                   Icon(Icons.chevron_right_rounded, color: colors.primary),
                 ],
               ),
-              const SizedBox(height: EdenSpacing.sm),
+              SizedBox(height: compact ? EdenSpacing.xs : EdenSpacing.sm),
               Text(
                 '${journey.duration.title} · ${journey.arrangement.title}',
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                       fontWeight: FontWeight.w700,
                     ),
               ),
-              const SizedBox(height: EdenSpacing.sm),
+              SizedBox(height: compact ? EdenSpacing.xs : EdenSpacing.sm),
               Semantics(
                 label: '$percent percent complete, '
                     '${progress.completedChapterCount} of '
@@ -159,6 +177,7 @@ class _ActiveJourneyCard extends StatelessWidget {
                 '${progress.remainingChapterCount} remaining',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
+                      height: compact ? 1.15 : null,
                     ),
               ),
               const SizedBox(height: EdenSpacing.xs),
@@ -167,6 +186,7 @@ class _ActiveJourneyCard extends StatelessWidget {
                 '${journey.days.length} · ${journey.duration.title}',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
+                      height: compact ? 1.15 : null,
                     ),
               ),
               const SizedBox(height: EdenSpacing.xs),
@@ -174,6 +194,7 @@ class _ActiveJourneyCard extends StatelessWidget {
                 todayStatus,
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       color: colors.onSurfaceVariant,
+                      height: compact ? 1.15 : null,
                     ),
               ),
               Align(
@@ -193,21 +214,29 @@ class _ActiveJourneyCard extends StatelessWidget {
 }
 
 class _JourneyErrorCard extends StatelessWidget {
-  const _JourneyErrorCard({required this.onRetry});
+  const _JourneyErrorCard({
+    required this.onRetry,
+    required this.compact,
+  });
 
   final VoidCallback onRetry;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Material(
         color: Theme.of(context).colorScheme.errorContainer,
         borderRadius: BorderRadius.circular(EdenRadius.large),
         child: Padding(
-          padding: const EdgeInsets.all(EdenSpacing.lg),
+          padding: EdgeInsets.all(
+            compact ? EdenSpacing.md : EdenSpacing.lg,
+          ),
           child: Row(
             children: [
               Icon(Icons.error_outline_rounded,
                   color: Theme.of(context).colorScheme.error),
-              const SizedBox(width: EdenSpacing.md),
+              SizedBox(
+                width: compact ? EdenSpacing.sm : EdenSpacing.md,
+              ),
               const Expanded(
                 child: Text('Your reading journey could not be loaded.'),
               ),

@@ -82,6 +82,7 @@ class _HomeContent extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).shortestSide < 600;
     final nextStep = const HomeRecommendationService().nextStep(data);
     final progress = data.studySummary.progress;
     final hasStudy = data.studySummary.bookmarkCount +
@@ -92,40 +93,48 @@ class _HomeContent extends StatelessWidget {
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(
-              EdenSpacing.xl, EdenSpacing.lg, EdenSpacing.xl, EdenSpacing.xxxl),
+          padding: EdgeInsets.fromLTRB(
+            compact ? EdenSpacing.md : EdenSpacing.xl,
+            compact ? EdenSpacing.sm : EdenSpacing.lg,
+            compact ? EdenSpacing.md : EdenSpacing.xl,
+            compact ? EdenSpacing.xl : EdenSpacing.xxxl,
+          ),
           children: [
             Text(_greeting(DateTime.now()),
-                style: Theme.of(context)
-                    .textTheme
-                    .headlineMedium
-                    ?.copyWith(fontWeight: FontWeight.w800)),
+                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                      fontSize: compact ? 24 : null,
+                      fontWeight: FontWeight.w800,
+                    )),
             const SizedBox(height: EdenSpacing.sm),
             Text('A quiet place to read, study, and understand Scripture.',
-                style: Theme.of(context).textTheme.bodyLarge),
-            const SizedBox(height: EdenSpacing.xxxl),
-            const ReadingJourneyHomeCard(),
-            const SizedBox(height: EdenSpacing.lg),
-            const HomeSectionTitle(title: 'Daily Verse'),
+                style: compact
+                    ? Theme.of(context).textTheme.bodyMedium
+                    : Theme.of(context).textTheme.bodyLarge),
+            SizedBox(height: compact ? EdenSpacing.lg : EdenSpacing.xxxl),
+            ReadingJourneyHomeCard(compact: compact),
+            SizedBox(height: compact ? EdenSpacing.sm : EdenSpacing.lg),
+            HomeSectionTitle(title: 'Daily Verse', compact: compact),
             DailyVerseCard(
                 snapshot: AsyncSnapshot.withData(
-                    ConnectionState.done, data.dailyVerse)),
-            ContinueReadingCard(progress: progress),
-            const HomeSectionTitle(title: 'Study'),
-            const QuickActions(),
-            const SizedBox(height: EdenSpacing.lg),
+                    ConnectionState.done, data.dailyVerse),
+                compact: compact),
+            ContinueReadingCard(progress: progress, compact: compact),
+            HomeSectionTitle(title: 'Study', compact: compact),
+            QuickActions(compact: compact),
+            SizedBox(height: compact ? EdenSpacing.sm : EdenSpacing.lg),
             hasStudy
-                ? _StudySummary(summary: data.studySummary)
-                : const HomeEmptyCard(
+                ? _StudySummary(summary: data.studySummary, compact: compact)
+                : HomeEmptyCard(
                     title: 'Save what you discover',
                     message:
                         'Long-press a verse to create a bookmark, highlight, or note.',
-                    icon: Icons.collections_bookmark_outlined),
-            const HomeSectionTitle(title: 'Eden AI'),
-            const HomeAiCard(),
-            const SizedBox(height: EdenSpacing.lg),
+                    icon: Icons.collections_bookmark_outlined,
+                    compact: compact),
+            HomeSectionTitle(title: 'Eden AI', compact: compact),
+            HomeAiCard(compact: compact),
+            SizedBox(height: compact ? EdenSpacing.sm : EdenSpacing.lg),
             if (data.studySummary.progress == null)
-              _NextStepCard(recommendation: nextStep),
+              _NextStepCard(recommendation: nextStep, compact: compact),
           ],
         ),
       ),
@@ -134,24 +143,36 @@ class _HomeContent extends StatelessWidget {
 }
 
 class _NextStepCard extends StatelessWidget {
-  const _NextStepCard({required this.recommendation});
+  const _NextStepCard({
+    required this.recommendation,
+    required this.compact,
+  });
 
   final HomeRecommendation recommendation;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Material(
         color: Theme.of(context).colorScheme.primaryContainer,
         borderRadius: BorderRadius.circular(EdenRadius.medium),
         child: ListTile(
-          contentPadding: const EdgeInsets.symmetric(
-              horizontal: EdenSpacing.lg, vertical: EdenSpacing.sm),
-          leading: const Icon(Icons.next_plan_outlined, size: 30),
+          contentPadding: EdgeInsets.symmetric(
+            horizontal: compact ? EdenSpacing.md : EdenSpacing.lg,
+            vertical: compact ? EdenSpacing.xs : EdenSpacing.sm,
+          ),
+          leading: Icon(
+            Icons.next_plan_outlined,
+            size: compact ? 26 : 30,
+          ),
           title: Text(recommendation.title,
               style: Theme.of(context)
                   .textTheme
                   .titleSmall
                   ?.copyWith(fontWeight: FontWeight.w700)),
-          subtitle: Text(recommendation.subtitle),
+          subtitle: Text(
+            recommendation.subtitle,
+            style: compact ? Theme.of(context).textTheme.bodySmall : null,
+          ),
           trailing: const Icon(Icons.arrow_forward_rounded),
           onTap: () => context.go(recommendation.route),
         ),
@@ -159,9 +180,10 @@ class _NextStepCard extends StatelessWidget {
 }
 
 class _StudySummary extends StatelessWidget {
-  const _StudySummary({required this.summary});
+  const _StudySummary({required this.summary, required this.compact});
 
   final UserStudySummary summary;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -170,10 +192,12 @@ class _StudySummary extends StatelessWidget {
         borderRadius: BorderRadius.circular(EdenRadius.medium),
       ),
       child: Padding(
-          padding: const EdgeInsets.all(EdenSpacing.lg),
+          padding: EdgeInsets.all(
+            compact ? EdenSpacing.md : EdenSpacing.lg,
+          ),
           child: Wrap(
-              spacing: EdenSpacing.xxl,
-              runSpacing: EdenSpacing.md,
+              spacing: compact ? EdenSpacing.lg : EdenSpacing.xxl,
+              runSpacing: compact ? EdenSpacing.sm : EdenSpacing.md,
               children: [
                 _Count(
                   label: 'Bookmarks',

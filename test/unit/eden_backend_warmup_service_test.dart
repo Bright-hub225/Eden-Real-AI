@@ -43,6 +43,48 @@ void main() {
       expect(service.state, EdenBackendState.ready);
     });
 
+    test('warm-up uses the health endpoint for the configured OneBit gateway',
+        () async {
+      Uri? requestedUri;
+      service = _service(
+        connectivity: connectivity,
+        responses: responses,
+        countRequest: () => requestCount++,
+        clock: () => now,
+        gatewayUrl:
+            'https://wanderingbrook-c73ce.app.onebit.ng/api/eden-ai/stream',
+        healthRequest: (uri, _) async {
+          requestedUri = uri;
+          requestCount++;
+          return _readyResponse;
+        },
+      );
+
+      await service.initialize();
+
+      expect(
+        requestedUri,
+        Uri.parse('https://wanderingbrook-c73ce.app.onebit.ng/health'),
+      );
+      expect(service.state, EdenBackendState.ready);
+    });
+
+    test('missing gateway configuration skips warm-up without throwing',
+        () async {
+      service = _service(
+        connectivity: connectivity,
+        responses: responses,
+        countRequest: () => requestCount++,
+        clock: () => now,
+        gatewayUrl: '',
+      );
+
+      await expectLater(service.initialize(), completes);
+
+      expect(requestCount, 0);
+      expect(service.state, EdenBackendState.unavailable);
+    });
+
     testWidgets('application host initializes without blocking its child',
         (tester) async {
       Widget createHost() => ProviderScope(
@@ -309,6 +351,7 @@ EdenBackendWarmupService _service({
   required void Function() countRequest,
   required DateTime Function() clock,
   EdenBackendHealthRequest? healthRequest,
+  String? gatewayUrl = 'https://gateway.example.test/api/eden-ai/stream',
   Duration maximumWait = const Duration(seconds: 1),
   Duration initialPollInterval = const Duration(milliseconds: 1),
   Duration maximumPollInterval = const Duration(milliseconds: 5),
@@ -321,6 +364,7 @@ EdenBackendWarmupService _service({
           return responses.removeAt(0);
         },
     clock: clock,
+    gatewayUrl: gatewayUrl,
     maximumWait: maximumWait,
     initialPollInterval: initialPollInterval,
     maximumPollInterval: maximumPollInterval,

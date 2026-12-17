@@ -77,6 +77,18 @@ void main() {
       expect(rejection.httpStatusCode, 401);
       expect(rejection.supabaseErrorCode, 'invalid_credentials');
       expect(
+        rejection.userMessage(signingUp: false),
+        'The email or password is incorrect. Check your details and try again.',
+      );
+      expect(
+        rejection.userMessage(signingUp: false),
+        isNot(contains('Supabase')),
+      );
+      expect(
+        rejection.userMessage(signingUp: true),
+        isNot(contains('Supabase')),
+      );
+      expect(
           serverError.category, AuthenticationFailureCategory.httpServerError);
       expect(serverError.httpStatusCode, 503);
     });
@@ -94,6 +106,10 @@ void main() {
       expect(
         configuration.category,
         AuthenticationFailureCategory.configurationError,
+      );
+      expect(
+        configuration.userMessage(signingUp: false),
+        'Account access is temporarily unavailable. Please try again later.',
       );
       expect(
         unexpected.category,

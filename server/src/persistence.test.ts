@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   InvestigationRevisionConflictError,
+  SupabasePersistenceError,
   SupabasePersistence,
 } from './persistence.js';
 import { createInvestigation } from './investigation.js';
@@ -179,6 +180,96 @@ describe('Supabase persistence', () => {
     )).rejects.toBeInstanceOf(InvestigationRevisionConflictError);
   });
 
+  it('finalizes the checkpoint and Research session through one validated RPC', async () => {
+    const persistence = new SupabasePersistence({
+      port: 3000,
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseServiceRoleKey: 'service-role-key',
+      openAiApiKey: 'provider-key',
+      openAiModel: 'test-model',
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      edenAllowedOrigin: 'https://example.com',
+    });
+    const state = {
+      ...createInvestigation({
+        id: 'session-1',
+        originalQuestion: 'How did this develop?',
+        mode: 'research',
+      }),
+      status: 'completed' as const,
+      completionRationale: 'The available evidence answers the research question.',
+    };
+    const items = [{
+      type: 'finding' as const,
+      key: 'finding-1',
+      payload: { text: 'A supported finding.' },
+    }];
+    let rpcName: string | undefined;
+    let rpcArguments: Record<string, unknown> | undefined;
+    let rpcCalls = 0;
+    (persistence as any).client = {
+      rpc: async (name: string, args: Record<string, unknown>) => {
+        rpcCalls += 1;
+        rpcName = name;
+        rpcArguments = args;
+        return { data: 5, error: null };
+      },
+    };
+
+    const revision = await persistence.finalizeResearch(
+      'user-123',
+      'session-1',
+      state,
+      items,
+      4,
+    );
+
+    expect(revision).toBe(5);
+    expect(rpcCalls).toBe(1);
+    expect(rpcName).toBe('finalize_eden_ai_research');
+    expect(rpcArguments).toEqual({
+      p_user_id: 'user-123',
+      p_session_id: 'session-1',
+      p_expected_revision: 4,
+      p_state: state,
+      p_items: items,
+    });
+  });
+
+  it('propagates stale finalization revisions instead of treating them as success', async () => {
+    const persistence = new SupabasePersistence({
+      port: 3000,
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseServiceRoleKey: 'service-role-key',
+      openAiApiKey: 'provider-key',
+      openAiModel: 'test-model',
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      edenAllowedOrigin: 'https://example.com',
+    });
+    const state = {
+      ...createInvestigation({
+        id: 'session-1',
+        originalQuestion: 'Question',
+        mode: 'research',
+      }),
+      status: 'completed' as const,
+    };
+    (persistence as any).client = {
+      rpc: async () => ({
+        data: null,
+        error: { code: '40001', message: 'revision conflict' },
+      }),
+    };
+
+    await expect(persistence.finalizeResearch(
+      'user-123',
+      'session-1',
+      state,
+      [],
+      4,
+    )).rejects.toBeInstanceOf(InvestigationRevisionConflictError);
+  });
+
   it('uses the production ai_conversations schema when creating a conversation', async () => {
     const persistence = new SupabasePersistence({
       port: 3000,
@@ -219,9 +310,88 @@ describe('Supabase persistence', () => {
       user_id: 'user-123',
       title: 'Hello',
       mode: 'ask',
-      incognito: false,
+      is_incognito: false,
     });
-    expect(insertedPayload).not.toHaveProperty('is_incognito');
+    expect(insertedPayload).not.toHaveProperty('incognito');
+  });
+
+  it('does not persist incognito conversations or research sessions', async () => {
+    const persistence = new SupabasePersistence({
+      port: 3000,
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseServiceRoleKey: 'service-role-key',
+      openAiApiKey: 'provider-key',
+      openAiModel: 'test-model',
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      edenAllowedOrigin: 'https://example.com',
+    });
+    let databaseCalls = 0;
+    (persistence as any).client = {
+      from: () => {
+        databaseCalls += 1;
+        throw new Error('Incognito requests must not access persistence');
+      },
+    };
+    const request = {
+      mode: 'ask' as const,
+      depth: 'standard' as const,
+      question: 'Keep this conversation private.',
+      incognito: true,
+    };
+
+    await expect(persistence.resolveConversation('user-123', request)).resolves.toBeNull();
+    await expect(persistence.startResearch('user-123', request)).resolves.toBeNull();
+    expect(databaseCalls).toBe(0);
+  });
+
+  it('looks up an existing conversation scoped to its owner', async () => {
+    const persistence = new SupabasePersistence({
+      port: 3000,
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseServiceRoleKey: 'service-role-key',
+      openAiApiKey: 'provider-key',
+      openAiModel: 'test-model',
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      edenAllowedOrigin: 'https://example.com',
+    });
+    const filters: Array<[string, string]> = [];
+    (persistence as any).client = {
+      from: (table: string) => {
+        expect(table).toBe('ai_conversations');
+        return {
+          select: (columns: string) => {
+            expect(columns).toBe('id');
+            return {
+              eq: (column: string, value: string) => {
+                filters.push([column, value]);
+                return {
+                  eq: (nextColumn: string, nextValue: string) => {
+                    filters.push([nextColumn, nextValue]);
+                    return {
+                      maybeSingle: async () => ({
+                        data: { id: 'conversation-existing' },
+                        error: null,
+                      }),
+                    };
+                  },
+                };
+              },
+            };
+          },
+        };
+      },
+    };
+
+    await expect(persistence.resolveConversation('user-123', {
+      mode: 'ask',
+      depth: 'standard',
+      question: 'Continue the conversation.',
+      conversationId: 'conversation-existing',
+    })).resolves.toBe('conversation-existing');
+    expect(filters).toEqual([
+      ['id', 'conversation-existing'],
+      ['user_id', 'user-123'],
+    ]);
   });
 
   it('persists ai_citations with the production migration columns', async () => {
@@ -399,6 +569,51 @@ describe('Supabase persistence', () => {
     });
   });
 
+  it('preserves Supabase usage insert diagnostics', async () => {
+    const persistence = new SupabasePersistence({
+      port: 3000,
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseServiceRoleKey: 'service-role-key',
+      openAiApiKey: 'provider-key',
+      openAiModel: 'test-model',
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      edenAllowedOrigin: 'https://example.com',
+    });
+    (persistence as any).client = {
+      from: (table: string) => {
+        expect(table).toBe('ai_usage_events');
+        return {
+          insert: async () => ({
+            error: {
+              code: 'PGRST204',
+              message: "Could not find the 'provider' column of 'ai_usage_events' in the schema cache",
+              status: 400,
+            },
+          }),
+        };
+      },
+    };
+
+    await expect(persistence.recordUsage({
+      userId: 'user-123',
+      requestId: 'request-1',
+      conversationId: null,
+      model: 'test-model',
+      provider: 'openai-compatible',
+      status: 'completed',
+      latencyMs: 100,
+      inputTokens: null,
+      outputTokens: null,
+    })).rejects.toMatchObject({
+      name: 'SupabasePersistenceError',
+      operation: 'insert',
+      table: 'ai_usage_events',
+      code: 'PGRST204',
+      status: 400,
+      errorMessage: "Could not find the 'provider' column of 'ai_usage_events' in the schema cache",
+    } satisfies Partial<SupabasePersistenceError>);
+  });
+
   it('assigns sequence_number for user and assistant messages using the existing conversation history', async () => {
     const persistence = new SupabasePersistence({
       port: 3000,
@@ -411,6 +626,10 @@ describe('Supabase persistence', () => {
     });
 
     const insertCalls: Array<Record<string, unknown>> = [];
+    const conversationTouchUpdates: Array<{
+      payload: Record<string, unknown>;
+      filters: Array<[string, string]>;
+    }> = [];
     const lookupResponses = [
       [{ sequence_number: 2 }],
       [{ sequence_number: 3 }],
@@ -451,10 +670,17 @@ describe('Supabase persistence', () => {
 
         if (table === 'ai_conversations') {
           return {
-            update: () => ({
-              eq: () => ({
-                eq: async () => ({ error: null }),
-              }),
+            update: (payload: Record<string, unknown>) => ({
+              eq: (column: string, value: string) => {
+                const filters: Array<[string, string]> = [[column, value]];
+                return {
+                  eq: async (nextColumn: string, nextValue: string) => {
+                    filters.push([nextColumn, nextValue]);
+                    conversationTouchUpdates.push({ payload, filters });
+                    return { error: null };
+                  },
+                };
+              },
             }),
           };
         }
@@ -482,6 +708,14 @@ describe('Supabase persistence', () => {
       sequence_number: 4,
       role: 'assistant',
       conversation_id: 'conversation-1',
+    });
+    expect(conversationTouchUpdates).toHaveLength(2);
+    expect(conversationTouchUpdates[0]).toMatchObject({
+      payload: { updated_at: expect.any(String) },
+      filters: [
+        ['id', 'conversation-1'],
+        ['user_id', 'user-123'],
+      ],
     });
   });
 

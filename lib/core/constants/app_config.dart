@@ -21,11 +21,43 @@ abstract final class AppConfig {
   static const supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
   static const edenGatewayUrl = String.fromEnvironment('EDEN_GATEWAY_URL');
 
+  static Uri? get edenGatewayHealthUri => healthUriForGateway(
+        edenGatewayUrl,
+        requireHttps: isRelease,
+      );
+
   static bool get hasSupabaseConfig =>
       supabaseUrl.isNotEmpty && supabaseAnonKey.isNotEmpty;
   static bool get hasEdenGatewayConfig =>
       isValidEdenGatewayUrl(edenGatewayUrl, requireHttps: isRelease);
   static bool get isRelease => const bool.fromEnvironment('dart.vm.product');
+
+  static Uri? healthUriForGateway(
+    String value, {
+    required bool requireHttps,
+  }) {
+    if (value.isEmpty ||
+        value.trim() != value ||
+        value.runes.any((rune) => rune <= 0x20 || rune == 0x7f)) {
+      return null;
+    }
+
+    final Uri uri;
+    try {
+      uri = Uri.parse(value);
+    } on FormatException {
+      return null;
+    }
+
+    if (!uri.hasAuthority ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        (uri.scheme != 'https' && (requireHttps || uri.scheme != 'http'))) {
+      return null;
+    }
+
+    return uri.resolve('/health');
+  }
 
   static bool isValidEdenGatewayUrl(
     String value, {

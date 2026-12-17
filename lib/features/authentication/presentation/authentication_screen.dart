@@ -1,3 +1,5 @@
+import 'dart:developer' as developer;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -5,6 +7,7 @@ import 'package:go_router/go_router.dart';
 import '../../../app/providers/authentication_providers.dart';
 import '../../../core/constants/app_config.dart';
 import '../data/supabase_authentication_repository.dart';
+import '../domain/authentication_error_diagnostics.dart';
 import '../domain/authentication_state.dart';
 
 class AuthenticationScreen extends ConsumerStatefulWidget {
@@ -16,14 +19,24 @@ class AuthenticationScreen extends ConsumerStatefulWidget {
   ConsumerState<AuthenticationScreen> createState() => _AuthenticationScreenState();
 }
 
-class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
+class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen>
+    with WidgetsBindingObserver {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _nameController = TextEditingController();
   bool _passwordVisible = false;
+  bool _awaitingEmailConfirmationReturn = false;
+  bool _leftAppForConfirmation = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _emailController.dispose();
     _passwordController.dispose();
     _nameController.dispose();
@@ -31,9 +44,30 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_awaitingEmailConfirmationReturn) return;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _leftAppForConfirmation = true;
+      return;
+    }
+    if (state != AppLifecycleState.resumed || !_leftAppForConfirmation) return;
+
+    _awaitingEmailConfirmationReturn = false;
+    _leftAppForConfirmation = false;
+    if (widget.mode != 'register') return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) context.go('/auth/login');
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     ref.listen<AuthenticationState>(authenticationStateProvider,
         (previous, next) {
+      if (next.requiresEmailConfirmation) {
+        _awaitingEmailConfirmationReturn = true;
+      }
       if (next.status != AuthenticationStatus.authenticated ||
           previous?.status == AuthenticationStatus.authenticated) {
         return;
@@ -49,29 +83,60 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
     });
     final isRegister = widget.mode == 'register';
     final authState = ref.watch(authenticationStateProvider);
+    final compactRegistration =
+        isRegister && MediaQuery.sizeOf(context).width < 400;
+    final compactFieldPadding = compactRegistration
+        ? const EdgeInsets.symmetric(horizontal: 12, vertical: 12)
+        : null;
+    if (authState.requiresEmailConfirmation) {
+      _awaitingEmailConfirmationReturn = true;
+    }
     final authenticationConfigured = AppConfig.hasSupabaseConfig;
     return Scaffold(
       appBar: AppBar(title: Text(isRegister ? 'Create an Eden account' : 'Sign in to Eden')),
       body: ListView(
-        padding: const EdgeInsets.all(24),
+        padding: EdgeInsets.symmetric(
+          horizontal: compactRegistration ? 28 : 24,
+          vertical: compactRegistration ? 16 : 24,
+        ),
         children: [
-          Text(isRegister ? 'Unlock your Eden study experience.' : 'Continue your personal study.', style: Theme.of(context).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700)),
-          const SizedBox(height: 24),
+          Text(
+            isRegister
+                ? 'Unlock your Eden study experience.'
+                : 'Continue your personal study.',
+            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                  fontSize: compactRegistration ? 18 : null,
+                  fontWeight: FontWeight.w700,
+                ),
+          ),
+          SizedBox(height: compactRegistration ? 16 : 24),
           if (!authenticationConfigured) ...[
             const Card(
               child: Padding(
                 padding: EdgeInsets.all(16),
-                child: Text('Online authentication is unavailable because this build was started without Supabase configuration. Launch the app with SUPABASE_URL and SUPABASE_ANON_KEY dart-defines to register or sign in.'),
+                child: Text(
+                  'Account access is temporarily unavailable. Please try again later.',
+                ),
               ),
             ),
             const SizedBox(height: 16),
           ],
-          TextField(controller: _emailController, decoration: const InputDecoration(labelText: 'Email'), keyboardType: TextInputType.emailAddress),
-          const SizedBox(height: 12),
+          TextField(
+            controller: _emailController,
+            decoration: InputDecoration(
+              labelText: 'Email',
+              isDense: compactRegistration,
+              contentPadding: compactFieldPadding,
+            ),
+            keyboardType: TextInputType.emailAddress,
+          ),
+          SizedBox(height: compactRegistration ? 8 : 12),
           TextField(
             controller: _passwordController,
             decoration: InputDecoration(
               labelText: 'Password',
+              isDense: compactRegistration,
+              contentPadding: compactFieldPadding,
               suffixIcon: IconButton(
                 tooltip: _passwordVisible ? 'Hide password' : 'Show password',
                 icon: Icon(
@@ -84,10 +149,17 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
             obscureText: !_passwordVisible,
           ),
           if (isRegister) ...[
-            const SizedBox(height: 12),
-            TextField(controller: _nameController, decoration: const InputDecoration(labelText: 'Full name')),
+            SizedBox(height: compactRegistration ? 8 : 12),
+            TextField(
+              controller: _nameController,
+              decoration: InputDecoration(
+                labelText: 'Full name',
+                isDense: compactRegistration,
+                contentPadding: compactFieldPadding,
+              ),
+            ),
           ],
-          const SizedBox(height: 24),
+          SizedBox(height: compactRegistration ? 16 : 24),
           FilledButton(
             onPressed: !authenticationConfigured || authState.status == AuthenticationStatus.authenticating ? null : () => _submit(isRegister),
             child: authState.status == AuthenticationStatus.authenticating ? const CircularProgressIndicator() : Text(isRegister ? 'Register' : 'Sign in'),
@@ -98,7 +170,6 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
           ],
           if (authState.message != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(authState.message!, style: TextStyle(color: authState.status == AuthenticationStatus.unauthenticated ? Theme.of(context).colorScheme.primary : Theme.of(context).colorScheme.error))),
           const SizedBox(height: 12),
-          Text(authenticationConfigured ? 'Supabase authentication is configured for this build.' : 'Supabase authentication is not configured for this build.', textAlign: TextAlign.center),
         ],
       ),
     );
@@ -117,10 +188,53 @@ class _AuthenticationScreenState extends ConsumerState<AuthenticationScreen> {
   }
 
   Future<void> _resetPassword() async {
+    final email = _emailController.text.trim();
+    if (email.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enter your email address first.')),
+      );
+      return;
+    }
+
     final repository = ref.read(authenticationRepositoryProvider);
-    if (repository is SupabaseAuthenticationRepository && _emailController.text.trim().isNotEmpty) {
-      await repository.resetPassword(_emailController.text.trim());
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Password reset email requested.')));
+    if (repository is! SupabaseAuthenticationRepository) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Password reset is temporarily unavailable. Please try again later.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    try {
+      await repository.resetPassword(email);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'If an account exists for that email, we will send a reset link shortly.',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      final diagnostics = diagnoseAuthenticationError(error);
+      developer.log(
+        'Could not send an account recovery email '
+        '(category=${diagnostics.category.name}).',
+        name: 'eden.authentication',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'We could not send a reset link. Check your connection and try again.',
+            ),
+          ),
+        );
+      }
     }
   }
 }

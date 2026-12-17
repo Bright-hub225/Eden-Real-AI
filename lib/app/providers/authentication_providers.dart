@@ -55,7 +55,9 @@ class AuthenticationStateController extends StateNotifier<AuthenticationState> {
       state = user == null
           ? const AuthenticationState.unauthenticated(
               message:
-                  'Check your email to confirm your account, then sign in to use Eden AI.')
+                  'Check your email to confirm your account, then sign in to use Eden AI.',
+              requiresEmailConfirmation: true,
+            )
           : AuthenticationState(
               status: AuthenticationStatus.authenticated, user: user);
     } catch (error, stackTrace) {

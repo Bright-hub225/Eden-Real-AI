@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('authentication screen reflects Supabase compile-time config',
+  testWidgets('authentication screen hides provider configuration details',
       (tester) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -22,18 +22,12 @@ void main() {
       ),
     );
 
-    final unavailableMessage =
-        find.textContaining('Online authentication is unavailable');
-    final configurationStatus = find.text(
-      AppConfig.hasSupabaseConfig
-          ? 'Supabase authentication is configured for this build.'
-          : 'Supabase authentication is not configured for this build.',
-    );
-
+    expect(find.textContaining('Supabase'), findsNothing);
     expect(
-      unavailableMessage,
+      find.text(
+        'Account access is temporarily unavailable. Please try again later.',
+      ),
       AppConfig.hasSupabaseConfig ? findsNothing : findsOneWidget,
     );
-    expect(configurationStatus, findsOneWidget);
   });
 }

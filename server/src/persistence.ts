@@ -73,7 +73,13 @@ export interface GatewayPersistence {
   saveCitation(userId: string, messageId: string, citation: { label: string; content: string; sourceType: string; source?: string }): Promise<void>;
   startResearch(userId: string, request: EdenRequest, conversationId?: string | null): Promise<string | null>;
   recordResearchEvent(userId: string, sessionId: string | null, event: ResearchEvent): Promise<void>;
-  completeResearch(userId: string, sessionId: string | null, status: 'completed' | 'archived'): Promise<void>;
+  finalizeResearch(
+    userId: string,
+    sessionId: string | null,
+    state: InvestigationState,
+    items: InvestigationItem[],
+    expectedRevision: number,
+  ): Promise<number>;
   loadInvestigation(userId: string, sessionId: string | null): Promise<StoredInvestigation | null>;
   saveInvestigation(
     userId: string,
@@ -108,7 +114,7 @@ export class SupabasePersistence implements GatewayPersistence {
       if (!data) throw new AccessDeniedError();
       return data.id as string;
     }
-    const { data, error } = await this.client.from('ai_conversations').insert({ user_id: userId, title: request.question.slice(0, 80), mode: request.mode, incognito: false }).select('id').single();
+    const { data, error } = await this.client.from('ai_conversations').insert({ user_id: userId, title: request.question.slice(0, 80), mode: request.mode, is_incognito: false }).select('id').single();
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_conversations', 'Conversation creation failed');
     if (!data) throw new SupabasePersistenceError('Conversation creation failed', { operation: 'insert', table: 'ai_conversations', errorMessage: 'No conversation data returned' });
     return data.id as string;
@@ -253,10 +259,50 @@ export class SupabasePersistence implements GatewayPersistence {
     if (error) throw wrapSupabaseError(error, 'insert', 'research_events', 'Research event persistence failed');
   }
 
-  async completeResearch(userId: string, sessionId: string | null, status: 'completed' | 'archived'): Promise<void> {
-    if (!sessionId) return;
-    const { error } = await this.client.from('research_sessions').update({ status, completed_at: status === 'completed' ? new Date().toISOString() : null, updated_at: new Date().toISOString() }).eq('id', sessionId).eq('user_id', userId);
-    if (error) throw wrapSupabaseError(error, 'update', 'research_sessions', 'Research session update failed');
+  async finalizeResearch(
+    userId: string,
+    sessionId: string | null,
+    state: InvestigationState,
+    items: InvestigationItem[],
+    expectedRevision: number,
+  ): Promise<number> {
+    if (
+      !sessionId ||
+      state.id !== sessionId ||
+      state.status !== 'completed' ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0 ||
+      !Number.isSafeInteger(expectedRevision + 1)
+    ) {
+      throw new SupabasePersistenceError('Research finalization request is invalid', {
+        operation: 'update',
+        table: 'research_sessions',
+        errorMessage: 'Research finalization request is invalid',
+      });
+    }
+
+    const { data, error } = await this.client.rpc('finalize_eden_ai_research', {
+      p_user_id: userId,
+      p_session_id: sessionId,
+      p_expected_revision: expectedRevision,
+      p_state: state,
+      p_items: items,
+    });
+    if (error?.code === '40001') throw new InvestigationRevisionConflictError();
+    if (error?.code === '42501') throw new AccessDeniedError();
+    if (error) throw wrapSupabaseError(error, 'update', 'research_sessions', 'Research finalization failed');
+    if (
+      typeof data !== 'number' ||
+      !Number.isSafeInteger(data) ||
+      data !== expectedRevision + 1
+    ) {
+      throw new SupabasePersistenceError('Research finalization returned an invalid revision', {
+        operation: 'update',
+        table: 'research_sessions',
+        errorMessage: 'Research finalization returned an invalid revision',
+      });
+    }
+    return data;
   }
 
   async loadInvestigation(

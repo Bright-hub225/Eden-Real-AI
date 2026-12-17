@@ -6,6 +6,8 @@ import 'dart:io';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/widgets.dart';
 
+import '../constants/app_config.dart';
+
 enum EdenBackendState {
   unknown,
   sleeping,
@@ -41,6 +43,7 @@ class EdenBackendWarmupService with WidgetsBindingObserver {
     EdenBackendHealthRequest? healthRequest,
     DateTime Function()? clock,
     Uri? healthUri,
+    String? gatewayUrl,
     this.cooldown = const Duration(minutes: 10),
     this.requestTimeout = const Duration(seconds: 20),
     this.maximumWait = const Duration(seconds: 90),
@@ -50,17 +53,18 @@ class EdenBackendWarmupService with WidgetsBindingObserver {
   })  : _connectivity = connectivity ?? _ConnectivityPlusMonitor(),
         _healthRequest = healthRequest,
         _clock = clock ?? DateTime.now,
-        healthUri = healthUri ?? defaultHealthUri;
-
-  static final Uri defaultHealthUri =
-      Uri.parse('https://eden-ai-backend.onrender.com/health');
+        healthUri = healthUri ??
+            AppConfig.healthUriForGateway(
+              gatewayUrl ?? AppConfig.edenGatewayUrl,
+              requireHttps: AppConfig.isRelease,
+            );
 
   static const _logName = 'EdenBackendWarmupService';
 
   final EdenBackendConnectivity _connectivity;
   final EdenBackendHealthRequest? _healthRequest;
   final DateTime Function() _clock;
-  final Uri healthUri;
+  final Uri? healthUri;
   final Duration cooldown;
   final Duration requestTimeout;
   final Duration maximumWait;
@@ -186,6 +190,13 @@ class EdenBackendWarmupService with WidgetsBindingObserver {
   }
 
   Future<void> _runReadinessChecks() async {
+    final healthUri = this.healthUri;
+    if (healthUri == null) {
+      _state = EdenBackendState.unavailable;
+      _log('Warm-up skipped because EDEN_GATEWAY_URL is missing or invalid.');
+      return;
+    }
+
     final stopwatch = Stopwatch()..start();
     var pollInterval = initialPollInterval;
 
@@ -220,7 +231,7 @@ class EdenBackendWarmupService with WidgetsBindingObserver {
       _state = EdenBackendState.warmingUp;
       final timeout = remaining < requestTimeout ? remaining : requestTimeout;
       try {
-        final response = await _performHealthRequest(timeout);
+        final response = await _performHealthRequest(timeout, healthUri);
         if (_isReadyResponse(response)) {
           _state = EdenBackendState.ready;
           _log(
@@ -300,6 +311,7 @@ class EdenBackendWarmupService with WidgetsBindingObserver {
 
   Future<EdenBackendHealthResponse> _performHealthRequest(
     Duration timeout,
+    Uri healthUri,
   ) async {
     final injectedRequest = _healthRequest;
     if (injectedRequest != null) {

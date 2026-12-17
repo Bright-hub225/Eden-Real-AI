@@ -48,12 +48,12 @@ class AuthenticationErrorDiagnostics {
         return "Eden's authentication service took too long to respond. Please try again.";
       case AuthenticationFailureCategory.authenticationRejection:
         return signingUp
-            ? "Eden couldn't create the account. Check the details or try signing in."
-            : "Eden couldn't sign you in. Check your email and password.";
+            ? "We couldn't create your account. Check your email and password, then try again."
+            : 'The email or password is incorrect. Check your details and try again.';
       case AuthenticationFailureCategory.httpServerError:
         return "Eden's authentication service is temporarily unavailable. Please try again later.";
       case AuthenticationFailureCategory.configurationError:
-        return 'Eden authentication is not configured correctly for this build.';
+        return 'Account access is temporarily unavailable. Please try again later.';
       case AuthenticationFailureCategory.unexpectedApplicationError:
         return "Eden couldn't complete the authentication request. Please try again later.";
     }

@@ -12,6 +12,64 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('Home compacts on phones and keeps tablet sizing',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          homeDashboardProvider.overrideWith(
+            (ref) async => HomeDashboardData(
+              dailyVerse: const BibleVerse(
+                book: 'John',
+                chapter: 3,
+                verse: 16,
+                text: 'For God so loved the world',
+              ),
+              studySummary: UserStudySummary(
+                progress: null,
+                bookmarkCount: 0,
+                highlightCount: 0,
+                noteCount: 0,
+              ),
+              isOffline: true,
+            ),
+          ),
+        ],
+        child: const EdenApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final greeting = find.byWidgetPredicate(
+      (widget) => widget is Text && (widget.data?.startsWith('Good ') ?? false),
+    );
+    final phoneGreetingSize = tester.widget<Text>(greeting).style!.fontSize!;
+    expect(phoneGreetingSize, 24);
+    expect(tester.widget<DailyVerseCard>(find.byType(DailyVerseCard)).compact,
+        isTrue);
+    expect(
+        tester.widget<QuickActions>(find.byType(QuickActions)).compact, isTrue);
+    expect(find.text('For God so loved the world'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    tester.view.physicalSize = const Size(800, 1024);
+    await tester.pumpAndSettle();
+
+    final tabletGreetingSize = tester.widget<Text>(greeting).style!.fontSize!;
+    expect(tabletGreetingSize, greaterThan(phoneGreetingSize));
+    expect(tester.widget<DailyVerseCard>(find.byType(DailyVerseCard)).compact,
+        isFalse);
+    expect(tester.widget<QuickActions>(find.byType(QuickActions)).compact,
+        isFalse);
+    expect(find.text('For God so loved the world'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Home shows progress while the Bible database is copied',
       (tester) async {
     final dashboard = Completer<HomeDashboardData>();

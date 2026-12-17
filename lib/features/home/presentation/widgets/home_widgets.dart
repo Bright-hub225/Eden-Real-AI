@@ -10,14 +10,21 @@ import '../../../bible/presentation/bible_reference_navigation.dart';
 import '../../../study/data/user_study_repository.dart';
 
 class HomeSectionTitle extends StatelessWidget {
-  const HomeSectionTitle({required this.title, super.key});
+  const HomeSectionTitle({
+    required this.title,
+    this.compact = false,
+    super.key,
+  });
 
   final String title;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding:
-            const EdgeInsets.only(top: EdenSpacing.xxl, bottom: EdenSpacing.md),
+        padding: EdgeInsets.only(
+          top: compact ? EdenSpacing.lg : EdenSpacing.xxl,
+          bottom: compact ? EdenSpacing.sm : EdenSpacing.md,
+        ),
         child: Text(title,
             style: Theme.of(context)
                 .textTheme
@@ -27,9 +34,14 @@ class HomeSectionTitle extends StatelessWidget {
 }
 
 class DailyVerseCard extends StatelessWidget {
-  const DailyVerseCard({required this.snapshot, super.key});
+  const DailyVerseCard({
+    required this.snapshot,
+    this.compact = false,
+    super.key,
+  });
 
   final AsyncSnapshot<BibleVerse?> snapshot;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -41,13 +53,19 @@ class DailyVerseCard extends StatelessWidget {
         border: Border(left: BorderSide(color: colors.primary, width: 4)),
       ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-            EdenSpacing.xxl, EdenSpacing.xxl, EdenSpacing.xxl, EdenSpacing.lg),
+        padding: EdgeInsets.fromLTRB(
+          compact ? EdenSpacing.lg : EdenSpacing.xxl,
+          compact ? EdenSpacing.lg : EdenSpacing.xxl,
+          compact ? EdenSpacing.lg : EdenSpacing.xxl,
+          compact ? EdenSpacing.md : EdenSpacing.lg,
+        ),
         child: snapshot.connectionState != ConnectionState.done
-            ? const SizedBox(
-                height: 120, child: Center(child: CircularProgressIndicator()))
+            ? SizedBox(
+                height: compact ? 88 : 120,
+                child: const Center(child: CircularProgressIndicator()),
+              )
             : verse == null
-                ? const _DailyVerseUnavailable()
+                ? _DailyVerseUnavailable(compact: compact)
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -59,7 +77,8 @@ class DailyVerseCard extends StatelessWidget {
                                   color: colors.primary,
                                   fontWeight: FontWeight.w700,
                                   letterSpacing: 0.8)),
-                      const SizedBox(height: EdenSpacing.sm),
+                      SizedBox(
+                          height: compact ? EdenSpacing.xs : EdenSpacing.sm),
                       Text('${verse.book} ${verse.chapter}:${verse.verse}',
                           style: Theme.of(context)
                               .textTheme
@@ -67,20 +86,25 @@ class DailyVerseCard extends StatelessWidget {
                               ?.copyWith(
                                   color: colors.onSurfaceVariant,
                                   fontWeight: FontWeight.w700)),
-                      const SizedBox(height: EdenSpacing.lg),
+                      SizedBox(
+                          height: compact ? EdenSpacing.sm : EdenSpacing.lg),
                       Text(verse.text,
                           style: Theme.of(context)
                               .textTheme
                               .headlineSmall
                               ?.copyWith(
-                                  height: 1.35, fontWeight: FontWeight.w600)),
-                      const SizedBox(height: EdenSpacing.sm),
+                                  fontSize: compact ? 20 : null,
+                                  height: compact ? 1.25 : 1.35,
+                                  fontWeight: FontWeight.w600)),
+                      SizedBox(
+                          height: compact ? EdenSpacing.xs : EdenSpacing.sm),
                       Text(_todayLabel(),
                           style: Theme.of(context)
                               .textTheme
                               .bodySmall
                               ?.copyWith(color: colors.onSurfaceVariant)),
-                      const SizedBox(height: EdenSpacing.lg),
+                      SizedBox(
+                          height: compact ? EdenSpacing.sm : EdenSpacing.lg),
                       Wrap(
                         spacing: EdenSpacing.sm,
                         runSpacing: EdenSpacing.sm,
@@ -115,18 +139,20 @@ class DailyVerseCard extends StatelessWidget {
 }
 
 class _DailyVerseUnavailable extends StatelessWidget {
-  const _DailyVerseUnavailable();
+  const _DailyVerseUnavailable({required this.compact});
+
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => SizedBox(
-        height: 120,
+        height: compact ? 88 : 120,
         child: Align(
           alignment: Alignment.centerLeft,
           child: Text(
             'Daily Scripture is unavailable in this database edition.',
-            style: Theme.of(context)
-                .textTheme
-                .titleMedium
+            style: (compact
+                    ? Theme.of(context).textTheme.bodyMedium
+                    : Theme.of(context).textTheme.titleMedium)
                 ?.copyWith(fontWeight: FontWeight.w600),
           ),
         ),
@@ -134,9 +160,14 @@ class _DailyVerseUnavailable extends StatelessWidget {
 }
 
 class ContinueReadingCard extends StatelessWidget {
-  const ContinueReadingCard({required this.progress, super.key});
+  const ContinueReadingCard({
+    required this.progress,
+    this.compact = false,
+    super.key,
+  });
 
   final ReadingProgress? progress;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -146,8 +177,10 @@ class ContinueReadingCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(EdenRadius.medium),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(
-              horizontal: EdenSpacing.lg, vertical: EdenSpacing.sm),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? EdenSpacing.md : EdenSpacing.lg,
+            vertical: compact ? EdenSpacing.xs : EdenSpacing.sm,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -162,17 +195,23 @@ class ContinueReadingCard extends StatelessWidget {
               ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: Icon(Icons.play_circle_outline_rounded,
-                    color: Theme.of(context).colorScheme.primary, size: 34),
+                leading: Icon(
+                  Icons.play_circle_outline_rounded,
+                  color: Theme.of(context).colorScheme.primary,
+                  size: compact ? 30 : 34,
+                ),
                 title: Text(
                     progress == null ? 'Start reading' : 'Resume reading',
                     style: Theme.of(context)
                         .textTheme
                         .titleSmall
                         ?.copyWith(fontWeight: FontWeight.w700)),
-                subtitle: Text(progress == null
-                    ? 'No saved reading position yet. Open the offline Bible reader.'
-                    : '${progress!.book} ${progress!.chapter} · Pick up where you left off'),
+                subtitle: Text(
+                  progress == null
+                      ? 'No saved reading position yet. Open the offline Bible reader.'
+                      : '${progress!.book} ${progress!.chapter} · Pick up where you left off',
+                  style: compact ? Theme.of(context).textTheme.bodySmall : null,
+                ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => context.go('/bible'),
               ),
@@ -183,65 +222,94 @@ class ContinueReadingCard extends StatelessWidget {
 }
 
 class QuickActions extends StatelessWidget {
-  const QuickActions({super.key});
+  const QuickActions({this.compact = false, super.key});
+
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Wrap(
-        spacing: EdenSpacing.sm,
-        runSpacing: EdenSpacing.sm,
+        spacing: compact ? EdenSpacing.xs : EdenSpacing.sm,
+        runSpacing: compact ? EdenSpacing.xs : EdenSpacing.sm,
         children: [
           _Action(
               icon: const Icon(Icons.menu_book_rounded),
               label: 'Read Bible',
-              route: '/bible'),
+              route: '/bible',
+              compact: compact),
           _Action(
               icon: const Icon(Icons.search_rounded),
               label: 'Search Scripture',
-              route: '/bible/search'),
+              route: '/bible/search',
+              compact: compact),
           _Action(
               icon: const EdenBrandIcon(),
               label: 'Ask Eden AI',
-              route: '/eden-ai'),
+              route: '/eden-ai',
+              compact: compact),
         ],
       );
 }
 
 class _Action extends StatelessWidget {
-  const _Action({required this.icon, required this.label, required this.route});
+  const _Action({
+    required this.icon,
+    required this.label,
+    required this.route,
+    required this.compact,
+  });
 
   final Widget icon;
   final String label;
   final String route;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => SizedBox(
-        width: 158,
+        width: compact ? 150 : 158,
         child: OutlinedButton.icon(
           onPressed: () => context.go(route),
           icon: icon,
-          label: Text(label, overflow: TextOverflow.ellipsis),
+          label: Text(
+            label,
+            overflow: TextOverflow.ellipsis,
+            style: compact ? Theme.of(context).textTheme.labelMedium : null,
+          ),
+          style: compact
+              ? OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: EdenSpacing.xs,
+                    vertical: EdenSpacing.sm,
+                  ),
+                )
+              : null,
         ),
       );
 }
 
 class HomeAiCard extends StatelessWidget {
-  const HomeAiCard({super.key});
+  const HomeAiCard({this.compact = false, super.key});
+
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => Material(
         color: Theme.of(context).colorScheme.secondaryContainer,
         borderRadius: BorderRadius.circular(EdenRadius.large),
         child: ListTile(
-          contentPadding: const EdgeInsets.symmetric(
-              horizontal: EdenSpacing.lg, vertical: EdenSpacing.sm),
-          leading: const EdenBrandIcon(size: 26),
+          contentPadding: EdgeInsets.symmetric(
+            horizontal: compact ? EdenSpacing.md : EdenSpacing.lg,
+            vertical: compact ? EdenSpacing.xs : EdenSpacing.sm,
+          ),
+          leading: EdenBrandIcon(size: compact ? 22 : 26),
           title: Text('Ask Eden AI',
               style: Theme.of(context)
                   .textTheme
                   .titleSmall
                   ?.copyWith(fontWeight: FontWeight.w700)),
-          subtitle: const Text(
-              'Create an account to unlock authenticated AI Bible research.'),
+          subtitle: Text(
+            'Create an account to unlock authenticated AI Bible research.',
+            style: compact ? Theme.of(context).textTheme.bodySmall : null,
+          ),
           trailing: const Icon(Icons.chevron_right_rounded),
           onTap: () => context.go('/eden-ai'),
         ),
@@ -253,11 +321,13 @@ class HomeEmptyCard extends StatelessWidget {
       {required this.title,
       required this.message,
       required this.icon,
+      this.compact = false,
       super.key});
 
   final String title;
   final String message;
   final IconData icon;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -266,12 +336,16 @@ class HomeEmptyCard extends StatelessWidget {
           borderRadius: BorderRadius.circular(EdenRadius.medium),
         ),
         child: Padding(
-          padding: const EdgeInsets.all(EdenSpacing.lg),
+          padding: EdgeInsets.all(
+            compact ? EdenSpacing.md : EdenSpacing.lg,
+          ),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Icon(icon, color: Theme.of(context).colorScheme.primary),
-              const SizedBox(width: EdenSpacing.md),
+              SizedBox(
+                width: compact ? EdenSpacing.sm : EdenSpacing.md,
+              ),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -282,7 +356,12 @@ class HomeEmptyCard extends StatelessWidget {
                             .titleSmall
                             ?.copyWith(fontWeight: FontWeight.w700)),
                     const SizedBox(height: EdenSpacing.xs),
-                    Text(message),
+                    Text(
+                      message,
+                      style: compact
+                          ? Theme.of(context).textTheme.bodySmall
+                          : null,
+                    ),
                   ],
                 ),
               ),

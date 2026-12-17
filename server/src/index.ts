@@ -73,11 +73,17 @@ const MAX_BODY_BYTES = 15 * 1024 * 1024;
 const PROVIDER_CONCURRENCY_LIMIT = 2;
 const REQUESTS_PER_MINUTE_LIMIT = 20;
 const MAX_WORKFLOW_DURATION_MS = 300_000;
+// Permit several evidence-driven revisions without letting the gap loop dominate a request.
+const MAX_RESEARCH_REVISION_ITERATIONS = 3;
 
 export type GatewayDependencies = {
   persistence: GatewayPersistence;
   provider?: typeof streamProviderAnswer;
   authenticate?: typeof verifySupabaseToken;
+  scheduleWorkflowTimeout?: (
+    callback: () => void,
+    delayMs: number,
+  ) => ReturnType<typeof setTimeout>;
 };
 
 export function createGatewayServer(config: GatewayConfig, gatewayDependencies: GatewayDependencies) {
@@ -113,6 +119,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     let currentStageEvidenceIds: string[] = [];
     let investigationPlannerFailed = false;
     let investigationPlannerCompleted = false;
+    let researchRevisionLimitReached = false;
     let inputTokens: number | null = null;
     let outputTokens: number | null = null;
     let tokenCount = 0;
@@ -148,7 +155,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       if (!edenRequest) throw new Error('Request validation did not produce an Eden request');
       let workflowPlan = createWorkflowPlan(edenRequest);
       let workflowBudget = new ExecutionBudget(workflowPlan);
-      workflowTimeout = setTimeout(() => {
+      workflowTimeout = (gatewayDependencies.scheduleWorkflowTimeout ?? setTimeout)(() => {
         workflowTimedOut = true;
         abort.abort(new Error('Eden AI workflow time budget exceeded'));
       }, MAX_WORKFLOW_DURATION_MS);
@@ -898,31 +905,39 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       const providerStreamReadyAt = Date.now();
       providerSetupMs = providerStreamReadyAt - generationStartedAt;
 
-      let answer = '';
+      let generatedAnswer = '';
       for await (const event of tokens) {
         if (event.type === 'token') {
-          answer += event.text;
+          generatedAnswer += event.text;
         } else {
           inputTokens = addUsage(inputTokens, event.inputTokens);
           outputTokens = addUsage(outputTokens, event.outputTokens);
         }
       }
 
-      if (answer.trim().length === 0) {
+      const originalAnswer = generatedAnswer;
+      let currentAcceptedAnswer = originalAnswer;
+      if (originalAnswer.trim().length === 0) {
         throw new ProviderEmptyResponseError(config.openAiBaseUrl, config.openAiModel, config.openAiApiKey.trim().length > 0);
       }
       let evidence = buildEvidenceLedger(edenRequest!, sourceLookup.sources);
       const answerReviewPlan = taskUnderstanding
         ? { ...workflowPlan, ...taskUnderstanding }
         : workflowPlan;
-      const unknownMarkers = findUnmatchedSourceMarkers(answer, sourceLookup.sources);
-      const askFormatViolations = findAskFormatViolations(edenRequest!, answer);
+      const unknownMarkers = findUnmatchedSourceMarkers(
+        currentAcceptedAnswer,
+        sourceLookup.sources,
+      );
+      const askFormatViolations = findAskFormatViolations(
+        edenRequest!,
+        currentAcceptedAnswer,
+      );
       const researchEvidenceIntegrityViolations =
-        findResearchEvidenceIntegrityViolations(edenRequest!, answer);
+        findResearchEvidenceIntegrityViolations(edenRequest!, currentAcceptedAnswer);
       const researchFormatViolations =
-        findResearchFormatViolations(edenRequest!, answer);
+        findResearchFormatViolations(edenRequest!, currentAcceptedAnswer);
       const studyFormatViolations =
-        findStudyFormatViolations(edenRequest!, answer);
+        findStudyFormatViolations(edenRequest!, currentAcceptedAnswer);
       failureStage = 'answer_review';
       recordRequestStage('initial_answer_review_started');
       await emitResearch(
@@ -939,9 +954,14 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         'initial_answer_review_completed',
         () => runAnswerReview(
           providerForStage('answer_review'),
-          buildReviewMessages(edenRequest!, answerReviewPlan, answer, evidence),
+          buildReviewMessages(
+            edenRequest!,
+            answerReviewPlan,
+            currentAcceptedAnswer,
+            evidence,
+          ),
           evidence,
-          answer,
+          currentAcceptedAnswer,
           {
             apiKey: config.openAiApiKey,
             model: config.openAiModel,
@@ -972,7 +992,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         researchEvidenceIntegrityViolations.length > 0 ||
         researchFormatViolations.length > 0 ||
         studyFormatViolations.length > 0;
-      let correctionFailed = false;
+      let candidateNotAccepted = false;
       if (shouldCorrect) {
         const correctionReview = withCorrectionIssue(
           review.result,
@@ -997,7 +1017,12 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           'answer_correction_completed',
           () => runAnswerCorrection(
             providerForStage('answer_correction'),
-            buildCorrectionMessages(edenRequest!, answer, correctionReview, evidence),
+            buildCorrectionMessages(
+              edenRequest!,
+              currentAcceptedAnswer,
+              correctionReview,
+              evidence,
+            ),
             {
               apiKey: config.openAiApiKey,
               model: config.openAiModel,
@@ -1011,7 +1036,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         inputTokens = addUsage(inputTokens, corrected.usage.inputTokens);
         outputTokens = addUsage(outputTokens, corrected.usage.outputTokens);
         if (corrected.answer?.trim()) {
-          answer = corrected.answer.trim();
+          const candidateAnswer = corrected.answer.trim();
           await emitResearch(
             response,
             dependencies.persistence,
@@ -1032,13 +1057,18 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           );
           workflowBudget.claimProviderCall('answer_re_review');
           recordRequestStage('answer_re_review_started');
-          const reReview = await measureRequestStage(
+          const candidateReview = await measureRequestStage(
             'answer_re_review_completed',
             () => runAnswerReview(
               providerForStage('answer_re_review'),
-              buildReviewMessages(edenRequest!, answerReviewPlan, answer, evidence),
+              buildReviewMessages(
+                edenRequest!,
+                answerReviewPlan,
+                candidateAnswer,
+                evidence,
+              ),
               evidence,
-              answer,
+              candidateAnswer,
               {
                 apiKey: config.openAiApiKey,
                 model: config.openAiModel,
@@ -1049,24 +1079,55 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ),
             { mode: edenRequest.mode, providerStage: 'answer_re_review' },
           );
-          inputTokens = addUsage(inputTokens, reReview.usage.inputTokens);
-          outputTokens = addUsage(outputTokens, reReview.usage.outputTokens);
-          review = reReview;
+          inputTokens = addUsage(inputTokens, candidateReview.usage.inputTokens);
+          outputTokens = addUsage(outputTokens, candidateReview.usage.outputTokens);
+          const candidateViolations = findCandidateAcceptanceViolations(
+            edenRequest!,
+            candidateAnswer,
+            sourceLookup.sources,
+          );
+          const candidateAccepted = canAcceptAnswerCandidate(
+            candidateReview.result,
+            candidateViolations,
+          );
           await emitResearch(
             response,
             dependencies.persistence,
             userId,
             researchSessionId,
-            review.result.available ? 'answer_review_completed' : 'answer_review_unavailable',
+            candidateReview.result.available
+              ? 'answer_review_completed'
+              : 'answer_review_unavailable',
             {
-              status: review.result.status,
-              claimCount: review.result.claims.length,
+              status: candidateReview.result.status,
+              claimCount: candidateReview.result.claims.length,
               correctionReview: true,
+              candidateAccepted,
             },
             requestId,
           );
+          if (candidateAccepted) {
+            currentAcceptedAnswer = candidateAnswer;
+            review = candidateReview;
+            candidateNotAccepted = false;
+          } else {
+            candidateNotAccepted = true;
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              'answer_correction_rejected',
+              {
+                reviewStatus: candidateReview.result.status,
+                reviewAvailable: candidateReview.result.available,
+                violationCount: candidateViolations.length,
+              },
+              requestId,
+            );
+          }
         } else {
-          correctionFailed = true;
+          candidateNotAccepted = true;
           await emitResearch(
             response,
             dependencies.persistence,
@@ -1086,8 +1147,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         const stageId = investigationStageId;
         const seenReviewGapActionIds = new Set<string>();
         let previousEvidenceCount = sourceLookup.sources.length;
+        let researchRevisionIterations = 0;
         while (
           !abort.signal.aborted &&
+          review.result.available &&
           (!review.result.deliverComplete ||
             review.result.deficiencies.length > 0 ||
             review.result.claims.some((claim) =>
@@ -1230,6 +1293,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             break;
           }
           previousEvidenceCount = sourceLookup.sources.length;
+          if (researchRevisionIterations >= MAX_RESEARCH_REVISION_ITERATIONS) {
+            researchRevisionLimitReached = true;
+            break;
+          }
+          researchRevisionIterations += 1;
           await emitResearch(
             response,
             dependencies.persistence,
@@ -1255,7 +1323,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               providerForStage('review_gap_answer_revision'),
               buildCorrectionMessages(
                 edenRequest!,
-                answer,
+                currentAcceptedAnswer,
                 revisionReview,
                 evidence,
               ),
@@ -1271,8 +1339,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           );
           inputTokens = addUsage(inputTokens, revision.usage.inputTokens);
           outputTokens = addUsage(outputTokens, revision.usage.outputTokens);
-          if (revision.answer?.trim()) {
-            answer = revision.answer.trim();
+          const candidateAnswer = revision.answer?.trim();
+          if (candidateAnswer) {
             await emitResearch(
               response,
               dependencies.persistence,
@@ -1282,52 +1350,142 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               { source: 'review_gap_retrieval', evidenceCount: evidence.length },
               requestId,
             );
-          }
-          recordRequestStage('answer_re_review_started');
-          const reassessment = await measureRequestStage(
-            'answer_re_review_completed',
-            () => runAnswerReview(
-              providerForStage('answer_re_review'),
-              buildReviewMessages(edenRequest!, answerReviewPlan, answer, evidence),
-              evidence,
-              answer,
+            recordRequestStage('answer_re_review_started');
+            const candidateReview = await measureRequestStage(
+              'answer_re_review_completed',
+              () => runAnswerReview(
+                providerForStage('answer_re_review'),
+                buildReviewMessages(
+                  edenRequest!,
+                  answerReviewPlan,
+                  candidateAnswer,
+                  evidence,
+                ),
+                evidence,
+                candidateAnswer,
+                {
+                  apiKey: config.openAiApiKey,
+                  model: config.openAiModel,
+                  baseUrl: config.openAiBaseUrl,
+                },
+                abort.signal,
+                requestId,
+              ),
+              { mode: edenRequest.mode, providerStage: 'answer_re_review' },
+            );
+            inputTokens = addUsage(inputTokens, candidateReview.usage.inputTokens);
+            outputTokens = addUsage(outputTokens, candidateReview.usage.outputTokens);
+            const candidateViolations = findCandidateAcceptanceViolations(
+              edenRequest!,
+              candidateAnswer,
+              sourceLookup.sources,
+            );
+            const candidateAccepted = canAcceptAnswerCandidate(
+              candidateReview.result,
+              candidateViolations,
+            );
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              candidateReview.result.available
+                ? 'answer_review_completed'
+                : 'answer_review_unavailable',
               {
-                apiKey: config.openAiApiKey,
-                model: config.openAiModel,
-                baseUrl: config.openAiBaseUrl,
+                status: candidateReview.result.status,
+                claimCount: candidateReview.result.claims.length,
+                reviewGapRetrieval: true,
+                candidateAccepted,
               },
-              abort.signal,
               requestId,
-            ),
-            { mode: edenRequest.mode, providerStage: 'answer_re_review' },
-          );
-          inputTokens = addUsage(inputTokens, reassessment.usage.inputTokens);
-          outputTokens = addUsage(outputTokens, reassessment.usage.outputTokens);
-          review = reassessment;
-          await emitResearch(
-            response,
-            dependencies.persistence,
-            userId,
-            researchSessionId,
-            review.result.available
-              ? 'answer_review_completed'
-              : 'answer_review_unavailable',
-            {
-              status: review.result.status,
-              claimCount: review.result.claims.length,
-              reviewGapRetrieval: true,
-            },
-            requestId,
-          );
+            );
+            if (candidateAccepted) {
+              currentAcceptedAnswer = candidateAnswer;
+              review = candidateReview;
+              candidateNotAccepted = false;
+            } else {
+              candidateNotAccepted = true;
+              await emitResearch(
+                response,
+                dependencies.persistence,
+                userId,
+                researchSessionId,
+                'answer_revision_rejected',
+                {
+                  reviewStatus: candidateReview.result.status,
+                  reviewAvailable: candidateReview.result.available,
+                  violationCount: candidateViolations.length,
+                },
+                requestId,
+              );
+              if (!candidateReview.result.available) break;
+            }
+          } else {
+            candidateNotAccepted = true;
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              'answer_correction_failed',
+              { reason: revision.reason ?? 'empty_response' },
+              requestId,
+            );
+            recordRequestStage('answer_re_review_started');
+            const reassessment = await measureRequestStage(
+              'answer_re_review_completed',
+              () => runAnswerReview(
+                providerForStage('answer_re_review'),
+                buildReviewMessages(
+                  edenRequest!,
+                  answerReviewPlan,
+                  currentAcceptedAnswer,
+                  evidence,
+                ),
+                evidence,
+                currentAcceptedAnswer,
+                {
+                  apiKey: config.openAiApiKey,
+                  model: config.openAiModel,
+                  baseUrl: config.openAiBaseUrl,
+                },
+                abort.signal,
+                requestId,
+              ),
+              { mode: edenRequest.mode, providerStage: 'answer_re_review' },
+            );
+            inputTokens = addUsage(inputTokens, reassessment.usage.inputTokens);
+            outputTokens = addUsage(outputTokens, reassessment.usage.outputTokens);
+            review = reassessment;
+            await emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              review.result.available
+                ? 'answer_review_completed'
+                : 'answer_review_unavailable',
+              {
+                status: review.result.status,
+                claimCount: review.result.claims.length,
+                reviewGapRetrieval: true,
+              },
+              requestId,
+            );
+          }
         }
       }
 
       const finalResearchEvidenceIntegrityViolations =
-        findResearchEvidenceIntegrityViolations(edenRequest!, answer);
+        findResearchEvidenceIntegrityViolations(
+          edenRequest!,
+          currentAcceptedAnswer,
+        );
       const finalResearchFormatViolations =
-        findResearchFormatViolations(edenRequest!, answer);
+        findResearchFormatViolations(edenRequest!, currentAcceptedAnswer);
       const finalStudyFormatViolations =
-        findStudyFormatViolations(edenRequest!, answer);
+        findStudyFormatViolations(edenRequest!, currentAcceptedAnswer);
       if (
         finalResearchEvidenceIntegrityViolations.length > 0 ||
         finalResearchFormatViolations.length > 0 ||
@@ -1346,25 +1504,32 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         };
       }
       if (finalResearchFormatViolations.length > 0) {
-        answer = removeResearchFormatHeadings(answer);
+        currentAcceptedAnswer = removeResearchFormatHeadings(
+          currentAcceptedAnswer,
+        );
       }
       if (finalStudyFormatViolations.length > 0) {
-        answer = removeStudyFormatHeadings(answer);
+        currentAcceptedAnswer = removeStudyFormatHeadings(
+          currentAcceptedAnswer,
+        );
       }
 
       const unmatchedSourceMarkers = findUnmatchedSourceMarkers(
-        answer,
+        currentAcceptedAnswer,
         sourceLookup.sources,
       );
       if (unmatchedSourceMarkers.length > 0) {
-        answer = removeUnmatchedSourceMarkers(answer, sourceLookup.sources);
+        currentAcceptedAnswer = removeUnmatchedSourceMarkers(
+          currentAcceptedAnswer,
+          sourceLookup.sources,
+        );
       }
-      answer = appendReviewDisclosure(
-        answer,
+      currentAcceptedAnswer = appendReviewDisclosure(
+        currentAcceptedAnswer,
         review.result,
         workflowPlan,
-        correctionFailed,
-        unknownMarkers.length > 0 || unmatchedSourceMarkers.length > 0,
+        candidateNotAccepted,
+        unmatchedSourceMarkers.length > 0,
       );
       const unreadableAttachmentCount = edenRequest.documents?.filter(
         (document) => document.status === 'unreadable',
@@ -1381,12 +1546,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ? `Only part of ${partialAttachmentCount} attached file${partialAttachmentCount === 1 ? ' was' : 's were'} processed; information from omitted content may be missing.`
             : '',
         ].filter(Boolean);
-        answer += `\n\n**Attachment note:** ${notices.join(' ')}`;
+        currentAcceptedAnswer += `\n\n**Attachment note:** ${notices.join(' ')}`;
       }
-      const sourceMarkerCheckStep = unknownMarkers.length > 0 ||
-          unmatchedSourceMarkers.length > 0
+      const sourceMarkerCheckStep = unmatchedSourceMarkers.length > 0
         ? 'source_markers_unmatched'
-        : /\[S\d+\]/.test(answer)
+        : /\[S\d+\]/.test(currentAcceptedAnswer)
           ? 'source_markers_matched'
           : 'source_markers_not_used';
       await emitResearch(
@@ -1397,7 +1561,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         sourceMarkerCheckStep,
         {
           suppliedSourceCount: sourceLookup.sources.length,
-          unmatchedMarkers: [...new Set([...unknownMarkers, ...unmatchedSourceMarkers])],
+          unmatchedMarkers: unmatchedSourceMarkers,
         },
         requestId,
       );
@@ -1618,7 +1782,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               claim.category === 'writing',
             ),
           relevantQuestionsRemain: remainingQuestions,
-          furtherResearchLikelyMaterial: likelyMaterialContinuation,
+          furtherResearchLikelyMaterial:
+            likelyMaterialContinuation || researchRevisionLimitReached,
           outstandingActions: investigation.actions,
           userClarificationRequired:
             authoritativeInterpretation.clarificationRequired,
@@ -1630,35 +1795,33 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             : {}),
         });
         investigationStatus = investigation.status;
-        investigationRevision = await persistInvestigation(
-          dependencies.persistence,
-          userId,
-          researchSessionId,
-          investigation,
-          investigationRevision,
-        );
         if (investigationStatus !== 'completed') {
-          answer += '\n\nThis is a preliminary answer; the investigation has not met its completion criteria.';
-        }
-        await emitResearch(
-          response,
-          dependencies.persistence,
-          userId,
-          researchSessionId,
-          'investigation_checkpoint_saved',
-          {
-            investigationId: investigation.id,
-            status: investigation.status,
-            stageCount: investigation.stages.length,
-            evidenceCount: investigation.evidence.length,
-            findingCount: investigation.findings.length,
-            unresolvedQuestionCount: investigation.unresolvedQuestions.length,
-            completionRationale: investigation.completionRationale,
-            revision: investigationRevision,
-          },
-          requestId,
-        );
-        if (investigationStatus !== 'completed') {
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+          currentAcceptedAnswer += '\n\nThis is a preliminary answer; the investigation has not met its completion criteria.';
+          await emitResearch(
+            response,
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            'investigation_checkpoint_saved',
+            {
+              investigationId: investigation.id,
+              status: investigation.status,
+              stageCount: investigation.stages.length,
+              evidenceCount: investigation.evidence.length,
+              findingCount: investigation.findings.length,
+              unresolvedQuestionCount: investigation.unresolvedQuestions.length,
+              completionRationale: investigation.completionRationale,
+              revision: investigationRevision,
+            },
+            requestId,
+          );
           await emitResearch(
             response,
             dependencies.persistence,
@@ -1675,8 +1838,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         }
       }
       if (edenRequest!.mode === 'ask') {
-        answer = removeAskFormatHeadings(answer);
-        if (answer.length === 0) {
+        currentAcceptedAnswer = removeAskFormatHeadings(currentAcceptedAnswer);
+        if (currentAcceptedAnswer.length === 0) {
           failureStage = 'provider_generation';
           throw new ProviderEmptyResponseError(
             config.openAiBaseUrl,
@@ -1685,17 +1848,16 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           );
         }
       }
+      const selectedFinalAnswer = currentAcceptedAnswer;
       failureStage = 'response_persistence';
       if (conversationId) writeEvent(response, { type: 'conversation', id: conversationId });
-      if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
-      tokenCount = 1;
-      writeEvent(response, { type: 'token', text: answer });
-      recordRequestStage('backend_final_answer_emitted', undefined, {
-        eventType: 'token',
-      });
 
       if (conversationId) {
-        const storedAnswer = attachSourceBundle(answer, sourceLookup, review.result);
+        const storedAnswer = attachSourceBundle(
+          selectedFinalAnswer,
+          sourceLookup,
+          review.result,
+        );
         if (edenRequest.replaceSequenceNumber !== undefined) {
           await dependencies.persistence.replaceMessageTurn(
             userId,
@@ -1729,6 +1891,70 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         }
       }
       await Promise.all(researchEventWrites);
+      if (investigationStatus === 'completed' && investigation) {
+        if (abort.signal.aborted) {
+          throw abort.signal.reason instanceof Error
+            ? abort.signal.reason
+            : new Error('Research finalization was cancelled');
+        }
+        investigationRevision = await dependencies.persistence.finalizeResearch(
+          userId,
+          researchSessionId,
+          investigation,
+          investigationItems(investigation),
+          investigationRevision,
+        );
+      }
+      // Usage events are telemetry, not part of answer or Research-state durability.
+      try {
+        await recordUsage(dependencies.persistence, {
+          userId,
+          requestId,
+          conversationId,
+          model: config.openAiModel,
+          provider: 'openai-compatible',
+          status: 'completed',
+          latencyMs: Date.now() - startedAt,
+          inputTokens,
+          outputTokens,
+        });
+      } catch (error) {
+        const details = error instanceof SupabasePersistenceError
+          ? persistenceErrorLogFields(error)
+          : { errorName: error instanceof Error ? error.name : 'UnknownError' };
+        console.error(JSON.stringify({
+          type: 'usage_persistence_failure',
+          requestId,
+          ...details,
+        }));
+      }
+      if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
+      tokenCount = 1;
+      console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs }));
+      writeEvent(response, { type: 'token', text: selectedFinalAnswer });
+      recordRequestStage('backend_final_answer_emitted', undefined, {
+        eventType: 'token',
+      });
+      if (investigationStatus === 'completed' && investigation) {
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'investigation_checkpoint_saved',
+          {
+            investigationId: investigation.id,
+            status: investigation.status,
+            stageCount: investigation.stages.length,
+            evidenceCount: investigation.evidence.length,
+            findingCount: investigation.findings.length,
+            unresolvedQuestionCount: investigation.unresolvedQuestions.length,
+            completionRationale: investigation.completionRationale,
+            revision: investigationRevision,
+          },
+          requestId,
+        );
+      }
       await emitResearch(
         response,
         dependencies.persistence,
@@ -1741,15 +1967,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         },
         requestId,
       );
-      if (investigationStatus === 'completed') {
-        await dependencies.persistence.completeResearch(
-          userId,
-          researchSessionId,
-          'completed',
-        );
-      }
-      await recordUsage(dependencies.persistence, { userId, requestId, conversationId, model: config.openAiModel, provider: 'openai-compatible', status: 'completed', latencyMs: Date.now() - startedAt, inputTokens, outputTokens });
-      console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs }));
       requestStatus.value = 'completed';
       writeEvent(response, { type: 'completed' });
       recordRequestStage('backend_completion_event_emitted', undefined, {
@@ -1888,12 +2105,7 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
           baseUrl: config.openAiBaseUrl,
           model: config.openAiModel,
           hasApiKey: config.openAiApiKey.trim().length > 0,
-          errorName: error.name,
-          operation: error.operation,
-          table: error.table,
-          status: error.status,
-          code: error.code,
-          errorMessage: error.errorMessage ?? error.message,
+          ...persistenceErrorLogFields(error),
         }
       : {
           requestId,
@@ -1916,6 +2128,29 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
     type: logType,
     ...details,
   }));
+}
+
+function persistenceErrorLogFields(error: SupabasePersistenceError): Record<string, string | number> {
+  return {
+    errorName: error.name,
+    operation: error.operation,
+    table: error.table,
+    ...(error.status ? { status: error.status } : {}),
+    ...(error.code ? { code: error.code } : {}),
+    errorMessage: redactPersistenceErrorMessage(error.errorMessage ?? error.message),
+  };
+}
+
+function redactPersistenceErrorMessage(message: string): string {
+  return message
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[redacted token]')
+    .replace(/\b(?:sk|pk|sb_secret|sb_publishable)[-_][A-Za-z0-9_-]{8,}\b/gi, '[redacted key]')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted email]')
+    .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '[redacted id]')
+    .replace(/\+?\d[\d ().-]{8,}\d/g, '[redacted number]')
+    .replace(/\bKey\s+(\([^)]*\)=)\([^)]*\)/gi, 'Key $1([redacted])')
+    .slice(0, 500);
 }
 
 function emitResearch(response: ServerResponse, persistence: GatewayPersistence, userId: string, sessionId: string | null, type: string, data: Record<string, unknown> = {}, requestId = 'unknown'): Promise<void> {
@@ -2116,7 +2351,17 @@ async function persistInvestigation(
   state: InvestigationState,
   expectedRevision: number,
 ): Promise<number> {
-  const items: InvestigationItem[] = [
+  return persistence.saveInvestigation(
+    userId,
+    sessionId,
+    state,
+    investigationItems(state),
+    expectedRevision,
+  );
+}
+
+function investigationItems(state: InvestigationState): InvestigationItem[] {
+  return [
     {
       type: 'interpretation',
       key: 'current',
@@ -2160,13 +2405,6 @@ async function persistInvestigation(
       payload: { ...item },
     })),
   ];
-  return persistence.saveInvestigation(
-    userId,
-    sessionId,
-    state,
-    items,
-    expectedRevision,
-  );
 }
 
 async function checkpointInvestigationInterruption(
@@ -2440,11 +2678,40 @@ function removeUnmatchedSourceMarkers(answer: string, sources: RetrievedSource[]
     sourceIds.has(sourceId) ? marker : '');
 }
 
+function findCandidateAcceptanceViolations(
+  request: EdenRequest,
+  candidateAnswer: string,
+  sources: RetrievedSource[],
+): string[] {
+  return [
+    ...findUnmatchedSourceMarkers(candidateAnswer, sources).map((marker) =>
+      `The candidate contains an unmatched source marker: ${marker}.`,
+    ),
+    ...findAskFormatViolations(request, candidateAnswer),
+    ...findResearchEvidenceIntegrityViolations(request, candidateAnswer),
+    ...findResearchFormatViolations(request, candidateAnswer),
+    ...findStudyFormatViolations(request, candidateAnswer),
+  ];
+}
+
+function canAcceptAnswerCandidate(
+  review: AnswerReview,
+  violations: string[],
+): boolean {
+  return review.available &&
+    review.deliverComplete &&
+    !review.retryJustified &&
+    review.status === 'pass' &&
+    !review.claims.some((claim) =>
+      claim.status === 'unsupported' || claim.status === 'contradicted') &&
+    violations.length === 0;
+}
+
 function appendReviewDisclosure(
   answer: string,
   review: AnswerReview,
   plan: WorkflowPlan,
-  correctionFailed: boolean,
+  candidateNotAccepted: boolean,
   unmatchedMarkersRemoved: boolean,
 ): string {
   const notes: string[] = [];
@@ -2459,8 +2726,8 @@ function appendReviewDisclosure(
   } else if (review.status === 'pass_with_limitations' && evidenceSensitive) {
     notes.push('Some material claims could not be independently verified against the supplied evidence.');
   }
-  if (correctionFailed) {
-    notes.push('A bounded correction could not be completed, so this is the best available response.');
+  if (candidateNotAccepted) {
+    notes.push('A proposed answer correction or revision could not be verified, so the previously accepted answer was retained.');
   }
   if (unmatchedMarkersRemoved) {
     notes.push('Unavailable source markers were removed because they did not match retrieved evidence.');
@@ -2515,8 +2782,20 @@ async function safeRecordFailure(
 ): Promise<void> {
   try {
     await persistence.recordUsage({ userId, requestId, conversationId, model, provider: 'openai-compatible', status: 'failed', latencyMs, inputTokens, outputTokens, errorMessage: 'Request failed' });
-  } catch {
-    // Failure telemetry must never leak provider or database details to the client.
+  } catch (usageError) {
+    const details = usageError instanceof SupabasePersistenceError
+      ? persistenceErrorLogFields(usageError)
+      : { errorName: usageError instanceof Error ? usageError.name : 'UnknownError' };
+    try {
+      console.error(JSON.stringify({
+        type: 'usage_persistence_failure',
+        phase: 'failed_request_telemetry',
+        requestId,
+        ...details,
+      }));
+    } catch {
+      // Diagnostic logging must not replace the original request failure.
+    }
   }
 }
 

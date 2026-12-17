@@ -111,15 +111,20 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
         if (previous == null || !identical(previous.messages, next.messages)) {
           _scrollConversationToBottom();
         }
-        if (next.isNetworkIssue && previous?.isNetworkIssue != true) {
+        if (next.errorMessage != null &&
+            previous?.errorMessage != next.errorMessage) {
           final messenger = ScaffoldMessenger.maybeOf(context);
           messenger
             ?..hideCurrentSnackBar()
             ..showSnackBar(
               SnackBar(
-                content: Text(next.errorMessage ??
-                    'Check your network connection and try again.'),
+                content: Text(next.errorMessage!),
                 behavior: SnackBarBehavior.floating,
+                duration: const Duration(seconds: 3),
+                action: SnackBarAction(
+                  label: 'Retry',
+                  onPressed: () => unawaited(_retry()),
+                ),
               ),
             );
         }
@@ -294,8 +299,6 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
                       _inputFocusNode.requestFocus();
                     }
                   })),
-          if (chat.errorMessage != null)
-            _ErrorBanner(message: chat.errorMessage!, onRetry: _retry),
           _Composer(
               controller: _inputController,
               focusNode: _inputFocusNode,
@@ -356,13 +359,12 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
   Future<void> _submit() async {
     final enteredPrompt = _inputController.text.trim();
     if (enteredPrompt.isEmpty) return;
+    _inputController.clear();
     await ref.read(edenAiChatProvider(_arguments).notifier).submit(
           enteredPrompt,
           diagramRequest: _isBibleDiagramRequest(enteredPrompt),
         );
     if (!mounted) return;
-    final result = ref.read(edenAiChatProvider(_arguments));
-    if (result.errorMessage == null) _inputController.clear();
     _inputFocusNode.requestFocus();
   }
 
@@ -1646,19 +1648,6 @@ class _IncognitoNotice extends StatelessWidget {
       padding: EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       child: Text(
           'Incognito: conversation and research records will not be persisted.'));
-}
-
-class _ErrorBanner extends StatelessWidget {
-  const _ErrorBanner({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) => MaterialBanner(
-      content: Text(message),
-      leading: const Icon(Icons.error_outline_rounded),
-      actions: [TextButton(onPressed: onRetry, child: const Text('Retry'))]);
 }
 
 String _composerHint(EdenAiMode mode) => switch (mode) {

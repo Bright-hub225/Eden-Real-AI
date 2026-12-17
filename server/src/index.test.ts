@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGatewayServer } from './index.js';
 import type { GatewayConfig } from './config.js';
-import type { GatewayPersistence } from './persistence.js';
+import {
+  InvestigationRevisionConflictError,
+  SupabasePersistenceError,
+  type GatewayPersistence,
+} from './persistence.js';
 import { parseOpenAiStream, type ProviderStreamEvent } from './provider.js';
 import { EDEN_MODE_CONTRACTS } from './request.js';
 import {
@@ -48,6 +52,7 @@ describe('Eden gateway mode streaming', () => {
   it('persists and completes a defensible conversation-scoped investigation', async () => {
     const savedStates: Array<{ status: string; stageCount: number }> = [];
     let completedSession: string | null = null;
+    let finalizedState: InvestigationState | undefined;
     const persistence: GatewayPersistence = {
       ...createPersistence(),
       startResearch: async () => 'session-1',
@@ -59,8 +64,10 @@ describe('Eden gateway mode streaming', () => {
         });
         return revision + 1;
       },
-      completeResearch: async (_userId, sessionId) => {
+      finalizeResearch: async (_userId, sessionId, state, _items, revision) => {
         completedSession = sessionId;
+        finalizedState = state;
+        return revision + 1;
       },
     };
     server = createGatewayServer(config, {
@@ -86,16 +93,29 @@ describe('Eden gateway mode streaming', () => {
     expect(response.status).toBe(200);
     expect(savedStates.length).toBeGreaterThan(1);
     expect(savedStates.every((checkpoint) => checkpoint.stageCount === 1)).toBe(true);
-    expect(savedStates.at(-1)?.status).toBe('completed');
+    expect(savedStates.every((checkpoint) => checkpoint.status !== 'completed')).toBe(true);
     expect(completedSession).toBe('session-1');
+    expect(finalizedState?.status).toBe('completed');
     expect(events).toContainEqual(expect.objectContaining({
       type: 'research_step',
       step: 'investigation_checkpoint_saved',
     }));
-    expect(events.find((event) =>
+    const tokenIndex = events.findIndex((event) => event.type === 'token');
+    const generationCompletedIndex = events.findIndex((event) =>
       event.type === 'research_step' &&
       event.step === 'generation_completed',
-    )?.investigationStatus).toBe('completed');
+    );
+    const completedCheckpointIndex = events.findIndex((event) =>
+      event.type === 'research_step' &&
+      event.step === 'investigation_checkpoint_saved' &&
+      (event.data as Record<string, unknown>).status === 'completed',
+    );
+    expect(events[generationCompletedIndex]?.data).toMatchObject({
+      investigationStatus: 'completed',
+    });
+    expect(tokenIndex).toBeGreaterThanOrEqual(0);
+    expect(completedCheckpointIndex).toBeGreaterThan(tokenIndex);
+    expect(generationCompletedIndex).toBeGreaterThan(tokenIndex);
   });
 
   it('resumes the saved investigation objective instead of the continuation prompt', async () => {
@@ -599,12 +619,27 @@ describe('Eden gateway mode streaming', () => {
 
   it('performs one bounded correction and re-review before streaming the answer', async () => {
     const calls: string[] = [];
+    const reviewedDrafts: string[] = [];
+    let storedAnswer = '';
+    let assistantSaveCount = 0;
     server = createGatewayServer(config, {
-      persistence: createPersistence(),
+      persistence: {
+        ...createPersistence(),
+        saveMessage: async (_userId, _conversationId, role, content) => {
+          if (role === 'assistant') {
+            assistantSaveCount += 1;
+            storedAnswer = content;
+          }
+          return 'message-1';
+        },
+      },
       authenticate: async () => ({ id: 'user-1', claims: {} }),
       provider: async (messages) => {
         if (isReviewCall(messages)) {
           calls.push('review');
+          reviewedDrafts.push(
+            (JSON.parse(messages[1]?.content ?? '{}') as { draft: string }).draft,
+          );
           return calls.filter((call) => call === 'review').length === 1
             ? providerEvents('review', JSON.stringify({
               claims: [],
@@ -621,6 +656,8 @@ describe('Eden gateway mode streaming', () => {
         }
         if (isCorrectionCall(messages)) {
           calls.push('correction');
+          expect((JSON.parse(messages[1]?.content ?? '{}') as { draft: string }).draft)
+            .toBe('An incomplete answer.');
           return providerEvents('correction', 'A corrected, balanced answer.');
         }
         calls.push('generation');
@@ -643,10 +680,1301 @@ describe('Eden gateway mode streaming', () => {
     expect(events.filter((event) => event.type === 'token')).toEqual([
       { type: 'token', text: 'A corrected, balanced answer.' },
     ]);
+    expect(reviewedDrafts).toEqual([
+      'An incomplete answer.',
+      'A corrected, balanced answer.',
+    ]);
+    expect(assistantSaveCount).toBe(1);
+    expect(persistedVisibleAnswer(storedAnswer))
+      .toBe('A corrected, balanced answer.');
     expect(reviewCompleteIndices).toHaveLength(2);
     expect(tokenIndex).toBeGreaterThan(reviewCompleteIndices[1]!);
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
+
+  it.each(['malformed', 'unavailable', 'incomplete', 'limited'] as const)(
+    'retains the original when candidate review is %s',
+    async (candidateReviewOutcome) => {
+      let reviewCount = 0;
+      server = createGatewayServer(config, {
+        persistence: createPersistence(),
+        authenticate: async () => ({ id: 'user-1', claims: {} }),
+        provider: async (messages) => {
+          if (isReviewCall(messages)) {
+            reviewCount += 1;
+            if (reviewCount === 1) return correctionNeededReviewEvents();
+            if (candidateReviewOutcome === 'incomplete') {
+              return incompleteReviewEvents();
+            }
+            if (candidateReviewOutcome === 'limited') {
+              return limitedReviewEvents();
+            }
+            if (candidateReviewOutcome === 'unavailable') {
+              throw new Error('candidate review unavailable');
+            }
+            return providerEvents('review', 'not valid review JSON');
+          }
+          if (isCorrectionCall(messages)) {
+            return providerEvents('correction', 'Unverified replacement answer.');
+          }
+          return providerEvents('answer', 'Original answer remains available.');
+        },
+      });
+
+      await listen(server);
+      const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'Explain the topic accurately.',
+        }),
+      });
+      const events = (await response.text()).trim().split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const tokenEvents = events.filter((event) => event.type === 'token');
+      const finalAnswer = tokenEvents.map((event) => event.text).join('');
+
+      expect(tokenEvents).toHaveLength(1);
+      expect(finalAnswer).toContain('Original answer remains available.');
+      expect(finalAnswer).not.toContain('Unverified replacement answer.');
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'research_step',
+        step: 'answer_correction_rejected',
+        data: expect.objectContaining({
+          reviewAvailable: !['malformed', 'unavailable'].includes(
+            candidateReviewOutcome,
+          ),
+        }),
+      }));
+      expect(events.at(-1)).toEqual({ type: 'completed' });
+    },
+  );
+
+  it.each(['empty', 'failure'] as const)(
+    'retains the original when the correction provider returns %s output',
+    async (correctionOutcome) => {
+      server = createGatewayServer(config, {
+        persistence: createPersistence(),
+        authenticate: async () => ({ id: 'user-1', claims: {} }),
+        provider: async (messages) => {
+          if (isReviewCall(messages)) return correctionNeededReviewEvents();
+          if (isCorrectionCall(messages)) {
+            if (correctionOutcome === 'failure') {
+              throw new Error('correction provider unavailable');
+            }
+            return emptyProviderEvents();
+          }
+          return providerEvents('answer', 'Original answer survives provider failure.');
+        },
+      });
+
+      await listen(server);
+      const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+        body: JSON.stringify({ mode: 'ask', question: 'Explain the topic accurately.' }),
+      });
+      const events = (await response.text()).trim().split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const finalAnswer = events.filter((event) => event.type === 'token')
+        .map((event) => event.text).join('');
+
+      expect(finalAnswer).toContain('Original answer survives provider failure.');
+      expect(finalAnswer).toContain('could not be verified');
+      expect(events.at(-1)).toEqual({ type: 'completed' });
+    },
+  );
+
+  it('does not accept a correction candidate when the request is cancelled during review', async () => {
+    let markCandidateReviewStarted: () => void = () => undefined;
+    let markCandidateReviewAborted: () => void = () => undefined;
+    const candidateReviewStarted = new Promise<void>((resolve) => {
+      markCandidateReviewStarted = () => resolve();
+    });
+    const candidateReviewAborted = new Promise<void>((resolve) => {
+      markCandidateReviewAborted = () => resolve();
+    });
+    let reviewCount = 0;
+    let assistantPersisted = false;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        saveMessage: async (_userId, _conversationId, role) => {
+          if (role === 'assistant') assistantPersisted = true;
+          return 'message-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages, _providerConfig, signal) => {
+        if (isReviewCall(messages)) {
+          reviewCount += 1;
+          if (reviewCount === 1) return correctionNeededReviewEvents();
+          markCandidateReviewStarted();
+          return (async function* () {
+            await new Promise<void>((_resolve, reject) => {
+              const rejectOnAbort = () => {
+                markCandidateReviewAborted();
+                reject(signal.reason instanceof Error
+                  ? signal.reason
+                  : new Error('Review aborted'));
+              };
+              if (signal.aborted) {
+                rejectOnAbort();
+              } else {
+                signal.addEventListener('abort', rejectOnAbort, { once: true });
+              }
+            });
+          })();
+        }
+        if (isCorrectionCall(messages)) {
+          return providerEvents('correction', 'Unverified answer candidate.');
+        }
+        return providerEvents('answer', 'Original answer before cancellation.');
+      },
+    });
+
+    await listen(server);
+    const controller = new AbortController();
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'Explain the topic accurately.',
+        }),
+        signal: controller.signal,
+      },
+    );
+    const reader = response.body?.getReader();
+    expect(reader).toBeDefined();
+    const readResponse = (async () => {
+      const decoder = new TextDecoder();
+      let body = '';
+      try {
+        while (true) {
+          const chunk = await reader!.read();
+          if (chunk.done) return body;
+          body += decoder.decode(chunk.value, { stream: true });
+        }
+      } catch {
+        return body;
+      }
+    })();
+    await candidateReviewStarted;
+    controller.abort();
+    const responseBody = await readResponse;
+    await candidateReviewAborted;
+
+    expect(responseBody).not.toContain('"type":"token"');
+    expect(responseBody).not.toContain('"type":"completed"');
+    expect(assistantPersisted).toBe(false);
+  });
+
+  it.each(['cancellation', 'timeout'] as const)(
+    'does not finalize Research after %s during an active revision',
+    async (interruption) => {
+      const clientFetch = globalThis.fetch.bind(globalThis);
+      const taskPlan = JSON.stringify({
+        taskCategory: 'historical_research',
+        objective: 'Investigate the historical question using primary evidence',
+        subject: 'Historical evidence',
+        deliverable: 'research_report',
+        audience: 'academic',
+        style: 'academic',
+        requiredEvidence: ['historical_sources'],
+        requiresCurrentInformation: false,
+        subQuestions: ['What does the primary evidence establish?'],
+        searchQueries: [],
+        complexity: 3,
+      });
+      const gapAction = JSON.stringify({
+        action: {
+          objective: 'Find relevant primary evidence',
+          question: 'What does the primary record establish?',
+          searchQuery: 'primary-source evidence gap',
+          entityOrPassage: 'the historical event',
+          requiredEvidenceCategory: 'primary source',
+          rationale: 'Resolve the identified evidence gap.',
+          relatedFindingIds: [],
+          expectedContribution: 'Add evidence for the research question.',
+        },
+      });
+      let markRevisionStarted: () => void = () => undefined;
+      let markRevisionAborted: () => void = () => undefined;
+      const revisionStarted = new Promise<void>((resolve) => {
+        markRevisionStarted = resolve;
+      });
+      const revisionAborted = new Promise<void>((resolve) => {
+        markRevisionAborted = resolve;
+      });
+      let reviewCount = 0;
+      let actionPlanningCount = 0;
+      let revisionCallCount = 0;
+      let assistantPersisted = false;
+      let finalizationCalls = 0;
+      const savedCheckpointStatuses: string[] = [];
+      let timeoutCallback: (() => void) | undefined;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let revisionPrompt = '';
+      vi.stubGlobal('fetch', async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        if (String(input).endsWith('/search')) {
+          return new Response(JSON.stringify({
+            results: [{
+              title: 'Primary record',
+              url: 'https://archive.example.org/primary-record',
+              content: 'The primary record provides evidence about the historical event.',
+            }],
+          }), { status: 200 });
+        }
+        return clientFetch(input, init);
+      });
+      server = createGatewayServer({
+        ...config,
+        tavilyApiKey: 'search-key',
+        tavilyBaseUrl: 'https://search.example.test',
+      }, {
+        persistence: {
+          ...createPersistence(),
+          startResearch: async () => 'research-session-1',
+          saveMessage: async (_userId, _conversationId, role) => {
+            if (role === 'assistant') assistantPersisted = true;
+            return 'assistant-message-1';
+          },
+          saveInvestigation: async (_userId, _sessionId, state, _items, revision) => {
+            savedCheckpointStatuses.push(state.status);
+            return revision + 1;
+          },
+          finalizeResearch: async () => {
+            finalizationCalls += 1;
+            return 1;
+          },
+        },
+        authenticate: async () => ({ id: 'user-1', claims: {} }),
+        ...(interruption === 'timeout'
+          ? {
+            scheduleWorkflowTimeout: (callback: () => void, delayMs: number) => {
+              expect(delayMs).toBe(300_000);
+              timeoutCallback = callback;
+              const handle = setTimeout(() => undefined, 60_000);
+              timeoutHandle = handle;
+              return handle;
+            },
+          }
+          : {}),
+        provider: async (messages, _providerConfig, signal) => {
+          const prompt = messages[0]?.content ?? '';
+          if (isReviewCall(messages)) {
+            reviewCount += 1;
+            return incompleteReviewEvents();
+          }
+          if (isCorrectionCall(messages)) {
+            revisionCallCount += 1;
+            revisionPrompt = messages[1]?.content ?? '';
+            markRevisionStarted();
+            return (async function* () {
+              await new Promise<void>((_resolve, reject) => {
+                const rejectOnAbort = () => {
+                  markRevisionAborted();
+                  reject(signal.reason instanceof Error
+                    ? signal.reason
+                    : new Error('Research revision aborted'));
+                };
+                if (signal.aborted) {
+                  rejectOnAbort();
+                } else {
+                  signal.addEventListener('abort', rejectOnAbort, { once: true });
+                }
+              });
+            })();
+          }
+          if (prompt.includes('Classify the request and make a concise execution plan')) {
+            return providerEvents('planning', taskPlan);
+          }
+          if (prompt.includes('Identify the single best next material')) {
+            actionPlanningCount += 1;
+            return actionPlanningCount === 1
+              ? providerEvents('action-plan', '{"action":null}')
+              : providerEvents('action-plan', gapAction);
+          }
+          return providerEvents('answer', 'Original accepted Research answer.');
+        },
+      });
+
+      await listen(server);
+      const controller = new AbortController();
+      const response = await fetch(
+        `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer test-token',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            mode: 'research',
+            question: 'Investigate the historical evidence for this event.',
+          }),
+          ...(interruption === 'cancellation' ? { signal: controller.signal } : {}),
+        },
+      );
+      const reader = response.body?.getReader();
+      expect(reader).toBeDefined();
+      const readResponse = (async () => {
+        const decoder = new TextDecoder();
+        let body = '';
+        try {
+          while (true) {
+            const chunk = await reader!.read();
+            if (chunk.done) return body;
+            body += decoder.decode(chunk.value, { stream: true });
+          }
+        } catch {
+          return body;
+        }
+      })();
+      await revisionStarted;
+      if (interruption === 'cancellation') {
+        controller.abort();
+      } else {
+        expect(timeoutCallback).toEqual(expect.any(Function));
+        timeoutCallback!();
+      }
+      const responseBody = await readResponse;
+      await revisionAborted;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+
+      expect(revisionCallCount).toBe(1);
+      expect(reviewCount).toBe(1);
+      expect(actionPlanningCount).toBe(2);
+      expect(revisionPrompt).toContain('Original accepted Research answer.');
+      expect(assistantPersisted).toBe(false);
+      expect(finalizationCalls).toBe(0);
+      expect(savedCheckpointStatuses).not.toContain('completed');
+      expect(responseBody).not.toContain('"type":"token"');
+      expect(responseBody).not.toContain('"type":"completed"');
+      expect(responseBody).not.toContain('"step":"generation_completed"');
+      if (interruption === 'timeout') {
+        expect(responseBody).toContain('"type":"error"');
+      }
+    },
+  );
+
+  it('does not emit a successful answer when backend persistence fails', async () => {
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        saveMessage: async (_userId, _conversationId, role) => {
+          if (role === 'assistant') throw new Error('simulated assistant persistence failure');
+          return 'message-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', 'Persist only after successful finalization.'),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'ask', question: 'Answer directly.' }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(events.some((event) => event.type === 'token')).toBe(false);
+    expect(events.some((event) => event.type === 'completed')).toBe(false);
+    expect(events.some((event) =>
+      event.type === 'research_step' && event.step === 'generation_completed',
+    )).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      stage: 'response_persistence',
+    });
+  });
+
+  it.each(['unsupported', 'contradicted'] as const)(
+    'rejects a correction candidate with a %s claim and preserves persistence parity',
+    async (claimStatus) => {
+      const contextText = 'The supplied passage establishes the relevant context.';
+      const candidateAnswer = `Rejected ${claimStatus} correction candidate.`;
+      let reviewCount = 0;
+      let storedAnswer = '';
+      server = createGatewayServer(config, {
+        persistence: {
+          ...createPersistence(),
+          saveMessage: async (_userId, _conversationId, role, content) => {
+            if (role === 'assistant') storedAnswer = content;
+            return 'message-1';
+          },
+        },
+        authenticate: async () => ({ id: 'user-1', claims: {} }),
+        provider: async (messages) => {
+          if (isReviewCall(messages)) {
+            reviewCount += 1;
+            return reviewCount === 1
+              ? correctionNeededReviewEvents()
+              : claimReviewEvents(claimStatus, 'C1', contextText);
+          }
+          if (isCorrectionCall(messages)) {
+            return providerEvents('correction', candidateAnswer);
+          }
+          return providerEvents('answer', 'Original answer remains selected.');
+        },
+      });
+
+      await listen(server);
+      const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'Explain the supplied context accurately.',
+          context: [{
+            sourceType: 'document',
+            label: 'Supplied passage',
+            content: contextText,
+          }],
+        }),
+      });
+      const events = (await response.text()).trim().split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const tokenEvents = events.filter((event) => event.type === 'token');
+      const finalAnswer = tokenEvents.map((event) => event.text).join('');
+
+      expect(tokenEvents).toHaveLength(1);
+      expect(finalAnswer).toContain('Original answer remains selected.');
+      expect(finalAnswer).not.toContain(candidateAnswer);
+      expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
+      expect(storedAnswer).not.toContain(candidateAnswer);
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'research_step',
+        step: 'answer_correction_rejected',
+        data: expect.objectContaining({ candidateAccepted: false }),
+      }));
+      expect(events.at(-1)).toEqual({ type: 'completed' });
+    },
+  );
+
+  it('rejects a correction candidate that introduces an unmatched source marker', async () => {
+    const clientFetch = globalThis.fetch.bind(globalThis);
+    let reviewCount = 0;
+    let storedAnswer = '';
+    let assistantSaveCount = 0;
+    vi.stubGlobal('fetch', async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      if (String(input).endsWith('/search')) {
+        return new Response(JSON.stringify({
+          results: [{
+            title: 'Historical source',
+            url: 'https://archive.example.org/known-source',
+            content: 'The historical source provides relevant evidence.',
+          }],
+        }), { status: 200 });
+      }
+      return clientFetch(input, init);
+    });
+    server = createGatewayServer({
+      ...config,
+      tavilyApiKey: 'search-key',
+      tavilyBaseUrl: 'https://search.example.test',
+    }, {
+      persistence: {
+        ...createPersistence(),
+        saveMessage: async (_userId, _conversationId, role, content) => {
+          if (role === 'assistant') {
+            assistantSaveCount += 1;
+            storedAnswer = content;
+          }
+          return 'message-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        const prompt = messages[0]?.content ?? '';
+        if (isReviewCall(messages)) {
+          reviewCount += 1;
+          return reviewCount === 1
+            ? correctionNeededReviewEvents()
+            : successfulReviewEvents();
+        }
+        if (isCorrectionCall(messages)) {
+          return providerEvents('correction', 'Rejected candidate cites [S99].');
+        }
+        if (prompt.includes('Identify the single best next material')) {
+          return providerEvents('action-plan', '{"action":null}');
+        }
+        return providerEvents('answer', 'Original answer remains valid without source markers.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'According to historical sources, what does the evidence show?',
+      }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const tokenEvents = events.filter((event) => event.type === 'token');
+    const finalAnswer = tokenEvents.map((event) => event.text).join('');
+
+    expect(assistantSaveCount).toBe(1);
+    expect(tokenEvents).toHaveLength(1);
+    expect(finalAnswer).toContain('Original answer remains valid without source markers.');
+    expect(finalAnswer).not.toContain('Rejected candidate');
+    expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
+    expect(storedAnswer).not.toContain('Rejected candidate');
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'answer_correction_rejected',
+      data: expect.objectContaining({
+        candidateAccepted: false,
+        violationCount: expect.any(Number),
+      }),
+    }));
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('does not emit success after citation persistence fails following the assistant save', async () => {
+    let storedAnswer = '';
+    let assistantSaveCount = 0;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        saveMessage: async (_userId, _conversationId, role, content) => {
+          if (role === 'assistant') {
+            assistantSaveCount += 1;
+            storedAnswer = content;
+          }
+          return 'message-1';
+        },
+        saveCitation: async () => {
+          throw new Error('simulated citation persistence failure');
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? supportedContextReviewEvents()
+        : providerEvents('answer', 'Answer supported by the supplied passage.'),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Summarize the supplied passage.',
+        context: [{
+          sourceType: 'scripture',
+          label: 'John 3:16',
+          content: 'For God so loved the world, that he gave his only begotten Son.',
+        }],
+      }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(assistantSaveCount).toBe(1);
+    expect(persistedVisibleAnswer(storedAnswer))
+      .toBe('Answer supported by the supplied passage.');
+    expect(events.some((event) => event.type === 'token')).toBe(false);
+    expect(events.some((event) => event.type === 'completed')).toBe(false);
+    expect(events.some((event) =>
+      event.type === 'research_step' && event.step === 'generation_completed',
+    )).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      stage: 'response_persistence',
+    });
+  });
+
+  it('does not emit completion before atomic finalization succeeds', async () => {
+    let assistantSaved = false;
+    let finalizationCalls = 0;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => 'research-session-1',
+        saveMessage: async (_userId, _conversationId, role) => {
+          if (role === 'assistant') assistantSaved = true;
+          return 'message-1';
+        },
+        finalizeResearch: async () => {
+          finalizationCalls += 1;
+          throw new Error('simulated Research completion persistence failure');
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents(
+          'answer',
+          'The sky appears blue because shorter blue wavelengths scatter more strongly.',
+        ),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'ask', question: 'Why does the sky appear blue?' }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(assistantSaved).toBe(true);
+    expect(finalizationCalls).toBe(1);
+    expect(events.some((event) => event.type === 'token')).toBe(false);
+    expect(events.some((event) => event.type === 'completed')).toBe(false);
+    expect(events.some((event) =>
+      event.type === 'research_step' && event.step === 'generation_completed',
+    )).toBe(false);
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      stage: 'response_persistence',
+    });
+  });
+
+  it('finalizes the accepted Research answer after assistant and citation persistence', async () => {
+    const contextText = 'The supplied passage establishes a limited historical detail.';
+    const acceptedAnswer = 'The passage establishes this limited historical detail.';
+    const persistenceOrder: string[] = [];
+    let storedAnswer = '';
+    let finalizedState: InvestigationState | undefined;
+    let finalizedItems: Array<{ type: string }> = [];
+    let finalizedExpectedRevision: number | undefined;
+    let persistedSessionStatus = 'active';
+    const persistence: GatewayPersistence = {
+      ...createPersistence(),
+      startResearch: async () => 'research-session-1',
+      saveMessage: async (_userId, _conversationId, role, content) => {
+        if (role === 'assistant') {
+          persistenceOrder.push('assistant');
+          storedAnswer = content;
+        }
+        return 'assistant-message-1';
+      },
+      saveCitation: async () => {
+        persistenceOrder.push('citation');
+      },
+      finalizeResearch: async (_userId, _sessionId, state, items, revision) => {
+        persistenceOrder.push('finalize');
+        finalizedState = state;
+        finalizedItems = items;
+        finalizedExpectedRevision = revision;
+        persistedSessionStatus = 'completed';
+        return revision + 1;
+      },
+    };
+    server = createGatewayServer(config, {
+      persistence,
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) =>
+        completedResearchProvider(messages, contextText, acceptedAnswer),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'research',
+        question: 'What does the supplied passage establish?',
+        context: [{
+          sourceType: 'document',
+          label: 'Supplied historical passage',
+          content: contextText,
+        }],
+      }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const tokenEvents = events.filter((event) => event.type === 'token');
+    const tokenIndex = events.findIndex((event) => event.type === 'token');
+    const completedCheckpointIndex = events.findIndex((event) =>
+      event.type === 'research_step' &&
+      event.step === 'investigation_checkpoint_saved' &&
+      (event.data as Record<string, unknown>).status === 'completed',
+    );
+    const generationCompletedIndex = events.findIndex((event) =>
+      event.type === 'research_step' && event.step === 'generation_completed',
+    );
+    const completedIndex = events.findIndex((event) => event.type === 'completed');
+
+    expect(response.status).toBe(200);
+    expect(persistenceOrder).toEqual(['assistant', 'citation', 'finalize']);
+    expect(finalizedState).toMatchObject({
+      id: 'research-session-1',
+      status: 'completed',
+    });
+    expect(finalizedItems).toContainEqual(expect.objectContaining({
+      type: 'interpretation',
+      key: 'current',
+      payload: expect.objectContaining({ status: 'completed' }),
+    }));
+    expect(finalizedExpectedRevision).toEqual(expect.any(Number));
+    expect(persistedSessionStatus).toBe('completed');
+    expect(tokenEvents).toEqual([{ type: 'token', text: acceptedAnswer }]);
+    expect(persistedVisibleAnswer(storedAnswer)).toBe(acceptedAnswer);
+    expect(tokenIndex).toBeGreaterThanOrEqual(0);
+    expect(completedCheckpointIndex).toBeGreaterThan(tokenIndex);
+    expect(generationCompletedIndex).toBeGreaterThan(tokenIndex);
+    expect(completedIndex).toBeGreaterThan(generationCompletedIndex);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it.each(['assistant', 'citation', 'rpc', 'stale-revision'] as const)(
+    'does not report Research completion when %s persistence fails',
+    async (failurePoint) => {
+      let storedAnswer = '';
+      let assistantSaveAttempts = 0;
+      let citationSaveAttempts = 0;
+      let finalizationCalls = 0;
+      let persistedSessionStatus = 'active';
+      const savedCheckpointStatuses: string[] = [];
+      const persistence: GatewayPersistence = {
+        ...createPersistence(),
+        startResearch: async () => 'research-session-1',
+        saveMessage: async (_userId, _conversationId, role, content) => {
+          if (role === 'assistant') {
+            assistantSaveAttempts += 1;
+            if (failurePoint === 'assistant') {
+              throw new Error('simulated assistant persistence failure');
+            }
+            storedAnswer = content;
+          }
+          return 'assistant-message-1';
+        },
+        saveCitation: async () => {
+          citationSaveAttempts += 1;
+          if (failurePoint === 'citation') {
+            throw new Error('simulated citation persistence failure');
+          }
+        },
+        saveInvestigation: async (_userId, _sessionId, state, _items, revision) => {
+          savedCheckpointStatuses.push(state.status);
+          return revision + 1;
+        },
+        finalizeResearch: async () => {
+          finalizationCalls += 1;
+          if (failurePoint === 'stale-revision') {
+            throw new InvestigationRevisionConflictError();
+          }
+          if (failurePoint === 'rpc') {
+            throw new Error('simulated atomic Research finalization failure');
+          }
+          persistedSessionStatus = 'completed';
+          return 1;
+        },
+      };
+      server = createGatewayServer(config, {
+        persistence,
+        authenticate: async () => ({ id: 'user-1', claims: {} }),
+        provider: async (messages) =>
+          completedResearchProvider(
+            messages,
+            'The supplied passage establishes a limited historical detail.',
+            'The passage establishes this limited historical detail.',
+          ),
+      });
+
+      await listen(server);
+      const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'research',
+          question: 'What does the supplied passage establish?',
+          context: [{
+            sourceType: 'document',
+            label: 'Supplied historical passage',
+            content: 'The supplied passage establishes a limited historical detail.',
+          }],
+        }),
+      });
+      const events = (await response.text()).trim().split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const completedCheckpointEvents = events.filter((event) =>
+        event.type === 'research_step' &&
+        event.step === 'investigation_checkpoint_saved' &&
+        (event.data as Record<string, unknown>).status === 'completed',
+      );
+
+      expect(response.status).toBe(200);
+      expect(assistantSaveAttempts).toBe(1);
+      expect(citationSaveAttempts).toBe(failurePoint === 'assistant' ? 0 : 1);
+      expect(finalizationCalls).toBe(
+        failurePoint === 'assistant' || failurePoint === 'citation' ? 0 : 1,
+      );
+      expect(persistedSessionStatus).toBe('active');
+      expect(savedCheckpointStatuses).not.toContain('completed');
+      expect(completedCheckpointEvents).toHaveLength(0);
+      expect(events.some((event) => event.type === 'token')).toBe(false);
+      expect(events.some((event) => event.type === 'completed')).toBe(false);
+      expect(events.some((event) =>
+        event.type === 'research_step' && event.step === 'generation_completed',
+      )).toBe(false);
+      if (failurePoint === 'citation' || failurePoint === 'rpc' || failurePoint === 'stale-revision') {
+        expect(persistedVisibleAnswer(storedAnswer)).toBe(
+          'The passage establishes this limited historical detail.',
+        );
+      }
+      expect(events.at(-1)).toMatchObject({
+        type: 'error',
+        stage: 'response_persistence',
+      });
+    },
+  );
+
+  it('treats usage recording as best-effort telemetry after required persistence', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let assistantSaved = false;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        saveMessage: async (_userId, _conversationId, role) => {
+          if (role === 'assistant') assistantSaved = true;
+          return 'message-1';
+        },
+        recordUsage: async () => {
+          throw new SupabasePersistenceError(
+            'PGRST204: Could not find the incognito column for person@example.com, +1 415 555 0132 (123e4567-e89b-12d3-a456-426614174000)',
+            {
+              operation: 'insert',
+              table: 'ai_usage_events',
+              code: 'PGRST204',
+              status: 400,
+            },
+          );
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', 'Answer remains deliverable.'),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'ask', question: 'Answer directly.' }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const tokenIndex = events.findIndex((event) => event.type === 'token');
+    const generationCompletedIndex = events.findIndex((event) =>
+      event.type === 'research_step' && event.step === 'generation_completed',
+    );
+
+    expect(assistantSaved).toBe(true);
+    expect(events[tokenIndex]).toEqual({ type: 'token', text: 'Answer remains deliverable.' });
+    expect(generationCompletedIndex).toBeGreaterThan(tokenIndex);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+    const diagnostic = error.mock.calls
+      .map(([message]) => String(message))
+      .map((message) => {
+        try {
+          return JSON.parse(message) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .find((entry) => entry?.type === 'usage_persistence_failure');
+
+    expect(diagnostic).toMatchObject({
+      type: 'usage_persistence_failure',
+      operation: 'insert',
+      table: 'ai_usage_events',
+      code: 'PGRST204',
+      status: 400,
+      errorMessage: 'PGRST204: Could not find the incognito column for [redacted email], [redacted number] ([redacted id])',
+    });
+    expect(JSON.stringify(diagnostic)).not.toContain('person@example.com');
+    expect(JSON.stringify(diagnostic)).not.toContain('+1 415 555 0132');
+    expect(JSON.stringify(diagnostic)).not.toContain('123e4567-e89b-12d3-a456-426614174000');
+  });
+
+  it('logs safe diagnostics when failed-request usage telemetry also fails', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    let providerInvoked = false;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        resolveConversation: async () => {
+          throw new Error('conversation setup failed');
+        },
+        recordUsage: async () => {
+          throw new Error('sensitive usage telemetry details');
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async () => {
+        providerInvoked = true;
+        return providerEvents('answer', 'Should not be generated.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'ask', question: 'Answer directly.' }),
+    });
+    const body = await response.text();
+    const diagnostic = error.mock.calls
+      .map(([message]) => String(message))
+      .map((message) => {
+        try {
+          return JSON.parse(message) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .find((entry) => entry?.phase === 'failed_request_telemetry');
+
+    expect(providerInvoked).toBe(false);
+    expect(body).not.toContain('sensitive usage telemetry details');
+    expect(diagnostic).toMatchObject({
+      type: 'usage_persistence_failure',
+      phase: 'failed_request_telemetry',
+      errorName: 'Error',
+      requestId: expect.any(String),
+    });
+    expect(diagnostic).not.toHaveProperty('errorMessage');
+  });
+
+  it('stops Research revisions at the configured maximum and preserves the accepted answer', async () => {
+    const clientFetch = globalThis.fetch.bind(globalThis);
+    const requestedQueries: string[] = [];
+    const taskPlan = JSON.stringify({
+      taskCategory: 'historical_research',
+      objective: 'Investigate the historical question using primary evidence',
+      subject: 'Historical evidence',
+      deliverable: 'research_report',
+      audience: 'academic',
+      style: 'academic',
+      requiredEvidence: ['historical_sources'],
+      requiresCurrentInformation: false,
+      subQuestions: ['What does the primary evidence establish?'],
+      searchQueries: [],
+      complexity: 3,
+    });
+    let reviewCount = 0;
+    let actionPlanningCount = 0;
+    let revisionCallCount = 0;
+    let storedAnswer = '';
+    const originalAnswer = 'The original Research answer remains accepted.';
+    vi.stubGlobal('fetch', async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      if (String(input).endsWith('/search')) {
+        const query = (JSON.parse(String(init?.body)) as { query: string }).query;
+        requestedQueries.push(query);
+        const gapNumber = query.match(/primary-source evidence gap (\d+)/)?.[1];
+        return new Response(JSON.stringify({
+          results: gapNumber
+            ? [{
+              title: `Primary record ${gapNumber}`,
+              url: `https://archive.example.org/primary-record-${gapNumber}`,
+              content: `Primary record ${gapNumber} provides distinct historical evidence.`,
+            }]
+            : [],
+        }), { status: 200 });
+      }
+      return clientFetch(input, init);
+    });
+    server = createGatewayServer({
+      ...config,
+      tavilyApiKey: 'search-key',
+      tavilyBaseUrl: 'https://search.example.test',
+    }, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => 'research-session-1',
+        saveMessage: async (_userId, _conversationId, role, content) => {
+          if (role === 'assistant') storedAnswer = content;
+          return 'message-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        const prompt = messages[0]?.content ?? '';
+        if (isReviewCall(messages)) {
+          reviewCount += 1;
+          return incompleteReviewEvents();
+        }
+        if (isCorrectionCall(messages)) {
+          revisionCallCount += 1;
+          return providerEvents(
+            'revision',
+            `Unaccepted Research candidate ${revisionCallCount}.`,
+          );
+        }
+        if (prompt.includes('Classify the request and make a concise execution plan')) {
+          return providerEvents('planning', taskPlan);
+        }
+        if (prompt.includes('Identify the single best next material')) {
+          actionPlanningCount += 1;
+          if (actionPlanningCount === 1) {
+            return providerEvents('action-plan', '{"action":null}');
+          }
+          const gapNumber = actionPlanningCount - 1;
+          return providerEvents('action-plan', JSON.stringify({
+            action: {
+              objective: `Find distinct primary evidence ${gapNumber}`,
+              question: `What does primary record ${gapNumber} establish?`,
+              searchQuery: `primary-source evidence gap ${gapNumber}`,
+              entityOrPassage: `historical record ${gapNumber}`,
+              requiredEvidenceCategory: 'primary source',
+              rationale: `Resolve evidence gap ${gapNumber}.`,
+              relatedFindingIds: [],
+              expectedContribution: `Add distinct evidence ${gapNumber}.`,
+            },
+          }));
+        }
+        return providerEvents('answer', originalAnswer);
+      },
+    });
+
+    await listen(server);
+    const response = await clientFetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'research',
+          question: 'Investigate the historical evidence for this event.',
+        }),
+      },
+    );
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const tokenEvents = events.filter((event) => event.type === 'token');
+    const finalAnswer = tokenEvents.map((event) => event.text).join('');
+
+    expect(revisionCallCount).toBe(3);
+    expect(reviewCount).toBe(4);
+    expect(actionPlanningCount).toBe(5);
+    expect(requestedQueries.filter((query) =>
+      query.includes('primary-source evidence gap'))).toHaveLength(4);
+    expect(finalAnswer).toContain(originalAnswer);
+    expect(finalAnswer).not.toContain('Unaccepted Research candidate');
+    expect(finalAnswer).toContain('This is a preliminary answer');
+    expect(tokenEvents).toHaveLength(1);
+    expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it.each([
+    'pass',
+    'unsupported',
+    'contradicted',
+    'failed',
+    'unavailable',
+    'invalid-marker',
+  ] as const)(
+    'uses the candidate gate and persists the accepted Research answer (%s)',
+    async (candidateReviewOutcome) => {
+      const clientFetch = globalThis.fetch.bind(globalThis);
+      const requestedQueries: string[] = [];
+      const revisionPrompts: string[] = [];
+      const researchConfig: GatewayConfig = {
+        ...config,
+        tavilyApiKey: 'search-key',
+        tavilyBaseUrl: 'https://search.example.test',
+      };
+      const taskPlan = JSON.stringify({
+        taskCategory: 'historical_research',
+        objective: 'Investigate the historical question using supplied evidence',
+        subject: 'Historical evidence',
+        deliverable: 'research_report',
+        audience: 'academic',
+        style: 'academic',
+        requiredEvidence: ['historical_sources'],
+        requiresCurrentInformation: false,
+        subQuestions: ['What does the primary evidence establish?'],
+        searchQueries: [],
+        complexity: 3,
+      });
+      const gapAction = JSON.stringify({
+        action: {
+          objective: 'Find relevant primary evidence',
+          question: 'What does the primary record establish?',
+          searchQuery: 'primary-source evidence gap',
+          entityOrPassage: 'the historical event',
+          requiredEvidenceCategory: 'primary source',
+          rationale: 'The current evidence does not establish this material point.',
+          relatedFindingIds: [],
+          expectedContribution: 'Resolve the identified evidence gap.',
+        },
+      });
+      let reviewCount = 0;
+      let actionPlanningCount = 0;
+      let storedAnswer = '';
+      let assistantSaveCount = 0;
+      let revisionCallCount = 0;
+      const originalAnswer =
+        'The original research answer before the evidence-gap revision.';
+      const candidateAnswer = candidateReviewOutcome === 'invalid-marker'
+        ? 'A revised answer cites an unmatched source [S99].'
+        : 'A revised answer incorporating the retrieved primary evidence.';
+      const primaryEvidence =
+        'The primary record provides evidence about the historical event.';
+      vi.stubGlobal('fetch', async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ) => {
+        const requestUrl = String(input);
+        if (requestUrl.endsWith('/search')) {
+          const query = (JSON.parse(String(init?.body)) as { query: string }).query;
+          requestedQueries.push(query);
+          return new Response(JSON.stringify({
+            results: query.includes('primary-source evidence gap')
+              ? [{
+                title: 'Primary record',
+                url: 'https://archive.example.org/primary-record',
+                content: 'The primary record provides evidence about the historical event.',
+              }]
+              : [],
+          }), { status: 200 });
+        }
+        return clientFetch(input, init);
+      });
+      server = createGatewayServer(researchConfig, {
+        persistence: {
+          ...createPersistence(),
+          startResearch: async () => 'research-session-1',
+          saveMessage: async (_userId, _conversationId, role, content) => {
+            if (role === 'assistant') {
+              assistantSaveCount += 1;
+              storedAnswer = content;
+            }
+            return 'message-1';
+          },
+        },
+        authenticate: async () => ({ id: 'user-1', claims: {} }),
+        provider: async (messages) => {
+          const prompt = messages[0]?.content ?? '';
+          if (isReviewCall(messages)) {
+            reviewCount += 1;
+            if (reviewCount === 1) return incompleteReviewEvents();
+            switch (candidateReviewOutcome) {
+              case 'pass':
+              case 'invalid-marker':
+                return successfulReviewEvents();
+              case 'unsupported':
+                return claimReviewEvents('unsupported', 'S1', primaryEvidence);
+              case 'contradicted':
+                return claimReviewEvents('contradicted', 'S1', primaryEvidence);
+              case 'failed':
+                return incompleteReviewEvents();
+              case 'unavailable':
+                return providerEvents('review', 'malformed candidate review');
+            }
+          }
+          if (isCorrectionCall(messages)) {
+            revisionCallCount += 1;
+            revisionPrompts.push(messages[1]?.content ?? '');
+            return providerEvents('revision', candidateAnswer);
+          }
+          if (prompt.includes('Classify the request and make a concise execution plan')) {
+            return providerEvents('planning', taskPlan);
+          }
+          if (prompt.includes('Identify the single best next material')) {
+            actionPlanningCount += 1;
+            return actionPlanningCount === 1
+              ? providerEvents('action-plan', '{"action":null}')
+              : providerEvents('action-plan', gapAction);
+          }
+          return providerEvents(
+            'answer',
+            originalAnswer,
+          );
+        },
+      });
+
+      await listen(server);
+      const response = await clientFetch(
+        `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer test-token',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            mode: 'research',
+            question: 'Investigate the historical evidence for this event.',
+          }),
+        },
+      );
+      const events = (await response.text()).trim().split('\n')
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const finalAnswer = events.filter((event) => event.type === 'token')
+        .map((event) => event.text).join('');
+
+      expect(response.status).toBe(200);
+      expect(requestedQueries.some((query) =>
+        query.includes('primary-source evidence gap'))).toBe(true);
+      expect(events).toContainEqual(expect.objectContaining({
+        type: 'research_step',
+        step: 'review_gap_retrieval_completed',
+      }));
+      expect(revisionCallCount).toBe(1);
+      expect(reviewCount).toBe(2);
+      expect(revisionPrompts[0]).toContain(primaryEvidence);
+      expect(actionPlanningCount).toBe(
+        candidateReviewOutcome === 'pass' ||
+            candidateReviewOutcome === 'unavailable'
+          ? 2
+          : 3,
+      );
+      const candidateAccepted = candidateReviewOutcome === 'pass';
+      expect(finalAnswer).toContain(
+        candidateAccepted ? candidateAnswer : originalAnswer,
+      );
+      expect(finalAnswer).not.toContain(
+        candidateAccepted ? originalAnswer : candidateAnswer,
+      );
+      expect(assistantSaveCount).toBe(1);
+      expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
+      expect(storedAnswer).not.toContain(candidateAccepted ? originalAnswer : candidateAnswer);
+      if (!candidateAccepted) {
+        expect(events).toContainEqual(expect.objectContaining({
+          type: 'research_step',
+          step: 'answer_revision_rejected',
+          data: expect.objectContaining({
+            reviewAvailable: candidateReviewOutcome !== 'unavailable',
+          }),
+        }));
+      }
+      expect(events.filter((event) => event.type === 'token')).toHaveLength(1);
+      expect(events.at(-1)).toEqual({ type: 'completed' });
+    },
+  );
 
   it('corrects an Ask answer that breaks an explicit one-sentence limit even when review passes', async () => {
     const calls: string[] = [];
@@ -1340,7 +2668,8 @@ function createPersistence(): GatewayPersistence {
     saveCitation: async () => undefined,
     startResearch: async () => null,
     recordResearchEvent: async () => undefined,
-    completeResearch: async () => undefined,
+    finalizeResearch: async (_userId, _sessionId, _state, _items, revision) =>
+      revision + 1,
     loadInvestigation: async () => null,
     saveInvestigation: async (_userId, _sessionId, _state, _items, revision) =>
       revision + 1,
@@ -1374,6 +2703,147 @@ function successfulReviewEvents(): AsyncIterable<ProviderStreamEvent> {
   }));
 }
 
+function completedResearchProvider(
+  messages: Array<{ role: string; content: string }>,
+  quote: string,
+  answer: string,
+): AsyncIterable<ProviderStreamEvent> {
+  const prompt = messages[0]?.content ?? '';
+  if (isReviewCall(messages)) return completedResearchReviewEvents(quote);
+  if (prompt.includes('Classify the request and make a concise execution plan')) {
+    return providerEvents('planning', JSON.stringify({
+      taskCategory: 'historical_research',
+      objective: 'Answer the focused question using the supplied passage',
+      subject: 'Supplied historical passage',
+      deliverable: 'answer',
+      audience: 'general',
+      style: 'neutral',
+      requiredEvidence: ['none'],
+      requiresCurrentInformation: false,
+      subQuestions: ['What does the supplied passage establish?'],
+      searchQueries: [],
+      complexity: 1,
+    }));
+  }
+  if (prompt.includes('Identify the single best next material')) {
+    return providerEvents('action-plan', '{"action":null}');
+  }
+  return providerEvents('answer', answer);
+}
+
+function completedResearchReviewEvents(
+  quote: string,
+): AsyncIterable<ProviderStreamEvent> {
+  return providerEvents('review', JSON.stringify({
+    claims: [{
+      text: 'The passage supports a limited interpretation.',
+      category: 'interpretation',
+      sourceIds: ['C1'],
+      evidenceQuotes: [{ sourceId: 'C1', quote }],
+      status: 'supported',
+      explanation: 'The claim stays within the supplied passage.',
+    }],
+    dimensions: [
+      { name: 'intent_satisfaction', status: 'met', explanation: 'Addresses the question.' },
+      { name: 'completeness', status: 'met', explanation: 'Covers the requested scope.' },
+    ],
+    deficiencies: [],
+    correctiveAction: null,
+    retryJustified: false,
+    deliverComplete: true,
+  }));
+}
+
+function claimReviewEvents(
+  status: 'unsupported' | 'contradicted',
+  evidenceId: string,
+  quote: string,
+): AsyncIterable<ProviderStreamEvent> {
+  const isContradicted = status === 'contradicted';
+  return providerEvents('review', JSON.stringify({
+    claims: [{
+      text: 'A material historical claim.',
+      category: 'historical',
+      sourceIds: isContradicted ? [evidenceId] : [],
+      evidenceQuotes: isContradicted ? [{ sourceId: evidenceId, quote }] : [],
+      status,
+      explanation: `The claim is ${status}.`,
+    }],
+    dimensions: [
+      { name: 'intent_satisfaction', status: 'met', explanation: 'Addresses the request.' },
+      { name: 'completeness', status: 'met', explanation: 'Covers the requested scope.' },
+    ],
+    deficiencies: [`The claim is ${status}.`],
+    correctiveAction: 'Remove or qualify the material claim.',
+    retryJustified: true,
+    deliverComplete: true,
+  }));
+}
+
+function supportedContextReviewEvents(): AsyncIterable<ProviderStreamEvent> {
+  const quote = 'For God so loved the world, that he gave his only begotten Son.';
+  return providerEvents('review', JSON.stringify({
+    claims: [{
+      text: 'The passage says that God gave his Son.',
+      category: 'direct_quote',
+      sourceIds: ['C1'],
+      evidenceQuotes: [{ sourceId: 'C1', quote }],
+      status: 'supported',
+      explanation: 'The supplied passage contains this wording.',
+    }],
+    dimensions: [
+      { name: 'intent_satisfaction', status: 'met', explanation: 'Summarizes the passage.' },
+      { name: 'completeness', status: 'met', explanation: 'Covers the requested scope.' },
+    ],
+    deficiencies: [],
+    correctiveAction: null,
+    retryJustified: false,
+    deliverComplete: true,
+  }));
+}
+
+function correctionNeededReviewEvents(): AsyncIterable<ProviderStreamEvent> {
+  return providerEvents('review', JSON.stringify({
+    claims: [],
+    dimensions: [
+      { name: 'intent_satisfaction', status: 'missed', explanation: 'A requested detail is missing.' },
+      { name: 'completeness', status: 'missed', explanation: 'The answer is incomplete.' },
+    ],
+    deficiencies: ['A requested detail is missing.'],
+    correctiveAction: 'Add the missing requested detail.',
+    retryJustified: true,
+    deliverComplete: false,
+  }));
+}
+
+function incompleteReviewEvents(): AsyncIterable<ProviderStreamEvent> {
+  return providerEvents('review', JSON.stringify({
+    claims: [],
+    dimensions: [
+      { name: 'intent_satisfaction', status: 'partial', explanation: 'The investigation remains incomplete.' },
+      { name: 'completeness', status: 'partial', explanation: 'A material evidence gap remains.' },
+    ],
+    deficiencies: ['A material evidence gap remains.'],
+    correctiveAction: 'Investigate the material evidence gap.',
+    retryJustified: false,
+    deliverComplete: false,
+  }));
+}
+
+function limitedReviewEvents(): AsyncIterable<ProviderStreamEvent> {
+  return providerEvents('review', JSON.stringify({
+    claims: [],
+    dimensions: [
+      { name: 'intent_satisfaction', status: 'met', explanation: 'Answers the request.' },
+      { name: 'completeness', status: 'partial', explanation: 'A limitation remains.' },
+    ],
+    deficiencies: [],
+    correctiveAction: null,
+    retryJustified: false,
+    deliverComplete: true,
+  }));
+}
+
 async function* providerEvents(mode: string, answer = `response for ${mode}`): AsyncIterable<ProviderStreamEvent> {
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -1399,6 +2869,10 @@ async function* emptyProviderEvents(): AsyncIterable<ProviderStreamEvent> {
 async function* interruptedProviderEvents(): AsyncIterable<ProviderStreamEvent> {
   yield { type: 'token', text: 'partial answer' };
   throw new Error('AI provider stream ended before [DONE]');
+}
+
+function persistedVisibleAnswer(storedAnswer: string): string {
+  return storedAnswer.replace(/\n\[\[EDEN_AI_SOURCE_BUNDLE_V1:[A-Za-z0-9_-]+\]\]$/, '');
 }
 
 function listen(server: ReturnType<typeof createGatewayServer>): Promise<void> {
