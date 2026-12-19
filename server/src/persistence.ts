@@ -14,8 +14,114 @@ export type UsageRecord = {
   status: 'completed' | 'failed';
   latencyMs: number;
   inputTokens: number | null;
+  inputTokensComplete: boolean;
   outputTokens: number | null;
-  errorMessage?: string;
+  outputTokensComplete: boolean;
+  errorCode?: UsageErrorCode;
+  failureStage?: string;
+  diagnosticCode?: string;
+};
+
+export type UsageErrorCode =
+  | 'provider_http_4xx'
+  | 'provider_http_5xx'
+  | 'provider_configuration'
+  | 'provider_empty_response'
+  | 'provider_timeout'
+  | 'provider_request_failed'
+  | 'database_persistence_error'
+  | 'request_validation_error'
+  | 'access_denied'
+  | 'request_failed';
+
+export const EDEN_AI_USAGE_EVENT_TYPE = 'eden_ai_request';
+const POSTGRES_INTEGER_MAX = 2_147_483_647;
+
+export function totalTokensWhenComplete(
+  inputTokens: number | null,
+  outputTokens: number | null,
+): number | null {
+  if (!isPostgresInteger(inputTokens) || !isPostgresInteger(outputTokens)) return null;
+  const total = inputTokens + outputTokens;
+  return isPostgresInteger(total) ? total : null;
+}
+
+export function buildUsageEventPayload(record: UsageRecord): Record<string, unknown> {
+  const inputTokens = record.inputTokensComplete && isPostgresInteger(record.inputTokens)
+    ? record.inputTokens
+    : null;
+  const outputTokens = record.outputTokensComplete && isPostgresInteger(record.outputTokens)
+    ? record.outputTokens
+    : null;
+  const totalTokens = totalTokensWhenComplete(inputTokens, outputTokens);
+  const success = record.status === 'completed';
+  const errorCode = success
+    ? null
+    : isUsageErrorCode(record.errorCode)
+      ? record.errorCode
+      : 'request_failed';
+
+  return {
+    user_id: record.userId,
+    conversation_id: record.conversationId,
+    event_type: EDEN_AI_USAGE_EVENT_TYPE,
+    model_name: record.model,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    total_tokens: totalTokens,
+    latency_ms: isPostgresInteger(record.latencyMs) ? record.latencyMs : null,
+    success,
+    error_code: errorCode,
+    metadata: {
+      schema_version: 1,
+      request_id: record.requestId,
+      provider: record.provider,
+      input_tokens_complete: inputTokens !== null,
+      output_tokens_complete: outputTokens !== null,
+      total_tokens_complete: totalTokens !== null,
+      latency_scope: 'full_request',
+      ...(record.failureStage && isSafeDiagnosticLabel(record.failureStage)
+        ? { failure_stage: record.failureStage }
+        : {}),
+      ...(record.diagnosticCode && isSafeDiagnosticLabel(record.diagnosticCode)
+        ? { diagnostic_code: record.diagnosticCode }
+        : {}),
+    },
+  };
+}
+
+export function isPostgresInteger(value: number | null): value is number {
+  return value !== null &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= POSTGRES_INTEGER_MAX;
+}
+
+function isUsageErrorCode(value: UsageErrorCode | undefined): value is UsageErrorCode {
+  return value !== undefined && new Set<UsageErrorCode>([
+    'provider_http_4xx',
+    'provider_http_5xx',
+    'provider_configuration',
+    'provider_empty_response',
+    'provider_timeout',
+    'provider_request_failed',
+    'database_persistence_error',
+    'request_validation_error',
+    'access_denied',
+    'request_failed',
+  ]).has(value);
+}
+
+function isSafeDiagnosticLabel(value: string): boolean {
+  return /^[A-Za-z0-9_]{1,32}$/.test(value);
+}
+
+export type PersistedCitation = {
+  citationType: 'scripture' | 'external_research' | 'context_evidence';
+  sourceType: string;
+  source: string | null;
+  reference: string;
+  metadata: Record<string, unknown>;
 };
 
 export type ResearchEvent = { type: string; data: Record<string, unknown> };
@@ -79,7 +185,7 @@ export interface GatewayPersistence {
   resolveConversation(userId: string, request: EdenRequest): Promise<string | null>;
   saveMessage(userId: string, conversationId: string, role: 'user' | 'assistant', content: string, metadata?: Record<string, unknown>): Promise<string>;
   replaceMessageTurn(userId: string, conversationId: string, userSequenceNumber: number, question: string, answer: string, mode: string, model: string): Promise<void>;
-  saveCitation(userId: string, messageId: string, citation: { label: string; content: string; sourceType: string; source?: string }): Promise<void>;
+  saveCitation(userId: string, messageId: string, citation: PersistedCitation): Promise<void>;
   startResearch(userId: string, request: EdenRequest, conversationId?: string | null): Promise<string | null>;
   recordResearchEvent(userId: string, sessionId: string | null, event: ResearchEvent): Promise<void>;
   finalizeResearch(
@@ -112,7 +218,6 @@ export class InvestigationRevisionConflictError extends Error {
 
 export class SupabasePersistence implements GatewayPersistence {
   private readonly client: SupabaseClient;
-  private usageEventSequence = 0;
 
   constructor(config: GatewayConfig) {
     this.client = createClient(config.supabaseUrl, config.supabaseServiceRoleKey, { auth: { autoRefreshToken: false, persistSession: false } });
@@ -185,7 +290,7 @@ export class SupabasePersistence implements GatewayPersistence {
     }
   }
 
-  async saveCitation(userId: string, messageId: string, citation: { label: string; content: string; sourceType: string; source?: string }): Promise<void> {
+  async saveCitation(userId: string, messageId: string, citation: PersistedCitation): Promise<void> {
     const { data: message, error: messageError } = await measureRequestStage(
       'persistence.citation_ownership_lookup',
       async () => await this.client.from('ai_messages')
@@ -196,14 +301,24 @@ export class SupabasePersistence implements GatewayPersistence {
     );
     if (messageError) throw wrapSupabaseError(messageError, 'select', 'ai_messages', 'Citation message ownership check failed');
     if (!message) throw new AccessDeniedError();
+    if (typeof message.conversation_id !== 'string' || message.conversation_id.length === 0) {
+      throw new SupabasePersistenceError(
+        'Citation message has no conversation ID',
+        { operation: 'select', table: 'ai_messages' },
+      );
+    }
 
     const payload = {
       message_id: messageId,
+      conversation_id: message.conversation_id,
       user_id: userId,
+      citation_type: citation.citationType,
+      reference: citation.reference,
+      source: citation.source,
       source_type: citation.sourceType,
-      source_label: citation.label,
-      content: citation.content,
-      reference: citation.source ?? null,
+      start_offset: null,
+      end_offset: null,
+      metadata: citation.metadata,
     };
 
     const { error } = await measureRequestStage(
@@ -219,6 +334,24 @@ export class SupabasePersistence implements GatewayPersistence {
     conversationId: string | null = request.conversationId ?? null,
   ): Promise<string | null> {
     if (request.incognito) return null;
+    if (conversationId) {
+      const { data: conversation, error: conversationError } = await this.client
+        .from('ai_conversations')
+        .select('id')
+        .eq('id', conversationId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (conversationError) {
+        throw wrapSupabaseError(
+          conversationError,
+          'select',
+          'ai_conversations',
+          'Research conversation ownership lookup failed',
+        );
+      }
+      if (!conversation) throw new AccessDeniedError();
+    }
+
     if (request.resumeInvestigationId) {
       const { data, error } = await this.client
         .from('research_sessions')
@@ -426,18 +559,9 @@ export class SupabasePersistence implements GatewayPersistence {
   }
 
   async recordUsage(record: UsageRecord): Promise<void> {
-    const { error } = await this.client.from('ai_usage_events').insert({
-      user_id: record.userId,
-      request_id: record.requestId,
-      conversation_id: record.conversationId,
-      model: record.model,
-      provider: record.provider,
-      input_tokens: record.inputTokens,
-      output_tokens: record.outputTokens,
-      latency_ms: record.latencyMs,
-      status: record.status,
-      error_message: record.errorMessage ?? null,
-    });
+    const { error } = await this.client
+      .from('ai_usage_events')
+      .insert(buildUsageEventPayload(record));
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_usage_events', 'Usage persistence failed');
   }
 

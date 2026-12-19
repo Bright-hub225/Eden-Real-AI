@@ -215,7 +215,7 @@ void main() {
 
   test('does not modify the separate user database', () async {
     expect(UserDatabaseService.databaseName, 'eden_user_data.db');
-    expect(UserDatabaseService.version, 11);
+    expect(UserDatabaseService.version, 12);
     expect(
         EdenDatabaseService.fileName, isNot(UserDatabaseService.databaseName));
     expect(

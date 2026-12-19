@@ -6,7 +6,7 @@ import type { GatewayConfig } from './config.js';
 import { ProviderEmptyResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
 import { extractUploadedDocuments } from './document_extraction.js';
-import { AccessDeniedError, createRequestId, InvestigationRevisionConflictError, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageRecord } from './persistence.js';
+import { AccessDeniedError, createRequestId, InvestigationRevisionConflictError, isPostgresInteger, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageErrorCode, type UsageRecord } from './persistence.js';
 import {
   findUnmatchedSourceMarkers,
   mergeSourceLookups,
@@ -93,9 +93,33 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     ...gatewayDependencies,
     persistence: instrumentPersistence(gatewayDependencies.persistence),
   };
-  const providerForStage = (stage: string): typeof streamProviderAnswer =>
+  const providerForStage = (
+    stage: string,
+    usage: RequestUsageAccumulator,
+  ): typeof streamProviderAnswer =>
     (messages, providerConfig, signal) =>
-      withProviderStage(stage, () => provider(messages, providerConfig, signal));
+      withProviderStage(stage, async () => {
+        const usageCall = usage.beginCall();
+        let stream: AsyncIterable<ProviderStreamEvent>;
+        try {
+          stream = await provider(messages, providerConfig, signal);
+        } catch (error) {
+          usageCall.finish(false);
+          throw error;
+        }
+        return (async function* (): AsyncIterable<ProviderStreamEvent> {
+          let completed = false;
+          try {
+            for await (const event of stream) {
+              if (event.type === 'usage') usageCall.add(event.inputTokens, event.outputTokens);
+              yield event;
+            }
+            completed = true;
+          } finally {
+            usageCall.finish(completed);
+          }
+        })();
+      });
   const limiter = new InMemoryRateLimiter();
   return createServer((request, response) => {
     setCors(response, config.edenAllowedOrigin);
@@ -106,6 +130,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     const clientRequestId = getClientRequestId(request);
     const requestId = clientRequestId ?? createRequestId();
     const telemetry = new RequestPerformanceTelemetry(requestId);
+    const requestUsage = new RequestUsageAccumulator();
     const requestStatus = { value: 'failed' };
     const startedAt = Date.now();
     const requestMonotonicStartedAt = performance.now();
@@ -120,8 +145,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     let investigationPlannerFailed = false;
     let investigationPlannerCompleted = false;
     let researchRevisionLimitReached = false;
-    let inputTokens: number | null = null;
-    let outputTokens: number | null = null;
     let tokenCount = 0;
     let acquired = false;
     const abort = new AbortController();
@@ -348,7 +371,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           () => planTaskUnderstanding(
             edenRequest!,
             workflowPlan,
-            providerForStage('task_understanding'),
+            providerForStage('task_understanding', requestUsage),
             {
               apiKey: config.openAiApiKey,
               model: config.openAiModel,
@@ -365,8 +388,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ? 'planned'
             : 'fallback';
         }
-        inputTokens = addUsage(inputTokens, planning.usage?.inputTokens ?? null);
-        outputTokens = addUsage(outputTokens, planning.usage?.outputTokens ?? null);
         const planningStep = planning.status === 'planned'
           ? 'task_planning_completed'
           : 'task_planning_fallback';
@@ -535,7 +556,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               edenRequest!,
               taskUnderstanding ?? workflowPlan,
               sourceLookup.sources,
-              providerForStage('investigation_action_planning'),
+              providerForStage('investigation_action_planning', requestUsage),
               {
                 apiKey: config.openAiApiKey,
                 model: config.openAiModel,
@@ -546,8 +567,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ),
             { mode: edenRequest.mode, providerStage: 'investigation_action_planning' },
           );
-          inputTokens = addUsage(inputTokens, actionPlan.usage?.inputTokens ?? null);
-          outputTokens = addUsage(outputTokens, actionPlan.usage?.outputTokens ?? null);
           if (actionPlan.status === 'fallback') {
             investigationPlannerFailed = true;
             edenRequest.researchGapAnalysisStatus = 'fallback';
@@ -887,7 +906,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       });
       const tokens = await measureRequestStage(
         'provider_request_setup',
-        () => providerForStage('answer_generation')(
+        () => providerForStage('answer_generation', requestUsage)(
           buildProviderMessages(
             edenRequest!,
             taskUnderstanding,
@@ -907,12 +926,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
 
       let generatedAnswer = '';
       for await (const event of tokens) {
-        if (event.type === 'token') {
-          generatedAnswer += event.text;
-        } else {
-          inputTokens = addUsage(inputTokens, event.inputTokens);
-          outputTokens = addUsage(outputTokens, event.outputTokens);
-        }
+        if (event.type === 'token') generatedAnswer += event.text;
       }
 
       const originalAnswer = generatedAnswer;
@@ -953,7 +967,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       let review = await measureRequestStage(
         'initial_answer_review_completed',
         () => runAnswerReview(
-          providerForStage('answer_review'),
+          providerForStage('answer_review', requestUsage),
           buildReviewMessages(
             edenRequest!,
             answerReviewPlan,
@@ -975,8 +989,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           providerStage: 'answer_review',
         },
       );
-      inputTokens = addUsage(inputTokens, review.usage.inputTokens);
-      outputTokens = addUsage(outputTokens, review.usage.outputTokens);
       await emitResearch(
         response,
         dependencies.persistence,
@@ -1016,7 +1028,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         const corrected = await measureRequestStage(
           'answer_correction_completed',
           () => runAnswerCorrection(
-            providerForStage('answer_correction'),
+            providerForStage('answer_correction', requestUsage),
             buildCorrectionMessages(
               edenRequest!,
               currentAcceptedAnswer,
@@ -1033,8 +1045,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           ),
           { mode: edenRequest.mode, providerStage: 'answer_correction' },
         );
-        inputTokens = addUsage(inputTokens, corrected.usage.inputTokens);
-        outputTokens = addUsage(outputTokens, corrected.usage.outputTokens);
         if (corrected.answer?.trim()) {
           const candidateAnswer = corrected.answer.trim();
           await emitResearch(
@@ -1060,7 +1070,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           const candidateReview = await measureRequestStage(
             'answer_re_review_completed',
             () => runAnswerReview(
-              providerForStage('answer_re_review'),
+              providerForStage('answer_re_review', requestUsage),
               buildReviewMessages(
                 edenRequest!,
                 answerReviewPlan,
@@ -1079,8 +1089,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ),
             { mode: edenRequest.mode, providerStage: 'answer_re_review' },
           );
-          inputTokens = addUsage(inputTokens, candidateReview.usage.inputTokens);
-          outputTokens = addUsage(outputTokens, candidateReview.usage.outputTokens);
           const candidateViolations = findCandidateAcceptanceViolations(
             edenRequest!,
             candidateAnswer,
@@ -1172,7 +1180,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               edenRequest!,
               taskUnderstanding ?? workflowPlan,
               sourceLookup.sources,
-              providerForStage('review_gap_action_planning'),
+              providerForStage('review_gap_action_planning', requestUsage),
               {
                 apiKey: config.openAiApiKey,
                 model: config.openAiModel,
@@ -1184,8 +1192,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ),
             { mode: edenRequest.mode, providerStage: 'review_gap_action_planning' },
           );
-          inputTokens = addUsage(inputTokens, gapPlan.usage?.inputTokens ?? null);
-          outputTokens = addUsage(outputTokens, gapPlan.usage?.outputTokens ?? null);
           if (gapPlan.status !== 'planned' || !gapPlan.action) break;
           const queued = queueInvestigationAction(
             investigation,
@@ -1320,7 +1326,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           const revision = await measureRequestStage(
             'review_gap_answer_revision_completed',
             () => runAnswerCorrection(
-              providerForStage('review_gap_answer_revision'),
+              providerForStage('review_gap_answer_revision', requestUsage),
               buildCorrectionMessages(
                 edenRequest!,
                 currentAcceptedAnswer,
@@ -1337,8 +1343,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ),
             { mode: edenRequest.mode, providerStage: 'review_gap_answer_revision' },
           );
-          inputTokens = addUsage(inputTokens, revision.usage.inputTokens);
-          outputTokens = addUsage(outputTokens, revision.usage.outputTokens);
           const candidateAnswer = revision.answer?.trim();
           if (candidateAnswer) {
             await emitResearch(
@@ -1354,7 +1358,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             const candidateReview = await measureRequestStage(
               'answer_re_review_completed',
               () => runAnswerReview(
-                providerForStage('answer_re_review'),
+                providerForStage('answer_re_review', requestUsage),
                 buildReviewMessages(
                   edenRequest!,
                   answerReviewPlan,
@@ -1373,8 +1377,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               ),
               { mode: edenRequest.mode, providerStage: 'answer_re_review' },
             );
-            inputTokens = addUsage(inputTokens, candidateReview.usage.inputTokens);
-            outputTokens = addUsage(outputTokens, candidateReview.usage.outputTokens);
             const candidateViolations = findCandidateAcceptanceViolations(
               edenRequest!,
               candidateAnswer,
@@ -1436,7 +1438,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             const reassessment = await measureRequestStage(
               'answer_re_review_completed',
               () => runAnswerReview(
-                providerForStage('answer_re_review'),
+                providerForStage('answer_re_review', requestUsage),
                 buildReviewMessages(
                   edenRequest!,
                   answerReviewPlan,
@@ -1455,8 +1457,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               ),
               { mode: edenRequest.mode, providerStage: 'answer_re_review' },
             );
-            inputTokens = addUsage(inputTokens, reassessment.usage.inputTokens);
-            outputTokens = addUsage(outputTokens, reassessment.usage.outputTokens);
             review = reassessment;
             await emitResearch(
               response,
@@ -1915,8 +1915,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           provider: 'openai-compatible',
           status: 'completed',
           latencyMs: Date.now() - startedAt,
-          inputTokens,
-          outputTokens,
+          inputTokens: requestUsage.inputTokens,
+          inputTokensComplete: requestUsage.inputTokensComplete,
+          outputTokens: requestUsage.outputTokens,
+          outputTokensComplete: requestUsage.outputTokensComplete,
         });
       } catch (error) {
         const details = error instanceof SupabasePersistenceError
@@ -2027,8 +2029,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           config.openAiModel,
           Date.now() - startedAt,
           error,
-          inputTokens,
-          outputTokens,
+          failureStage,
+          requestUsage,
         );
       }
       if (response.headersSent) {
@@ -2426,6 +2428,127 @@ function investigationItems(state: InvestigationState): InvestigationItem[] {
   ];
 }
 
+function usageFailureDiagnostics(error: unknown): {
+  errorCode: UsageErrorCode;
+  diagnosticCode?: string;
+} {
+  const persistenceError = underlyingPersistenceError(error);
+  if (persistenceError) {
+    return {
+      errorCode: 'database_persistence_error',
+      ...(persistenceError.code && /^[A-Z0-9_]{1,32}$/.test(persistenceError.code)
+        ? { diagnosticCode: persistenceError.code }
+        : {}),
+    };
+  }
+  if (error instanceof ProviderEmptyResponseError) {
+    return { errorCode: 'provider_empty_response' };
+  }
+  if (error instanceof ProviderRequestError) {
+    if (error.status !== undefined && Number.isInteger(error.status)) {
+      return {
+        errorCode: error.status >= 500 ? 'provider_http_5xx' : 'provider_http_4xx',
+        diagnosticCode: `HTTP_${error.status}`,
+      };
+    }
+    if (error.errorName === 'ConfigurationError') {
+      return { errorCode: 'provider_configuration' };
+    }
+    if (error.errorName === 'AbortError' || error.errorName === 'TimeoutError') {
+      return { errorCode: 'provider_timeout' };
+    }
+    return { errorCode: 'provider_request_failed' };
+  }
+  if (error instanceof RequestValidationError) {
+    return { errorCode: 'request_validation_error' };
+  }
+  if (error instanceof AccessDeniedError) {
+    return { errorCode: 'access_denied' };
+  }
+  return { errorCode: 'request_failed' };
+}
+
+class RequestUsageAccumulator {
+  private calls = 0;
+  private pendingCalls = 0;
+  private inputTotal = 0;
+  private outputTotal = 0;
+  private inputComplete = true;
+  private outputComplete = true;
+
+  beginCall(): {
+    add(inputTokens: number | null, outputTokens: number | null): void;
+    finish(completed: boolean): void;
+  } {
+    this.calls += 1;
+    this.pendingCalls += 1;
+    let finished = false;
+    let inputSeen = false;
+    let outputSeen = false;
+    let inputCallTotal = 0;
+    let outputCallTotal = 0;
+    let inputCallComplete = true;
+    let outputCallComplete = true;
+
+    return {
+      add: (inputTokens, outputTokens) => {
+        if (finished) throw new Error('Provider usage call already finished');
+        inputSeen = true;
+        outputSeen = true;
+        if (!isPostgresInteger(inputTokens)) {
+          inputCallComplete = false;
+        } else if (inputCallComplete) {
+          const next = inputCallTotal + inputTokens;
+          if (isPostgresInteger(next)) inputCallTotal = next;
+          else inputCallComplete = false;
+        }
+        if (!isPostgresInteger(outputTokens)) {
+          outputCallComplete = false;
+        } else if (outputCallComplete) {
+          const next = outputCallTotal + outputTokens;
+          if (isPostgresInteger(next)) outputCallTotal = next;
+          else outputCallComplete = false;
+        }
+      },
+      finish: (completed) => {
+        if (finished) return;
+        finished = true;
+        this.pendingCalls -= 1;
+        if (!completed || !inputSeen || !inputCallComplete) {
+          this.inputComplete = false;
+        } else if (this.inputComplete) {
+          const next = this.inputTotal + inputCallTotal;
+          if (isPostgresInteger(next)) this.inputTotal = next;
+          else this.inputComplete = false;
+        }
+        if (!completed || !outputSeen || !outputCallComplete) {
+          this.outputComplete = false;
+        } else if (this.outputComplete) {
+          const next = this.outputTotal + outputCallTotal;
+          if (isPostgresInteger(next)) this.outputTotal = next;
+          else this.outputComplete = false;
+        }
+      },
+    };
+  }
+
+  get inputTokensComplete(): boolean {
+    return this.calls > 0 && this.pendingCalls === 0 && this.inputComplete;
+  }
+
+  get outputTokensComplete(): boolean {
+    return this.calls > 0 && this.pendingCalls === 0 && this.outputComplete;
+  }
+
+  get inputTokens(): number | null {
+    return this.inputTokensComplete ? this.inputTotal : null;
+  }
+
+  get outputTokens(): number | null {
+    return this.outputTokensComplete ? this.outputTotal : null;
+  }
+}
+
 async function checkpointInvestigationInterruption(
   persistence: GatewayPersistence,
   userId: string | undefined,
@@ -2774,11 +2897,57 @@ async function persistReviewedCitations(
       const key = `${source.id}\u0000${quote.quote}`;
       if (saved.has(key)) continue;
       saved.add(key);
+      const reference = source.reference ?? source.displayLabel ?? source.label;
       await persistence.saveCitation(userId, messageId, {
-        label: source.label,
-        content: quote.quote,
+        citationType: source.kind === 'retrieved_source'
+          ? 'external_research'
+          : source.sourceType === 'scripture'
+            ? 'scripture'
+            : 'context_evidence',
         sourceType: source.sourceType,
-        source: source.reference,
+        source: source.kind === 'retrieved_source'
+          ? source.publisher ?? null
+          : source.source ?? null,
+        reference,
+        metadata: {
+          schema_version: 1,
+          evidence_kind: source.kind,
+          display_label: source.displayLabel ?? source.label,
+          evidence_label: source.label,
+          supporting_quote: quote.quote,
+          original_source_type: source.sourceType,
+          original_reference: reference,
+          original_source: source.kind === 'retrieved_source'
+            ? source.publisher ?? null
+            : source.source ?? null,
+          ...(source.kind === 'retrieved_source'
+            ? {
+                external_source: {
+                  title: source.title,
+                  url: source.url ?? reference,
+                  publisher: source.publisher,
+                  author: source.author,
+                  published_at: source.publishedAt,
+                  source_format: source.sourceFormat,
+                  document_id: source.documentId,
+                  section: source.section,
+                  page_start: source.pageStart,
+                  page_end: source.pageEnd,
+                  retrieval_checkpoint: source.retrievalCheckpoint,
+                  source_category: source.sourceCategory,
+                },
+              }
+            : {
+                context_evidence: {
+                  source: source.source,
+                  translation: source.translation,
+                  subject: source.subject,
+                  retrieval_method: source.retrievalMethod,
+                  retrieval_classification: source.retrievalClassification,
+                  evidence: source.evidence,
+                },
+              }),
+        },
       });
     }
   }
@@ -2796,11 +2965,29 @@ async function safeRecordFailure(
   model: string,
   latencyMs: number,
   error: unknown,
-  inputTokens: number | null,
-  outputTokens: number | null,
+  failureStage: string,
+  usage: RequestUsageAccumulator,
 ): Promise<void> {
+  const diagnostics = usageFailureDiagnostics(error);
   try {
-    await persistence.recordUsage({ userId, requestId, conversationId, model, provider: 'openai-compatible', status: 'failed', latencyMs, inputTokens, outputTokens, errorMessage: 'Request failed' });
+    await persistence.recordUsage({
+      userId,
+      requestId,
+      conversationId,
+      model,
+      provider: 'openai-compatible',
+      status: 'failed',
+      latencyMs,
+      inputTokens: usage.inputTokens,
+      inputTokensComplete: usage.inputTokensComplete,
+      outputTokens: usage.outputTokens,
+      outputTokensComplete: usage.outputTokensComplete,
+      errorCode: diagnostics.errorCode,
+      failureStage,
+      ...(diagnostics.diagnosticCode
+        ? { diagnosticCode: diagnostics.diagnosticCode }
+        : {}),
+    });
   } catch (usageError) {
     const details = usageError instanceof SupabasePersistenceError
       ? persistenceErrorLogFields(usageError)

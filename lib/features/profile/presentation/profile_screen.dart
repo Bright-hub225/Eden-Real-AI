@@ -701,7 +701,6 @@ class _ActionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => ListTile(
-        key: key,
         leading: icon,
         title: Text(title),
         subtitle: Text(subtitle),

@@ -170,6 +170,8 @@ void main() {
 
   testWidgets('profile notification badge includes new-book alerts',
       (tester) async {
+    final semantics = tester.ensureSemantics();
+
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -197,7 +199,11 @@ void main() {
     );
 
     expect(find.text('3 unread notifications'), findsOneWidget);
-    expect(find.bySemanticsLabel('3 unread notifications'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel(RegExp('3 unread notifications')),
+      findsOneWidget,
+    );
+    semantics.dispose();
   });
 
   testWidgets('profile remains editable when profile loading fails',

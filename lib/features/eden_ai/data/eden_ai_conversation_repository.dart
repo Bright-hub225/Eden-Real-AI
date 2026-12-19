@@ -95,8 +95,8 @@ class EdenAiConversationCloudMapper {
         'is_incognito': row['incognito'] == true || row['incognito'] == 1,
         'metadata': {
           'context_summary': row['context_summary'] ?? '',
-          'folder_id': row['folder_id'],
         },
+        'folder_id': row['folder_id'],
         'archived_at': row['archived_at'] == null
             ? null
             : _conversationDateIso(row['archived_at']),
@@ -105,7 +105,9 @@ class EdenAiConversationCloudMapper {
   static Map<String, Object?> fromCloudRow(Map<String, dynamic> row) {
     final metadata = row['metadata'];
     final contextSummary = metadata is Map ? metadata['context_summary'] : null;
-    final folderId = metadata is Map ? metadata['folder_id'] : null;
+    final directFolderId = row['folder_id'];
+    final legacyFolderId = metadata is Map ? metadata['folder_id'] : null;
+    final folderId = directFolderId is String ? directFolderId : legacyFolderId;
 
     return {
       'id': row['id'],
@@ -325,17 +327,16 @@ class EdenAiConversationRepository {
         DateTime.now().difference(cachedAt) < const Duration(minutes: 5)) {
       trace?.record('memory_history_cache',
           fields: const <String, Object?>{'cacheHit': true});
-      trace?.record('memory_history_retrieval',
-          fields: <String, Object?>{
-            'conversationCount': cached.messages
-                .map((message) => message['conversation_id'])
-                .whereType<String>()
-                .toSet()
-                .length,
-            'messageCount': cached.messages.length,
-            'pageCount': 0,
-            'success': cached.isCloudComplete,
-          });
+      trace?.record('memory_history_retrieval', fields: <String, Object?>{
+        'conversationCount': cached.messages
+            .map((message) => message['conversation_id'])
+            .whereType<String>()
+            .toSet()
+            .length,
+        'messageCount': cached.messages.length,
+        'pageCount': 0,
+        'success': cached.isCloudComplete,
+      });
       return cached;
     }
     trace?.record('memory_history_cache',
@@ -366,15 +367,15 @@ class EdenAiConversationRepository {
           );
     trace?.record('memory_local_history_counts',
         fields: <String, Object?>{'messageCount': localMessages.length});
-        final localConversationIds = localMessages
-            .map((message) => message['conversation_id'])
-            .whereType<String>()
-            .toSet();
-        final retrievedConversationIds = <String>{...localConversationIds};
+    final localConversationIds = localMessages
+        .map((message) => message['conversation_id'])
+        .whereType<String>()
+        .toSet();
+    final retrievedConversationIds = <String>{...localConversationIds};
     var messages = localMessages;
     var isCloudComplete = _cloudClient == null;
-        var remoteMessageCount = 0;
-        var pageCount = 0;
+    var remoteMessageCount = 0;
+    var pageCount = 0;
     if (_cloudClient != null) {
       final cloudTimer = Stopwatch()..start();
       try {
@@ -425,16 +426,15 @@ class EdenAiConversationRepository {
       _memoryHistoryCache = history;
       _memoryHistoryCachedAt = DateTime.now();
     }
-    trace?.record('memory_history_retrieval',
-        fields: <String, Object?>{
-          'conversationCount': retrievedConversationIds.length,
-          'localConversationCount': localConversationIds.length,
-          'messageCount': messages.length,
-          'localMessageCount': localMessages.length,
-          'remoteMessageCount': remoteMessageCount,
-          'pageCount': pageCount,
-          'success': isCloudComplete,
-        });
+    trace?.record('memory_history_retrieval', fields: <String, Object?>{
+      'conversationCount': retrievedConversationIds.length,
+      'localConversationCount': localConversationIds.length,
+      'messageCount': messages.length,
+      'localMessageCount': localMessages.length,
+      'remoteMessageCount': remoteMessageCount,
+      'pageCount': pageCount,
+      'success': isCloudComplete,
+    });
     return history;
   }
 
@@ -897,6 +897,9 @@ class EdenAiConversationRepository {
     }
     if (operation != 'upsert') {
       throw StateError('Unsupported Eden AI sync operation: $operation');
+    }
+    if (payload['user_id'] != _userId) {
+      throw StateError('Cannot sync an Eden AI record owned by another user');
     }
     await _cloudClient!.from(table).upsert(payload);
   }

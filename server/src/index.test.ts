@@ -5,6 +5,7 @@ import {
   InvestigationRevisionConflictError,
   SupabasePersistenceError,
   type GatewayPersistence,
+  type UsageRecord,
 } from './persistence.js';
 import { parseOpenAiStream, type ProviderStreamEvent } from './provider.js';
 import { EDEN_MODE_CONTRACTS } from './request.js';
@@ -556,7 +557,7 @@ describe('Eden gateway mode streaming', () => {
 
   it('uses a bounded planning call for complex requests and accounts for both calls', async () => {
     const calls: Array<Array<{ role: string; content: string }>> = [];
-    const usageRecords: Array<{ inputTokens: number | null; outputTokens: number | null }> = [];
+    const usageRecords: UsageRecord[] = [];
     const taskPlan = JSON.stringify({
       taskCategory: 'historical_research',
       objective: 'Explain the doctrine development and compare interpretations',
@@ -574,10 +575,7 @@ describe('Eden gateway mode streaming', () => {
       persistence: {
         ...createPersistence(),
         recordUsage: async (record) => {
-          usageRecords.push({
-            inputTokens: record.inputTokens,
-            outputTokens: record.outputTokens,
-          });
+          usageRecords.push(record);
         },
       },
       authenticate: async () => ({ id: 'user-1', claims: {} }),
@@ -614,7 +612,51 @@ describe('Eden gateway mode streaming', () => {
       step: 'task_planning_completed',
     });
     expect(events.filter((event) => event.type === 'token').map((event) => event.text).join('')).toBe('A structured response.');
-    expect(usageRecords).toContainEqual({ inputTokens: 30, outputTokens: 9 });
+    expect(usageRecords).toContainEqual(expect.objectContaining({
+      userId: 'user-1',
+      conversationId: 'conversation-1',
+      model: config.openAiModel,
+      provider: 'openai-compatible',
+      status: 'completed',
+      inputTokens: 30,
+      inputTokensComplete: true,
+      outputTokens: 9,
+      outputTokensComplete: true,
+    }));
+  });
+
+  it('marks aggregate usage incomplete when any provider call omits a token count', async () => {
+    const usageRecords: UsageRecord[] = [];
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        recordUsage: async (record) => {
+          usageRecords.push(record);
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', 'A concise answer.', 10, null),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'ask', question: 'A question.' }),
+    });
+    await response.text();
+
+    expect(response.status).toBe(200);
+    expect(usageRecords).toHaveLength(1);
+    expect(usageRecords[0]).toMatchObject({
+      status: 'completed',
+      inputTokens: 20,
+      inputTokensComplete: true,
+      outputTokens: null,
+      outputTokensComplete: false,
+    });
   });
 
   it('performs one bounded correction and re-review before streaming the answer', async () => {
@@ -1621,13 +1663,15 @@ describe('Eden gateway mode streaming', () => {
   it('logs safe diagnostics when failed-request usage telemetry also fails', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     let providerInvoked = false;
+    let failedUsage: UsageRecord | undefined;
     server = createGatewayServer(config, {
       persistence: {
         ...createPersistence(),
         resolveConversation: async () => {
           throw new Error('conversation setup failed');
         },
-        recordUsage: async () => {
+        recordUsage: async (record) => {
+          failedUsage = record;
           throw new Error('sensitive usage telemetry details');
         },
       },
@@ -1657,6 +1701,16 @@ describe('Eden gateway mode streaming', () => {
       .find((entry) => entry?.phase === 'failed_request_telemetry');
 
     expect(providerInvoked).toBe(false);
+    expect(failedUsage).toMatchObject({
+      userId: 'user-1',
+      conversationId: null,
+      status: 'failed',
+      errorCode: 'request_failed',
+      inputTokens: null,
+      inputTokensComplete: false,
+      outputTokens: null,
+      outputTokensComplete: false,
+    });
     expect(body).not.toContain('sensitive usage telemetry details');
     expect(diagnostic).toMatchObject({
       type: 'usage_persistence_failure',
@@ -2166,12 +2220,7 @@ describe('Eden gateway mode streaming', () => {
   it('persists only evidence-backed citations using the retrieved source excerpt', async () => {
     const clientFetch = globalThis.fetch.bind(globalThis);
     let storedAnswer = '';
-    const savedCitations: Array<{
-      label: string;
-      content: string;
-      sourceType: string;
-      source?: string;
-    }> = [];
+    const savedCitations: Array<Parameters<GatewayPersistence['saveCitation']>[2]> = [];
     const citationConfig: GatewayConfig = {
       ...config,
       tavilyApiKey: 'search-key',
@@ -2240,12 +2289,26 @@ describe('Eden gateway mode streaming', () => {
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
     expect(response.status).toBe(200);
-    expect(savedCitations).toEqual([{
-      label: 'Archive report (https://archive.example.org/founding)',
-      content: 'The report states the archive was founded in 1680.',
+    expect(savedCitations).toHaveLength(1);
+    expect(savedCitations[0]).toMatchObject({
+      citationType: 'external_research',
       sourceType: 'research',
-      source: 'https://archive.example.org/founding',
-    }]);
+      source: null,
+      reference: 'https://archive.example.org/founding',
+      metadata: {
+        schema_version: 1,
+        evidence_kind: 'retrieved_source',
+        display_label: 'Archive report',
+        evidence_label: 'Archive report (https://archive.example.org/founding)',
+        supporting_quote: 'The report states the archive was founded in 1680.',
+        original_source_type: 'research',
+        original_reference: 'https://archive.example.org/founding',
+        external_source: {
+          title: 'Archive report',
+          url: 'https://archive.example.org/founding',
+        },
+      },
+    });
     const storedBundle = storedAnswer.match(/\[\[EDEN_AI_SOURCE_BUNDLE_V1:([A-Za-z0-9_-]+)\]\]$/)?.[1];
     expect(storedBundle).toBeDefined();
     const bundle = JSON.parse(Buffer.from(storedBundle!, 'base64url').toString('utf8')) as {
@@ -2261,6 +2324,60 @@ describe('Eden gateway mode streaming', () => {
       claims: [{ status: 'supported', sourceIds: ['S1'] }],
     });
     expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('persists Scripture context with distinct citation and source types', async () => {
+    const savedCitations: Array<Parameters<GatewayPersistence['saveCitation']>[2]> = [];
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        saveCitation: async (_userId, _messageId, citation) => {
+          savedCitations.push(citation);
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? supportedContextReviewEvents()
+        : providerEvents('answer', 'The passage says that God gave his Son.'),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Summarize John 3:16.',
+        context: [{
+          sourceType: 'scripture',
+          label: 'John 3:16',
+          content: 'For God so loved the world, that he gave his only begotten Son.',
+          translation: 'KJV',
+          source: 'local Bible database',
+        }],
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(savedCitations).toHaveLength(1);
+    expect(savedCitations[0]).toMatchObject({
+      citationType: 'scripture',
+      sourceType: 'scripture',
+      source: 'local Bible database',
+      reference: 'John 3:16',
+      metadata: {
+        schema_version: 1,
+        evidence_kind: 'request_context',
+        display_label: 'John 3:16',
+        supporting_quote: 'For God so loved the world, that he gave his only begotten Son.',
+        original_source_type: 'scripture',
+        original_reference: 'John 3:16',
+        context_evidence: {
+          translation: 'KJV',
+          source: 'local Bible database',
+        },
+      },
+    });
   });
 
   it('runs one gap-directed Research round within provider and search budgets', async () => {
@@ -2553,12 +2670,12 @@ describe('Eden gateway mode streaming', () => {
   });
 
   it('does not turn client-claimed verified context into citations', async () => {
-    const savedCitations: string[] = [];
+    const savedCitations: Array<Parameters<GatewayPersistence['saveCitation']>[2]> = [];
     server = createGatewayServer(config, {
       persistence: {
         ...createPersistence(),
         saveCitation: async (_userId, _messageId, citation) => {
-          savedCitations.push(citation.label);
+          savedCitations.push(citation);
         },
       },
       authenticate: async () => ({ id: 'user-1', claims: {} }),
@@ -2596,8 +2713,14 @@ describe('Eden gateway mode streaming', () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     const privateQuestion = 'private question content';
     const privateAnswer = 'private assistant content';
+    const usageRecords: UsageRecord[] = [];
     server = createGatewayServer(config, {
-      persistence: createPersistence(),
+      persistence: {
+        ...createPersistence(),
+        recordUsage: async (record) => {
+          usageRecords.push(record);
+        },
+      },
       authenticate: async () => ({ id: 'private-user-id', claims: {} }),
       provider: async () => providerEvents('ask', privateAnswer),
     });
@@ -2615,6 +2738,12 @@ describe('Eden gateway mode streaming', () => {
     await response.text();
 
     expect(info).toHaveBeenCalled();
+    expect(usageRecords).toHaveLength(1);
+    expect(usageRecords[0]).toMatchObject({
+      userId: 'private-user-id',
+      conversationId: null,
+      status: 'completed',
+    });
     const logMessage = info.mock.calls.map(([message]) => message).join('\n');
     expect(logMessage).not.toContain(privateQuestion);
     expect(logMessage).not.toContain(privateAnswer);
@@ -2850,12 +2979,20 @@ function limitedReviewEvents(): AsyncIterable<ProviderStreamEvent> {
   }));
 }
 
-async function* providerEvents(mode: string, answer = `response for ${mode}`): AsyncIterable<ProviderStreamEvent> {
+async function* providerEvents(
+  mode: string,
+  answer = `response for ${mode}`,
+  inputTokens: number | null = 10,
+  outputTokens: number | null = 3,
+): AsyncIterable<ProviderStreamEvent> {
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       const encoder = new TextEncoder();
       controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: answer } }] })}\n\n`));
-      controller.enqueue(encoder.encode('data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}\n\ndata: [DONE]\n\n'));
+      controller.enqueue(encoder.encode(`data: ${JSON.stringify({
+        choices: [],
+        usage: { prompt_tokens: inputTokens, completion_tokens: outputTokens },
+      })}\n\ndata: [DONE]\n\n`));
       controller.close();
     },
   });

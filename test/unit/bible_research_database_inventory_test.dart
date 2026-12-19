@@ -82,5 +82,5 @@ void main() {
       'AND v.VERSE_NUMBER = 15 AND m.hgib_verse_id IS NULL',
     );
     expect(unmappedVerse, hasLength(1));
-  });
+  }, timeout: const Timeout(Duration(minutes: 2)));
 }

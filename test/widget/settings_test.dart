@@ -120,6 +120,11 @@ void main() {
                 find.widgetWithText(SwitchListTile, 'Show verse numbers'))
             .value,
         isFalse);
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('learningCenterNewBookNotifications')),
+      300,
+      scrollable: find.byType(Scrollable),
+    );
     expect(
       tester
           .widget<SwitchListTile>(

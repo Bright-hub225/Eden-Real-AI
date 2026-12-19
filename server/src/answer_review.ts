@@ -1,19 +1,33 @@
 import type { ChatMessage } from './provider.js';
 import type { WorkflowPlan } from './orchestration.js';
-import type { EdenRequest } from './request.js';
+import type { EdenEvidenceEnvelope, EdenRequest } from './request.js';
 import type { RetrievedSource } from './source_retrieval.js';
 
 export type EvidenceRecord = {
   id: string;
   kind: 'request_context' | 'retrieved_source';
   label: string;
+  displayLabel?: string;
   content: string;
   sourceType: string;
   reference?: string;
+  source?: string;
+  translation?: string;
+  subject?: string;
+  retrievalMethod?: string;
+  retrievalClassification?: string;
+  evidence?: EdenEvidenceEnvelope;
+  title?: string;
+  url?: string;
   publisher?: string;
   author?: string;
   publishedAt?: string;
   sourceFormat?: 'search_snippet' | 'full_document' | 'partial_document' | 'section' | 'abstract' | 'inaccessible';
+  documentId?: string;
+  section?: string;
+  pageStart?: number;
+  pageEnd?: number;
+  retrievalCheckpoint?: string;
   sourceCategory?: 'primary_candidate' | 'secondary_candidate' | 'tertiary_candidate' | 'institutional' | 'unknown';
 };
 
@@ -230,17 +244,27 @@ export function buildEvidenceLedger(
     id: `C${index + 1}`,
     kind: 'request_context' as const,
     label: `${item.sourceType}: ${item.label}`.slice(0, 300),
+    displayLabel: item.label,
     content: item.content,
     sourceType: item.sourceType,
     reference: item.label,
+    source: item.source,
+    translation: item.translation,
+    subject: item.subject,
+    retrievalMethod: item.retrievalMethod,
+    retrievalClassification: item.retrievalClassification,
+    evidence: item.evidence,
   }));
   const external = sources.map((source) => ({
     id: source.id,
     kind: 'retrieved_source' as const,
     label: `${source.title} (${source.url})`.slice(0, 500),
+    displayLabel: source.title,
     content: source.excerpt,
     sourceType: 'research',
     reference: source.url,
+    title: source.title,
+    url: source.url,
     publisher: source.publisher,
     author: source.author,
     publishedAt: source.publishedAt,

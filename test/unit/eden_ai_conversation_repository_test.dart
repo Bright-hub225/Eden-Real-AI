@@ -89,14 +89,14 @@ void main() {
       'archived_at': null,
     }, userId: 'user-1');
 
+    expect(payload['user_id'], 'user-1');
     expect(payload['is_incognito'], isFalse);
     expect(payload['metadata'], {
       'context_summary': 'A short context',
-      'folder_id': 'folder-1',
     });
+    expect(payload['folder_id'], 'folder-1');
     expect(payload.keys, isNot(contains('incognito')));
     expect(payload.keys, isNot(contains('context_summary')));
-    expect(payload.keys, isNot(contains('folder_id')));
   });
 
   test('conversation cloud retrieval restores both privacy values and metadata',

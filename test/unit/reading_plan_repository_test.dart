@@ -406,7 +406,7 @@ void main() {
     expect(
       Sqflite.firstIntValue(
           await migratedDatabase.rawQuery('PRAGMA user_version')),
-      11,
+      UserDatabaseService.version,
     );
   });
 
@@ -543,7 +543,7 @@ void main() {
     database = await service.open();
     expect(
       Sqflite.firstIntValue(await database.rawQuery('PRAGMA user_version')),
-      11,
+      UserDatabaseService.version,
     );
     for (final entry in expectedCounts.entries) {
       expect(
@@ -609,7 +609,7 @@ void main() {
     database = await service.open();
     expect(
       Sqflite.firstIntValue(await database.rawQuery('PRAGMA user_version')),
-      11,
+      UserDatabaseService.version,
     );
     for (final entry in expectedCounts.entries) {
       expect(

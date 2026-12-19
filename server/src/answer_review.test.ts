@@ -244,6 +244,69 @@ describe('answer claim verification and quality evaluation', () => {
     expect(result?.status).toBe('pass_with_limitations');
   });
 
+  it('preserves context and external-source provenance in the evidence ledger', () => {
+    const request = parseEdenRequest({
+      mode: 'research',
+      question: 'Compare the supplied Scripture with the archive report.',
+      context: [{
+        sourceType: 'scripture',
+        label: 'John 3:16',
+        content: 'For God so loved the world.',
+        translation: 'KJV',
+        source: 'local Bible database',
+        subject: 'Scripture passage',
+        retrievalMethod: 'local lookup',
+        retrievalClassification: 'verified',
+      }],
+    });
+    const evidence = buildEvidenceLedger(request, [{
+      id: 'S1',
+      title: 'Archive report',
+      url: 'https://archive.example.org/report',
+      publisher: 'Archive publisher',
+      author: 'A. Researcher',
+      publishedAt: '2026-01-02',
+      excerpt: 'The archive report records the event.',
+      sourceFormat: 'search_snippet',
+      documentId: 'archive-report-1',
+      section: 'overview',
+      pageStart: 2,
+      pageEnd: 3,
+      retrievalCheckpoint: 'search:1',
+      sourceCategory: 'institutional',
+    }]);
+
+    expect(evidence[0]).toMatchObject({
+      kind: 'request_context',
+      displayLabel: 'John 3:16',
+      reference: 'John 3:16',
+      sourceType: 'scripture',
+      source: 'local Bible database',
+      translation: 'KJV',
+      subject: 'Scripture passage',
+      retrievalMethod: 'local lookup',
+      retrievalClassification: 'verified',
+    });
+    expect(evidence[1]).toMatchObject({
+      kind: 'retrieved_source',
+      displayLabel: 'Archive report',
+      reference: 'https://archive.example.org/report',
+      sourceType: 'research',
+      title: 'Archive report',
+      url: 'https://archive.example.org/report',
+      publisher: 'Archive publisher',
+      author: 'A. Researcher',
+      publishedAt: '2026-01-02',
+      sourceFormat: 'search_snippet',
+      documentId: 'archive-report-1',
+      section: 'overview',
+      pageStart: 2,
+      pageEnd: 3,
+      retrievalCheckpoint: 'search:1',
+      sourceCategory: 'institutional',
+    });
+  });
+
   it('requires a correction action and explicit completeness dimensions before retrying', () => {
     const invalid = parseAnswerReview(JSON.stringify({
       claims: [],
@@ -462,7 +525,6 @@ describe('answer claim verification and quality evaluation', () => {
         claims: [],
         dimensions: [],
         deficiencies: [],
-        correctiveAction: null,
         retryJustified: false,
         deliverComplete: true,
       },
