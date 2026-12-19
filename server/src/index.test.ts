@@ -33,7 +33,7 @@ const config: GatewayConfig = {
   supabaseUrl: 'https://supabase.example.test',
   supabaseServiceRoleKey: 'service-role-key',
   openAiApiKey: 'provider-key',
-  openAiModel: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+  openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
   openAiBaseUrl: 'https://openrouter.ai/api/v1',
   edenAllowedOrigin: '*',
 };

@@ -10,6 +10,8 @@ export type GatewayConfig = {
   tavilyBaseUrl?: string;
 };
 
+export const NVIDIA_NEMOTRON_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const required = (name: string): string => {
     const value = env[name]?.trim();
@@ -17,13 +19,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     return value;
   };
 
+  const openAiBaseUrl = parseHttpUrl(required('OPENAI_BASE_URL'), 'OPENAI_BASE_URL').replace(/\/+$/, '');
+
   return {
     port: parsePort(required('PORT')),
     supabaseUrl: parseHttpUrl(required('SUPABASE_URL'), 'SUPABASE_URL', true),
     supabaseServiceRoleKey: required('SUPABASE_SERVICE_ROLE_KEY'),
     openAiApiKey: required('OPENAI_API_KEY'),
-    openAiModel: required('OPENAI_MODEL'),
-    openAiBaseUrl: parseHttpUrl(required('OPENAI_BASE_URL'), 'OPENAI_BASE_URL').replace(/\/+$/, ''),
+    openAiModel: resolveProviderModel(openAiBaseUrl, required('OPENAI_MODEL')),
+    openAiBaseUrl,
     edenAllowedOrigin: parseAllowedOrigin(required('EDEN_ALLOWED_ORIGIN')),
     tavilyApiKey: env.TAVILY_API_KEY?.trim() || undefined,
     tavilyBaseUrl: parseHttpUrl(
@@ -31,6 +35,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       'TAVILY_BASE_URL',
     ).replace(/\/+$/, ''),
   };
+}
+
+export function resolveProviderModel(baseUrl: string, model: string): string {
+  const configuredModel = model.trim();
+
+  if (
+    isNvidiaProvider(baseUrl)
+    && configuredModel === `${NVIDIA_NEMOTRON_MODEL}:free`
+  ) {
+    return NVIDIA_NEMOTRON_MODEL;
+  }
+
+  return configuredModel;
+}
+
+export function isNvidiaProvider(baseUrl: string): boolean {
+  return new URL(baseUrl).hostname.toLowerCase() === 'integrate.api.nvidia.com';
 }
 
 function parsePort(value: string): number {

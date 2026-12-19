@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from './config.js';
+import { loadConfig, NVIDIA_NEMOTRON_MODEL } from './config.js';
 
 const validEnvironment = {
   PORT: '8787',
@@ -45,6 +45,26 @@ describe('gateway configuration', () => {
     })).toMatchObject({
       openAiBaseUrl: 'http://localhost:8080/v1',
       edenAllowedOrigin: 'http://127.0.0.1:3000',
+    });
+  });
+
+  it('uses the documented NVIDIA model without changing OpenRouter model identifiers', () => {
+    expect(loadConfig({
+      ...validEnvironment,
+      OPENAI_BASE_URL: 'https://integrate.api.nvidia.com/v1/',
+      OPENAI_MODEL: `${NVIDIA_NEMOTRON_MODEL}:free`,
+    })).toMatchObject({
+      openAiBaseUrl: 'https://integrate.api.nvidia.com/v1',
+      openAiModel: NVIDIA_NEMOTRON_MODEL,
+    });
+
+    expect(loadConfig({
+      ...validEnvironment,
+      OPENAI_BASE_URL: 'https://openrouter.ai/api/v1',
+      OPENAI_MODEL: 'meta-llama/llama-3.3-70b-instruct:free',
+    })).toMatchObject({
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
     });
   });
 

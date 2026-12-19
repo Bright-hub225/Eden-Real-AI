@@ -3,6 +3,7 @@ import {
   currentProviderStage,
   recordRequestStage,
 } from './performance_telemetry.js';
+import { isNvidiaProvider } from './config.js';
 
 export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 export type ProviderStreamEvent =
@@ -128,7 +129,12 @@ export async function streamProviderAnswer(
         authorization: `Bearer ${apiKey}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ model, messages, stream: true, stream_options: { include_usage: true } }),
+      body: JSON.stringify({
+        model,
+        messages,
+        stream: true,
+        ...(!isNvidiaProvider(baseUrl) ? { stream_options: { include_usage: true } } : {}),
+      }),
     });
   } catch (error) {
     throw new ProviderRequestError('AI provider request failed', {

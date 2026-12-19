@@ -5,6 +5,7 @@ import {
   ProviderRequestError,
   streamProviderAnswer,
 } from './provider.js';
+import { NVIDIA_NEMOTRON_MODEL } from './config.js';
 import {
   RequestPerformanceTelemetry,
   withProviderStage,
@@ -235,6 +236,76 @@ describe('OpenAI-compatible stream parser', () => {
     expect(completion.success).toBe(false);
   });
 
+  it('sends the documented NVIDIA model to the exact authenticated streaming endpoint', async () => {
+    const messages = [{ role: 'user' as const, content: 'Say hello.' }];
+    let requestUrl = '';
+    let requestInit: RequestInit | undefined;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      requestUrl = String(input);
+      requestInit = init;
+      return new Response('data: [DONE]\n\n', {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    const events = await streamProviderAnswer(
+      messages,
+      {
+        apiKey: 'nvidia-test-key',
+        model: NVIDIA_NEMOTRON_MODEL,
+        baseUrl: 'https://integrate.api.nvidia.com/v1/',
+      },
+      new AbortController().signal,
+    );
+    await collectProviderEvents(events);
+
+    expect(requestUrl).toBe('https://integrate.api.nvidia.com/v1/chat/completions');
+    expect(requestInit?.method).toBe('POST');
+    expect(requestInit?.headers).toEqual({
+      authorization: 'Bearer nvidia-test-key',
+      'content-type': 'application/json',
+    });
+    expect(JSON.parse(String(requestInit?.body))).toEqual({
+      model: NVIDIA_NEMOTRON_MODEL,
+      messages,
+      stream: true,
+    });
+  });
+
+  it('keeps OpenRouter model names and stream options isolated from NVIDIA', async () => {
+    const messages = [{ role: 'user' as const, content: 'Say hello.' }];
+    let requestUrl = '';
+    let requestInit: RequestInit | undefined;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      requestUrl = String(input);
+      requestInit = init;
+      return new Response('data: [DONE]\n\n', {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    const events = await streamProviderAnswer(
+      messages,
+      {
+        apiKey: 'openrouter-test-key',
+        model: 'meta-llama/llama-3.3-70b-instruct:free',
+        baseUrl: 'https://openrouter.ai/api/v1/',
+      },
+      new AbortController().signal,
+    );
+    await collectProviderEvents(events);
+
+    expect(requestUrl).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(JSON.parse(String(requestInit?.body))).toEqual({
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      messages,
+      stream: true,
+      stream_options: { include_usage: true },
+    });
+  });
+
   it('rejects a truncated stream that ends after tokens but before DONE', async () => {
     vi.stubGlobal(
       'fetch',
@@ -248,7 +319,7 @@ describe('OpenAI-compatible stream parser', () => {
       [{ role: 'user', content: 'Say hello.' }],
       {
         apiKey: 'test-api-key',
-        model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+        model: 'meta-llama/llama-3.3-70b-instruct:free',
         baseUrl: 'https://openrouter.ai/api/v1',
       },
       new AbortController().signal,
@@ -319,7 +390,7 @@ describe('OpenAI-compatible stream parser', () => {
       [{ role: 'user', content: 'Say hello.' }],
       {
         apiKey: 'test-api-key',
-        model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+        model: 'meta-llama/llama-3.3-70b-instruct:free',
         baseUrl: 'https://openrouter.ai/api/v1',
       },
       new AbortController().signal,
@@ -348,7 +419,7 @@ describe('OpenAI-compatible stream parser', () => {
       [{ role: 'user', content: 'Say hello.' }],
       {
         apiKey: 'test-api-key',
-        model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+        model: 'meta-llama/llama-3.3-70b-instruct:free',
         baseUrl: 'https://openrouter.ai/api/v1',
       },
       new AbortController().signal,
@@ -358,7 +429,7 @@ describe('OpenAI-compatible stream parser', () => {
     expect(error).toMatchObject({
       provider: 'openai-compatible',
       baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+      model: 'meta-llama/llama-3.3-70b-instruct:free',
       status: 401,
       hasApiKey: true,
       errorName: 'authentication_error',
