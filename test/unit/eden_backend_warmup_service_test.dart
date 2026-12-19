@@ -52,7 +52,7 @@ void main() {
         countRequest: () => requestCount++,
         clock: () => now,
         gatewayUrl:
-            'https://wanderingbrook-c73ce.app.onebit.ng/api/eden-ai/stream',
+            'https://icyfirefly-214ef.app.onebit.ng/api/eden-ai/stream',
         healthRequest: (uri, _) async {
           requestedUri = uri;
           requestCount++;
@@ -64,7 +64,7 @@ void main() {
 
       expect(
         requestedUri,
-        Uri.parse('https://wanderingbrook-c73ce.app.onebit.ng/health'),
+        Uri.parse('https://icyfirefly-214ef.app.onebit.ng/health'),
       );
       expect(service.state, EdenBackendState.ready);
     });

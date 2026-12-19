@@ -53,3 +53,6 @@ assets/database/EDEN_BIBLE_FINAL_RESEARCH_1.0.db
 
 # Local Flutter compile-time client configuration
 /config/eden.local.json
+
+# Local database backups may contain private records.
+/database-backups/

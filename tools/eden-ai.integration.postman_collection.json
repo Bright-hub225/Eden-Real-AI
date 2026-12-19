@@ -1,0 +1,334 @@
+{
+  "info": {
+    "_postman_id": "bc1507af-6a79-4625-96b6-6b19a4e42ebe",
+    "name": "Eden AI integration (safe template)",
+    "description": "Prepared from the current backend routes. The gateway exposes GET /health and POST /api/eden-ai/stream; conversation and research persistence are exercised through the stream request. No credentials are embedded.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "backendUrl", "value": "https://icyfirefly-214ef.app.onebit.ng" },
+    { "key": "supabaseUrl", "value": "" },
+    { "key": "supabaseAnonKey", "value": "" },
+    { "key": "supabaseAccessToken", "value": "" },
+    { "key": "userId", "value": "" },
+    { "key": "conversationId", "value": "" },
+    { "key": "researchSessionId", "value": "" },
+    { "key": "researchFinalizationObserved", "value": "" },
+    { "key": "otherUserConversationId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Health check",
+      "request": {
+        "method": "GET",
+        "url": "{{backendUrl}}/health"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('health returns 200', function () { pm.response.to.have.status(200); });",
+              "pm.test('health reports ok', function () { pm.expect(pm.response.json().status).to.eql('ok'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Authentication rejection",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"ask\",\n  \"question\": \"This request must be rejected because it has no bearer token.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('missing token is rejected with 401', function () { pm.response.to.have.status(401); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Ask mode - create conversation and persist messages",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"ask\",\n  \"depth\": \"standard\",\n  \"question\": \"In a few sentences, explain how photosynthesis works.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const events = pm.response.text().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));",
+              "const conversation = events.find((event) => event.type === 'conversation' && event.id);",
+              "if (conversation) pm.environment.set('conversationId', conversation.id);",
+              "pm.test('Ask request completed', function () { pm.response.to.have.status(200); pm.expect(events.some((event) => event.type === 'completed')).to.eql(true); });",
+              "pm.test('Ask persisted a conversation', function () { pm.expect(conversation, 'conversation event').to.be.ok; });",
+              "pm.test('NDJSON stream was returned', function () { pm.expect(pm.response.headers.get('Content-Type')).to.include('application/x-ndjson'); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Study mode - same conversation",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"study\",\n  \"depth\": \"deep\",\n  \"conversationId\": \"{{conversationId}}\",\n  \"question\": \"Explain the role of chlorophyll in photosynthesis.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const events = pm.response.text().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));",
+              "pm.test('Study request completes', function () { pm.response.to.have.status(200); pm.expect(events.some((event) => event.type === 'completed')).to.eql(true); });",
+              "pm.test('Study response identifies the existing conversation', function () { pm.expect(events.some((event) => event.type === 'conversation' && event.id === pm.environment.get('conversationId'))).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Research mode - persistence, checkpoint, and finalization",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"research\",\n  \"depth\": \"deep\",\n  \"researchOption\": \"theme_analysis\",\n  \"question\": \"Assess the theme of exile and return in the book of Ezra, distinguishing textual observations from interpretation.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const events = pm.response.text().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));",
+              "const conversation = events.find((event) => event.type === 'conversation' && event.id);",
+              "const checkpoint = events.find((event) => event.type === 'research_step' && event.step === 'investigation_checkpoint_saved' && event.data && event.data.investigationId);",
+              "if (conversation) pm.environment.set('conversationId', conversation.id);",
+              "if (checkpoint) { pm.environment.set('researchSessionId', checkpoint.data.investigationId); pm.environment.set('researchFinalizationObserved', 'true'); }",
+              "pm.test('Research request completes', function () { pm.response.to.have.status(200); pm.expect(events.some((event) => event.type === 'completed')).to.eql(true); });",
+              "pm.test('Research persistence emits lifecycle events', function () { pm.expect(events.some((event) => event.type === 'research_step')).to.eql(true); });",
+              "pm.test('Research investigation is finalized when backend reports completion', function () { const completion = events.find((event) => event.type === 'research_step' && event.step === 'generation_completed'); pm.expect(completion, 'generation_completed event').to.be.ok; if (completion.data.investigationStatus === 'completed') pm.expect(checkpoint, 'finalized checkpoint event').to.be.ok; });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Conversation continuation",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"ask\",\n  \"conversationId\": \"{{conversationId}}\",\n  \"question\": \"Relate that explanation to why leaves appear green.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const events = pm.response.text().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));",
+              "pm.test('continuation completes on the same conversation', function () { pm.response.to.have.status(200); pm.expect(events.some((event) => event.type === 'completed')).to.eql(true); pm.expect(events.some((event) => event.type === 'conversation' && event.id === pm.environment.get('conversationId'))).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Research continuation (requires saved researchSessionId)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"research\",\n  \"conversationId\": \"{{conversationId}}\",\n  \"resumeInvestigationId\": \"{{researchSessionId}}\",\n  \"question\": \"Continue the saved investigation and clarify the strongest textual evidence.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "const events = pm.response.text().split(/\\r?\\n/).filter(Boolean).map((line) => JSON.parse(line));",
+              "pm.test('saved research continuation completes', function () { pm.response.to.have.status(200); pm.expect(events.some((event) => event.type === 'completed')).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Verify persisted messages (owner-scoped Supabase REST)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "apikey", "value": "{{supabaseAnonKey}}" },
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" }
+        ],
+        "url": "{{supabaseUrl}}/rest/v1/ai_messages?select=id,role,sequence_number,created_at&conversation_id=eq.{{conversationId}}&user_id=eq.{{userId}}&order=sequence_number.asc"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('own message rows are readable', function () { pm.response.to.have.status(200); pm.expect(pm.response.json()).to.be.an('array').that.is.not.empty; });",
+              "pm.test('message sequence values are present', function () { pm.expect(pm.response.json().every((row) => Number.isInteger(row.sequence_number))).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Verify persisted research checkpoint and finalization",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "apikey", "value": "{{supabaseAnonKey}}" },
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" }
+        ],
+        "url": "{{supabaseUrl}}/rest/v1/research_sessions?select=id,status,completed_at,investigation_revision&user_id=eq.{{userId}}&id=eq.{{researchSessionId}}"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('own research session is readable', function () { pm.response.to.have.status(200); pm.expect(pm.response.json()).to.be.an('array'); });",
+              "if (pm.response.code === 200 && pm.environment.get('researchFinalizationObserved') === 'true') pm.test('completed checkpoint finalized in database', function () { const row = pm.response.json()[0]; pm.expect(row, 'research session row').to.be.ok; pm.expect(row.status).to.eql('completed'); pm.expect(row.completed_at).to.be.ok; });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Verify persisted investigation items",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "apikey", "value": "{{supabaseAnonKey}}" },
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" }
+        ],
+        "url": "{{supabaseUrl}}/rest/v1/research_investigation_items?select=id,item_type,item_key,created_at,updated_at&user_id=eq.{{userId}}&session_id=eq.{{researchSessionId}}&order=item_type.asc,item_key.asc"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('own investigation items are readable', function () { pm.response.to.have.status(200); pm.expect(pm.response.json()).to.be.an('array'); });",
+              "if (pm.response.code === 200 && pm.environment.get('researchFinalizationObserved') === 'true') pm.test('finalized investigation has persisted items', function () { pm.expect(pm.response.json()).to.be.an('array').that.is.not.empty; });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Ownership isolation (requires another user's conversation UUID)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"mode\": \"ask\",\n  \"conversationId\": \"{{otherUserConversationId}}\",\n  \"question\": \"This cross-owner access attempt must be denied.\"\n}",
+          "options": { "raw": { "language": "json" } }
+        },
+        "url": "{{backendUrl}}/api/eden-ai/stream"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('cross-owner conversation access is denied', function () { pm.response.to.have.status(403); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Verify own usage telemetry (Supabase REST, optional)",
+      "request": {
+        "method": "GET",
+        "header": [
+          { "key": "apikey", "value": "{{supabaseAnonKey}}" },
+          { "key": "Authorization", "value": "Bearer {{supabaseAccessToken}}" }
+        ],
+        "url": "{{supabaseUrl}}/rest/v1/ai_usage_events?select=id,event_type,conversation_id,created_at&user_id=eq.{{userId}}&event_type=eq.eden_ai_request&order=created_at.desc&limit=10"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test('own usage telemetry is readable under the owner policy', function () { pm.response.to.have.status(200); pm.expect(pm.response.json()).to.be.an('array'); });",
+              "if (pm.response.code === 200 && pm.response.json().length === 0) console.warn('No matching usage rows yet; first complete an authenticated AI request and verify userId matches the token subject.');"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -92,13 +92,40 @@ begin
       add constraint research_sessions_user_conversation_fkey
       foreign key (user_id, conversation_id)
       references public.ai_conversations (user_id, id)
-      on delete cascade;
+      on delete set null (conversation_id);
   end if;
 end;
 $$;
 
 create index if not exists idx_research_sessions_user_conversation_status
   on public.research_sessions (user_id, conversation_id, status, updated_at desc);
+
+do $$
+begin
+  if exists (
+    select 1
+    from public.research_session_items i
+    join public.research_sessions s on s.id = i.session_id
+    where i.user_id <> s.user_id
+  ) then
+    raise exception
+      'Existing research_session_items contain sessions owned by another user; resolve these rows before adding ownership constraints';
+  end if;
+
+  if not exists (
+    select 1
+    from pg_constraint
+    where conrelid = 'public.research_session_items'::regclass
+      and conname = 'research_session_items_user_session_fkey'
+  ) then
+    alter table public.research_session_items
+      add constraint research_session_items_user_session_fkey
+      foreign key (user_id, session_id)
+      references public.research_sessions (user_id, id)
+      on delete cascade;
+  end if;
+end;
+$$;
 
 create table if not exists public.research_events (
   id uuid primary key default gen_random_uuid(),
@@ -242,12 +269,12 @@ begin
 
   update public.ai_messages
   set content = p_question,
-      metadata = jsonb_build_object('mode', p_mode)
+      metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('mode', p_mode)
   where id = user_message_id;
 
   update public.ai_messages
   set content = p_answer,
-      metadata = jsonb_build_object('model', p_model)
+      metadata = coalesce(metadata, '{}'::jsonb) || jsonb_build_object('model', p_model)
   where id = assistant_message_id;
 
   update public.ai_conversations
@@ -289,7 +316,7 @@ begin
     or p_session_id is null
     or p_expected_revision is null
     or p_expected_revision < 0
-    or p_expected_revision = 9223372036854775807
+    or p_expected_revision >= 9007199254740991
     or jsonb_typeof(p_state) is distinct from 'object'
     or p_state->>'id' is distinct from p_session_id::text
     or jsonb_typeof(p_items) is distinct from 'array'
@@ -401,7 +428,7 @@ begin
     or p_session_id is null
     or p_expected_revision is null
     or p_expected_revision < 0
-    or p_expected_revision = 9223372036854775807
+    or p_expected_revision >= 9007199254740991
     or jsonb_typeof(p_state) is distinct from 'object'
     or p_state->>'id' is distinct from p_session_id::text
     or p_state->>'status' is distinct from 'completed'
@@ -587,3 +614,5 @@ begin
   return new;
 end;
 $$;
+
+notify pgrst, 'reload schema';

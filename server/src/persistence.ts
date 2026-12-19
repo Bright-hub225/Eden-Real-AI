@@ -581,9 +581,26 @@ export class SupabasePersistence implements GatewayPersistence {
 
     if (error) throw wrapSupabaseError(error, 'select', 'ai_messages', 'Message sequence lookup failed');
 
-    const highestSequence = Array.isArray(data) && data.length > 0 && typeof data[0]?.sequence_number === 'number'
-      ? data[0].sequence_number
-      : 0;
+    if (!Array.isArray(data) || data.length > 1) {
+      throw new SupabasePersistenceError(
+        'Message sequence lookup returned an invalid result',
+        { operation: 'select', table: 'ai_messages' },
+      );
+    }
+
+    const highestSequence = data.length === 0 ? 0 : data[0]?.sequence_number;
+    if (typeof highestSequence !== 'number' || !isPostgresInteger(highestSequence)) {
+      throw new SupabasePersistenceError(
+        'Message sequence lookup returned an invalid sequence number',
+        { operation: 'select', table: 'ai_messages' },
+      );
+    }
+    if (highestSequence === POSTGRES_INTEGER_MAX) {
+      throw new SupabasePersistenceError(
+        'Conversation has reached the supported message sequence limit',
+        { operation: 'insert', table: 'ai_messages' },
+      );
+    }
 
     return highestSequence + 1;
   }

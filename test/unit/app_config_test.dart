@@ -15,7 +15,7 @@ void main() {
 
     test('accepts the complete OneBit streaming endpoint', () {
       const gatewayUrl =
-          'https://wanderingbrook-c73ce.app.onebit.ng/api/eden-ai/stream';
+          'https://icyfirefly-214ef.app.onebit.ng/api/eden-ai/stream';
 
       expect(
         AppConfig.isValidEdenGatewayUrl(gatewayUrl, requireHttps: true),
@@ -23,7 +23,7 @@ void main() {
       );
       expect(
         AppConfig.healthUriForGateway(gatewayUrl, requireHttps: true),
-        Uri.parse('https://wanderingbrook-c73ce.app.onebit.ng/health'),
+        Uri.parse('https://icyfirefly-214ef.app.onebit.ng/health'),
       );
     });
 

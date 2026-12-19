@@ -1,5 +1,5 @@
 {
   "SUPABASE_URL": "https://<project-ref>.supabase.co",
   "SUPABASE_ANON_KEY": "<publishable-or-anon-key>",
-  "EDEN_GATEWAY_URL": "https://wanderingbrook-c73ce.app.onebit.ng/api/eden-ai/stream"
+  "EDEN_GATEWAY_URL": "https://icyfirefly-214ef.app.onebit.ng/api/eden-ai/stream"
 }

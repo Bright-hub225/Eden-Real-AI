@@ -1082,6 +1082,51 @@ describe('Supabase persistence', () => {
     });
   });
 
+  it('rejects message persistence when the int4 sequence range is exhausted', async () => {
+    const persistence = new SupabasePersistence({
+      port: 3000,
+      supabaseUrl: 'https://example.supabase.co',
+      supabaseServiceRoleKey: 'service-role-key',
+      openAiApiKey: 'provider-key',
+      openAiModel: 'test-model',
+      openAiBaseUrl: 'https://openrouter.ai/api/v1',
+      edenAllowedOrigin: 'https://example.com',
+    });
+    let insertCalled = false;
+    (persistence as any).client = {
+      from: (table: string) => {
+        if (table !== 'ai_messages') throw new Error(`Unexpected table: ${table}`);
+        return {
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: [{ sequence_number: 2_147_483_647 }],
+                    error: null,
+                  }),
+                }),
+              }),
+            }),
+          }),
+          insert: () => {
+            insertCalled = true;
+            throw new Error('Must not insert an out-of-range sequence');
+          },
+        };
+      },
+    };
+
+    await expect(
+      persistence.saveMessage('user-123', 'conversation-1', 'user', 'Hello'),
+    ).rejects.toMatchObject({
+      name: 'SupabasePersistenceError',
+      operation: 'insert',
+      table: 'ai_messages',
+    } satisfies Partial<SupabasePersistenceError>);
+    expect(insertCalled).toBe(false);
+  });
+
   it('replaces a saved message turn through the atomic database operation', async () => {
     const persistence = new SupabasePersistence({
       port: 3000,

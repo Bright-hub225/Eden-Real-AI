@@ -32,9 +32,25 @@ describe('Supabase reconciliation migration contract', () => {
     );
     expect(coreMigration.match(
       /foreign key\s*\(user_id,\s*session_id\)\s*references public\.research_sessions\s*\(user_id,\s*id\)/gi,
-    )).toHaveLength(2);
+    )).toHaveLength(3);
     expect(coreMigration).toMatch(/research_events_user_session_fkey/i);
     expect(coreMigration).toMatch(/research_investigation_items_user_session_fkey/i);
+    expect(coreMigration).toMatch(/research_session_items_user_session_fkey/i);
+    expect(coreMigration).toMatch(/Existing research_session_items contain sessions owned by another user/i);
+  });
+
+  it('preserves legacy research when a conversation is deleted and retains message metadata', () => {
+    expect(coreMigration).toMatch(
+      /add constraint research_sessions_user_conversation_fkey[\s\S]*?on delete set null\s*\(conversation_id\)/i,
+    );
+    expect(coreMigration).toMatch(
+      /set content = p_question,\s*metadata = coalesce\(metadata,\s*'\{\}'::jsonb\)\s*\|\|\s*jsonb_build_object\('mode',\s*p_mode\)/i,
+    );
+    expect(coreMigration).toMatch(
+      /set content = p_answer,\s*metadata = coalesce\(metadata,\s*'\{\}'::jsonb\)\s*\|\|\s*jsonb_build_object\('model',\s*p_model\)/i,
+    );
+    expect(coreMigration.match(/p_expected_revision >= 9007199254740991/g)).toHaveLength(2);
+    expect(coreMigration).not.toMatch(/\b(drop\s+table|drop\s+column|truncate|delete\s+from)\b/i);
   });
 
   it('keeps elevated RPCs restricted and validates research checkpoint input', () => {
