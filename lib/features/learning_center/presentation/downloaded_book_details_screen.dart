@@ -198,11 +198,21 @@ class _DownloadedBookDetails extends ConsumerWidget {
         SizedBox(
           height: 52,
           child: FilledButton.icon(
-            onPressed: available ? () => _openBook(context, ref, book) : null,
+            onPressed: available
+                ? () => _openBook(context, book)
+                : null,
             icon: const Icon(Icons.picture_as_pdf_outlined),
             label: const Text('Open PDF in reader'),
           ),
         ),
+        if (available) ...[
+          const SizedBox(height: EdenSpacing.sm),
+          OutlinedButton.icon(
+            onPressed: () => _saveToDevice(context, ref, book),
+            icon: const Icon(Icons.save_alt_outlined),
+            label: const Text('Save PDF to device'),
+          ),
+        ],
         if (entry.fileStatus == LearningBookFileStatus.missing) ...[
           const SizedBox(height: EdenSpacing.sm),
           OutlinedButton.icon(
@@ -221,20 +231,34 @@ class _DownloadedBookDetails extends ConsumerWidget {
     );
   }
 
-  Future<void> _openBook(
+  void _openBook(BuildContext context, DownloadedBook book) {
+    context.push('/learning-center/reader/${book.id}');
+  }
+
+  Future<void> _saveToDevice(
     BuildContext context,
     WidgetRef ref,
     DownloadedBook book,
   ) async {
     try {
-      await ref.read(downloadedBookLibraryServiceProvider).openBook(book.id);
-      _invalidateLibrary(ref);
+      final saved = await ref
+          .read(downloadedBookLibraryServiceProvider)
+          .exportBookToDevice(book.id);
+      if (saved && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('PDF saved to the selected folder.')),
+        );
+      }
     } on LearningBookOpenException catch (error) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text(error.message)),
       );
-      if (error.wasLaunched) _invalidateLibrary(ref);
+    } on LearningBookExportException catch (error) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(error.message)),
+      );
     }
   }
 
@@ -335,13 +359,6 @@ class _MetadataCard extends StatelessWidget {
               .toList(growable: false),
         ),
       );
-}
-
-void _invalidateLibrary(WidgetRef ref) {
-  ref
-    ..invalidate(downloadedBooksProvider)
-    ..invalidate(downloadedBookLibraryProvider)
-    ..invalidate(learningCenterStorageReportProvider);
 }
 
 String _fileStatusLabel(LearningBookFileStatus status) => switch (status) {

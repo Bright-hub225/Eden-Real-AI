@@ -10,6 +10,7 @@ import 'package:eden_bible/features/learning_center/presentation/learning_center
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 
 DownloadedBookLibraryEntry _entry({
   required int id,
@@ -74,6 +75,59 @@ Widget _app({
     );
 
 void main() {
+  testWidgets('tapping an available library book opens its PDF reader',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final entry = _entry(
+      id: 21,
+      title: 'Book that opens',
+      downloadedAt: DateTime.utc(2026, 12, 1),
+    );
+    final router = GoRouter(
+      initialLocation: '/library',
+      routes: [
+        GoRoute(
+          path: '/library',
+          builder: (_, __) => const Scaffold(
+            body: DownloadedBooksScreen(),
+          ),
+        ),
+        GoRoute(
+          path: '/learning-center/reader/:id',
+          builder: (_, state) => Scaffold(
+            body: Text('Reader for ${state.pathParameters['id']}'),
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          downloadedBookLibraryProvider.overrideWith((ref) async => [entry]),
+          learningCenterStorageReportProvider.overrideWith(
+            (ref) async => LearningCenterStorageReport(
+              books: [entry],
+              untrackedFiles: const [],
+            ),
+          ),
+        ],
+        child: MaterialApp.router(routerConfig: router),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Book that opens'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Reader for 21'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('downloaded library searches and sorts local book records',
       (tester) async {
     tester.view.physicalSize = const Size(800, 1800);
@@ -98,7 +152,7 @@ void main() {
     ));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining("Eden Bible's private app storage"),
+    expect(find.textContaining('Downloaded PDFs stay in Eden'),
         findsOneWidget);
     expect(
       tester.getTopLeft(find.text('Alpha Study').first).dy,

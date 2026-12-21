@@ -833,10 +833,14 @@ class _ProfileAvatar extends StatelessWidget {
                   decoration: BoxDecoration(
                       color: Theme.of(context).colorScheme.primary,
                       shape: BoxShape.circle),
-                  child: const Padding(
-                      padding: EdgeInsets.all(12),
-                      child: Icon(Icons.more_horiz,
-                          size: 24, color: Colors.white)),
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Icon(
+                      Icons.more_horiz,
+                      size: 24,
+                      color: Theme.of(context).colorScheme.onPrimary,
+                    ),
+                  ),
                 ),
               ),
             ),

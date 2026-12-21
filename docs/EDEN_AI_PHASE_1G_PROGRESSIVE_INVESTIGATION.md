@@ -2,6 +2,17 @@
 
 ## Phase 1H closure update
 
+- Added provider-page pagination metadata and stable offset traversal for supported Tavily search pages.
+- Removed the former answer-review claim, quote, deficiency, and review-output ceilings.
+- Added a production hierarchical synthesis builder for evidence, source findings, topics, cross-topic synthesis, and final synthesis checkpoints.
+- Added structured contradiction kinds for direct factual conflicts, historical accounts, missing context, unsupported claims, unresolved disagreements, and existing interpretive/textual categories.
+- Added pending/running/paused status types while preserving interrupted, blocked, failed, completed, and partial states.
+- The native Node.js harness now exercises production compiled modules for hierarchy, checkpoints, contradiction classification, pagination, text extraction, and answer-review parsing.
+
+## Final implementation status
+
+**Phase 1G: FAIL.** Implementation is more complete, but mandatory acceptance is not satisfied: the system still lacks a real durable background worker or equivalent autonomous continuation mechanism, remote migration deployment is not established, and the complete Vitest suite remains blocked by quarantined esbuild.
+
 - Added persisted `synthesis` records to `InvestigationState`, supporting section, group, and final hierarchy nodes linked to evidence and parent summaries.
 - Added synthesis round-trip and interrupted-state tests, although Vitest execution is blocked in this Windows environment.
 - Review-gap retrieval now runs an answer revision using the expanded evidence ledger before reassessment.

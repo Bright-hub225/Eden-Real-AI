@@ -92,7 +92,7 @@ class _DownloadedBooksScreenState extends ConsumerState<DownloadedBooksScreen> {
           ),
           const SizedBox(height: EdenSpacing.sm),
           Text(
-            "Downloaded PDFs are stored in Eden Bible's private app storage, not necessarily in your device's Downloads folder. Your saved library does not depend on the catalogue being online.",
+            'Downloaded PDFs stay in Eden for offline reading. Select a book to open it here, or use its details to save a copy to Downloads or another folder on your device.',
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: Theme.of(context).colorScheme.onSurfaceVariant,
                 ),
@@ -159,7 +159,9 @@ class _DownloadedBooksScreenState extends ConsumerState<DownloadedBooksScreen> {
                   onDetails: () => context.push(
                     '/learning-center/downloads/${entry.book.id}',
                   ),
-                  onOpen: () => _openBook(context, entry),
+                  onOpen: () => context.push(
+                    '/learning-center/reader/${entry.book.id}',
+                  ),
                   onRemove: () => _confirmAndRemove(context, entry),
                 ),
               ),
@@ -205,32 +207,6 @@ class _DownloadedBooksScreenState extends ConsumerState<DownloadedBooksScreen> {
         });
     }
     return filtered;
-  }
-
-  Future<void> _openBook(
-    BuildContext context,
-    DownloadedBookLibraryEntry entry,
-  ) async {
-    try {
-      await ref
-          .read(downloadedBookLibraryServiceProvider)
-          .openBook(entry.book.id);
-      ref
-        ..invalidate(downloadedBooksProvider)
-        ..invalidate(downloadedBookLibraryProvider)
-        ..invalidate(learningCenterStorageReportProvider);
-    } on LearningBookOpenException catch (error) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error.message)),
-      );
-      if (error.wasLaunched) {
-        ref
-          ..invalidate(downloadedBooksProvider)
-          ..invalidate(downloadedBookLibraryProvider)
-          ..invalidate(learningCenterStorageReportProvider);
-      }
-    }
   }
 
   Future<void> _confirmAndRemove(
@@ -318,11 +294,14 @@ class _DownloadedBookCard extends ConsumerWidget {
       LearningBookFileStatus.unsafe => 'PDF path is unsafe',
     };
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(EdenSpacing.md),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+      child: InkWell(
+        onTap: fileAvailable ? onOpen : onDetails,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.all(EdenSpacing.md),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
             SizedBox(
               width: 82,
               child: LearningBookCover(
@@ -337,7 +316,7 @@ class _DownloadedBookCard extends ConsumerWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   InkWell(
-                    onTap: onDetails,
+                    onTap: fileAvailable ? onOpen : onDetails,
                     child: Text(
                       book.title,
                       style: Theme.of(context).textTheme.titleMedium?.copyWith(
@@ -421,7 +400,8 @@ class _DownloadedBookCard extends ConsumerWidget {
                 ],
               ),
             ),
-          ],
+            ],
+          ),
         ),
       ),
     );

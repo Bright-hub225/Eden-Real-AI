@@ -381,10 +381,15 @@ class _DownloadedBookTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(EdenSpacing.md),
-        child: Row(
-          children: [
+      child: InkWell(
+        onTap: () => context.push(book.localFileAvailable
+            ? '/learning-center/reader/${book.id}'
+            : '/learning-center/downloads/${book.id}'),
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.all(EdenSpacing.md),
+          child: Row(
+            children: [
             SizedBox(
               width: 54,
               child: LearningBookCover(
@@ -424,7 +429,8 @@ class _DownloadedBookTile extends StatelessWidget {
                   : Icons.error_outline,
               color: book.localFileAvailable ? colors.primary : colors.error,
             ),
-          ],
+            ],
+          ),
         ),
       ),
     );

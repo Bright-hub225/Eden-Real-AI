@@ -21,6 +21,7 @@ import '../../settings/domain/settings_state.dart';
 import '../domain/eden_ai_citation_display.dart';
 import '../domain/eden_ai_diagram.dart';
 import '../domain/eden_ai_models.dart';
+import 'eden_ai_account_menu.dart';
 import 'eden_ai_markdown.dart';
 import 'eden_ai_controller.dart';
 import 'eden_ai_diagram_view.dart';
@@ -173,85 +174,29 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
                 tooltip: 'Conversation history',
                 onPressed: _showHistory,
                 icon: const Icon(Icons.history_rounded)),
-            PopupMenuButton<String>(
-                enabled: !_isLoggingOut,
-                tooltip: 'Eden AI options',
-                onSelected: (value) {
-                  if (value == 'incognito') {
-                    controller.setIncognito(!chat.isIncognito);
-                  } else if (value == 'incognito_black') {
-                    controller.setIncognitoDarkBackground(true);
-                  } else if (value == 'incognito_white') {
-                    controller.setIncognitoDarkBackground(false);
-                  } else if (value == 'translation') {
-                    unawaited(
-                        _showTranslationPicker(controller, chat.translation));
-                  } else if (value == 'study_context') {
-                    unawaited(_showStudyContext(chat, controller));
-                  } else if (value == 'log_out') {
-                    unawaited(_logOut(controller));
-                  }
-                },
-                itemBuilder: (_) => [
-                      PopupMenuItem<String>(
-                        enabled: false,
-                        child: Text(
-                          'Signed in as ${authState.user?.email ?? 'Eden user'}',
-                        ),
-                      ),
-                      const PopupMenuDivider(height: 8),
-                      CheckedPopupMenuItem(
-                          value: 'incognito',
-                          checked: chat.isIncognito,
-                          child: const Text('Incognito mode')),
-                      if (chat.isIncognito) ...[
-                        const PopupMenuDivider(height: 8),
-                        CheckedPopupMenuItem(
-                            value: 'incognito_black',
-                            checked: chat.incognitoDarkBackground,
-                            child: const Text('Black background')),
-                        CheckedPopupMenuItem(
-                            value: 'incognito_white',
-                            checked: !chat.incognitoDarkBackground,
-                            child: const Text('White background')),
-                      ],
-                      const PopupMenuDivider(height: 8),
-                      PopupMenuItem(
-                        value: 'translation',
-                        child: ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          dense: true,
-                          visualDensity: VisualDensity.compact,
-                          minVerticalPadding: 0,
-                          leading: const Icon(Icons.translate_rounded),
-                          title: const Text('Bible translation'),
-                          subtitle: Text(chat.translation ?? 'Not selected'),
-                        ),
-                      ),
-                      const PopupMenuItem(
-                        value: 'study_context',
-                        child: ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          dense: true,
-                          visualDensity: VisualDensity.compact,
-                          minVerticalPadding: 0,
-                          leading: Icon(Icons.lock_outline_rounded),
-                          title: Text('Study context'),
-                        ),
-                      ),
-                      const PopupMenuDivider(height: 8),
-                      const PopupMenuItem(
-                        value: 'log_out',
-                        child: ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          dense: true,
-                          visualDensity: VisualDensity.compact,
-                          minVerticalPadding: 0,
-                          leading: Icon(Icons.logout_rounded),
-                          title: Text('Log out'),
-                        ),
-                      ),
-                    ]),
+            EdenAiAccountMenu(
+              email: authState.user?.email ?? 'Eden user',
+              translation: chat.translation,
+              isIncognito: chat.isIncognito,
+              incognitoDarkBackground: chat.incognitoDarkBackground,
+              enabled: !_isLoggingOut,
+              onSelected: (value) {
+                if (value == 'incognito') {
+                  controller.setIncognito(!chat.isIncognito);
+                } else if (value == 'incognito_black') {
+                  controller.setIncognitoDarkBackground(true);
+                } else if (value == 'incognito_white') {
+                  controller.setIncognitoDarkBackground(false);
+                } else if (value == 'translation') {
+                  unawaited(
+                      _showTranslationPicker(controller, chat.translation));
+                } else if (value == 'study_context') {
+                  unawaited(_showStudyContext(chat, controller));
+                } else if (value == 'log_out') {
+                  unawaited(_logOut(controller));
+                }
+              },
+            ),
             IconButton(
                 tooltip: 'New chat',
                 onPressed: chat.isLoading
@@ -1134,12 +1079,16 @@ class _MessageBubbleState extends State<_MessageBubble> {
     final onStartNewWithMemory = widget.onStartNewWithMemory;
     final onRetry = widget.onRetry;
     final visibleCitations = const EdenAiCitationDisplay().select(citations);
+    final colorScheme = Theme.of(context).colorScheme;
     final contentStyle =
         (Theme.of(context).textTheme.bodyMedium ?? const TextStyle())
-            .copyWith(fontSize: fontSize);
+            .copyWith(
+      fontSize: fontSize,
+      color: message.fromUser ? colorScheme.onPrimaryContainer : null,
+    );
     final color = message.fromUser
-        ? Theme.of(context).colorScheme.primaryContainer
-        : Theme.of(context).colorScheme.surfaceContainerHighest;
+        ? colorScheme.primaryContainer
+        : colorScheme.surfaceContainerHighest;
     final screenWidth = MediaQuery.sizeOf(context).width;
     final maxBubbleWidth = screenWidth < 667 ? screenWidth * 0.84 : 560.0;
     final compact = screenWidth < 400;
@@ -1153,24 +1102,25 @@ class _MessageBubbleState extends State<_MessageBubble> {
         : compact
             ? 2.0
             : 4.0;
-    return Align(
-        alignment:
-            message.fromUser ? Alignment.centerRight : Alignment.centerLeft,
-        child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxBubbleWidth),
-            child: Card(
+    final bubbleCard = Card(
                 margin: EdgeInsets.symmetric(vertical: compact ? 2 : 3),
                 color: color,
                 child: Padding(
                     padding: EdgeInsets.all(bubblePadding),
                     child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(message.fromUser ? 'You' : 'Eden AI',
                               style: Theme.of(context)
                                   .textTheme
                                   .labelLarge
-                                  ?.copyWith(fontWeight: FontWeight.w800)),
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                    color: message.fromUser
+                                        ? colorScheme.onPrimaryContainer
+                                        : null,
+                                  )),
                           SizedBox(height: labelSpacing),
                           if (message.text.isEmpty &&
                               message.status == EdenAiMessageStatus.streaming)
@@ -1229,11 +1179,13 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                 IconButton(
                                   tooltip: 'Edit question',
                                   visualDensity: VisualDensity.compact,
-                                  padding: EdgeInsets.zero,
+                                  padding: const EdgeInsets.only(top: 4),
+                                  alignment: Alignment.topCenter,
                                   constraints: const BoxConstraints.tightFor(
                                     width: 40,
                                     height: 40,
                                   ),
+                                  color: colorScheme.onPrimaryContainer,
                                   onPressed: canEdit ? onEdit : null,
                                   icon:
                                       const Icon(Icons.edit_outlined, size: 18),
@@ -1241,11 +1193,13 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                 IconButton(
                                   tooltip: 'Copy question',
                                   visualDensity: VisualDensity.compact,
-                                  padding: EdgeInsets.zero,
+                                  padding: const EdgeInsets.only(top: 4),
+                                  alignment: Alignment.topCenter,
                                   constraints: const BoxConstraints.tightFor(
                                     width: 40,
                                     height: 40,
                                   ),
+                                  color: colorScheme.onPrimaryContainer,
                                   onPressed: onCopy,
                                   icon:
                                       const Icon(Icons.copy_rounded, size: 18),
@@ -1438,7 +1392,20 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                   icon: const Icon(Icons.refresh_rounded),
                                   label: const Text('Retry'))
                             ]),
-                        ])))));
+                        ])));
+    return Align(
+        alignment:
+            message.fromUser ? Alignment.centerRight : Alignment.centerLeft,
+        child: ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+            child: message.fromUser
+                ? Align(
+                    widthFactor: 1,
+                    alignment: Alignment.centerLeft,
+                    child: bubbleCard,
+                  )
+                : bubbleCard,
+        ));
   }
 }
 

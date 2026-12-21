@@ -16,13 +16,15 @@ The server requires these runtime environment variables:
 - `OPENAI_API_KEY`
 - `OPENAI_MODEL`
 - `OPENAI_BASE_URL`
+- `OPENAI_REVIEW_MODEL` (optional; defaults to `OPENAI_MODEL`)
+- `OPENAI_REVIEW_TIMEOUT_MS` (optional; defaults to 30000 ms)
 - `EDEN_ALLOWED_ORIGIN`
 - `TAVILY_API_KEY` (optional; required for live external-source retrieval)
 - `TAVILY_BASE_URL` (optional; defaults to `https://api.tavily.com`)
 
 Set these in the backend's secret/configuration manager. Do not put provider keys or the Supabase service-role key in Flutter build arguments, source files, or logs. `OPENAI_BASE_URL` must be an HTTP(S) URL; plain HTTP is accepted only for loopback development. `EDEN_ALLOWED_ORIGIN` must be one explicit origin, without a path or wildcard.
 
-For the intended Nemotron deployment, set `OPENAI_MODEL=nvidia/nemotron-3-ultra-550b-a55b`, `OPENAI_BASE_URL=https://integrate.api.nvidia.com/v1`, and place the NVIDIA API key in the server-only `OPENAI_API_KEY` variable. If this specific NVIDIA model is configured with a `:free` suffix, the gateway removes that suffix only for NVIDIA's endpoint; other OpenAI-compatible providers retain their configured model IDs. NVIDIA requests omit `stream_options`, which is not part of that endpoint's strict request schema. The gateway uses an OpenAI-compatible chat-completions API; it does not give the model web-search capability. External source retrieval is a separate Tavily integration described below.
+For the current Nemotron deployment, set `OPENAI_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b`, `OPENAI_BASE_URL=https://integrate.api.nvidia.com/v1`, and place the NVIDIA API key in the server-only `OPENAI_API_KEY` variable. If this NVIDIA model is configured with a `:free` suffix, the gateway removes the suffix only for the NVIDIA Nemotron 550B model; other OpenAI-compatible providers retain their configured model IDs. NVIDIA requests omit `stream_options`, which is not part of that endpoint's strict request schema. The gateway uses an OpenAI-compatible chat-completions API; it does not give the model web-search capability. External source retrieval is a separate Tavily integration described below.
 
 The server verifies the Supabase JWT, enforces per-user rate and concurrency limits, validates request and context sizes, calls the configured OpenAI-compatible provider, and streams newline-delimited JSON events. The protocol recognizes `started`, `conversation`, `sources`, `token`, `research_step`, `citation`, `completed`, and `error`.
 

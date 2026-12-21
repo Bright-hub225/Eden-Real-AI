@@ -5,6 +5,10 @@ const coreMigration = readFileSync(
   new URL('../../supabase/migrations/202612180001_eden_production_reconciliation.sql', import.meta.url),
   'utf8',
 );
+const notificationCompatibilityMigration = readFileSync(
+  new URL('../../supabase/migrations/202612210001_eden_notification_schema_compatibility.sql', import.meta.url),
+  'utf8',
+);
 const avatarDraft = readFileSync(
   new URL('../../supabase/optional/eden_avatar_storage_private.sql', import.meta.url),
   'utf8',
@@ -81,6 +85,21 @@ describe('Supabase reconciliation migration contract', () => {
     expect(coreMigration).toMatch(/from public, anon, service_role/i);
     expect(coreMigration).toMatch(/to authenticated/i);
     expect(coreMigration).toMatch(/alter publication supabase_realtime add table public\.notifications/i);
+  });
+
+  it('broadcasts across both supported notification type column names', () => {
+    expect(notificationCompatibilityMigration).toMatch(
+      /column_name = 'type'[\s\S]*?column_name = 'notification_type'/i,
+    );
+    expect(notificationCompatibilityMigration).toMatch(
+      /execute format\([\s\S]*%I[\s\S]*using btrim\(p_title\), btrim\(p_message\)/i,
+    );
+    expect(notificationCompatibilityMigration).toMatch(
+      /revoke all on function public\.admin_broadcast_notification[\s\S]*from public, anon, service_role/i,
+    );
+    expect(notificationCompatibilityMigration).toMatch(
+      /grant execute on function public\.admin_broadcast_notification[\s\S]*to authenticated/i,
+    );
   });
 
   it('maps signup display metadata without accepting privileged role metadata', () => {

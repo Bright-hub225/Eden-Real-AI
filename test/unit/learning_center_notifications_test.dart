@@ -134,6 +134,51 @@ void main() {
         isTrue);
   });
 
+  test('new uploads use updated_at when publication date is older', () async {
+    var now = DateTime.utc(2025, 2, 1, 12);
+    var books = [
+      _book(10, 'Existing book', '2025-01-01T00:00:00Z'),
+    ];
+    final notifications = LearningBookNotificationRepository(databaseService);
+    final catalog = _catalog(
+      databaseService: databaseService,
+      notificationRepository: notifications,
+      clock: () => now,
+      books: () => books,
+      failRequests: () => false,
+    );
+
+    await catalog.load(LearningCatalogQuery());
+    now = DateTime.utc(2025, 2, 2, 12);
+    books = [
+      ...books,
+      _book(
+        11,
+        'Newly uploaded book',
+        '2024-06-01T00:00:00Z',
+        updatedAt: '2025-02-02T00:00:00Z',
+      ),
+      _book(
+        12,
+        'Book without a publication date',
+        null,
+        updatedAt: '2025-02-02T00:00:00Z',
+      ),
+    ];
+
+    await catalog.load(LearningCatalogQuery());
+
+    final items = await notifications.load();
+    expect(items.map((item) => item.book.id).toSet(), {11, 12});
+    expect(
+      items.map((item) => item.book.title),
+      containsAll([
+        'Newly uploaded book',
+        'Book without a publication date',
+      ]),
+    );
+  });
+
   test('notification preference is device-wide and disables new alerts',
       () async {
     var now = DateTime.utc(2025, 2, 1, 12);
@@ -213,7 +258,7 @@ LearningCatalogRepository _catalog({
 Map<String, Object?> _book(
   int id,
   String title,
-  String publicationDate, {
+  String? publicationDate, {
   String? updatedAt,
 }) =>
     {

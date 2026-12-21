@@ -10,7 +10,14 @@ export type ProviderStreamEvent =
   | { type: 'token'; text: string }
   | { type: 'usage'; inputTokens: number | null; outputTokens: number | null };
 
-type ProviderConfig = { apiKey: string; model: string; baseUrl: string };
+type ProviderConfig = {
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+  timeoutMs?: number;
+  maxTokens?: number;
+  reasoningEffort?: 'none' | 'medium' | 'high';
+};
 export const PROVIDER_TIMEOUT_MS = 120000;
 
 export class ProviderRequestError extends Error {
@@ -112,13 +119,17 @@ export async function streamProviderAnswer(
   }
 
   const requestUrl = `${baseUrl}/chat/completions`;
-  const timeout = AbortSignal.timeout(PROVIDER_TIMEOUT_MS);
+  const timeoutMs = config.timeoutMs && config.timeoutMs > 0
+    ? config.timeoutMs
+    : PROVIDER_TIMEOUT_MS;
+  const timeout = AbortSignal.timeout(timeoutMs);
   const providerSignal = AbortSignal.any([signal, timeout]);
 
   const providerRequestStartedAt = performance.now();
   const providerStage = currentProviderStage();
   recordRequestStage('provider_request_started', undefined, {
     ...(providerStage ? { providerStage } : {}),
+    model,
   });
   let response: Response;
   try {
@@ -133,6 +144,12 @@ export async function streamProviderAnswer(
         model,
         messages,
         stream: true,
+        ...(isNvidiaProvider(baseUrl) && config.maxTokens
+          ? { max_tokens: config.maxTokens }
+          : {}),
+        ...(isNvidiaProvider(baseUrl) && config.reasoningEffort
+          ? { reasoning_effort: config.reasoningEffort }
+          : {}),
         ...(!isNvidiaProvider(baseUrl) ? { stream_options: { include_usage: true } } : {}),
       }),
     });

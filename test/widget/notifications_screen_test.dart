@@ -252,6 +252,48 @@ void main() {
       contains(84),
     );
   });
+
+  testWidgets('refresh checks for newly uploaded Learning Center books',
+      (tester) async {
+    _FakeLearningBookNotificationsController.items = [];
+    var catalogueRefreshes = 0;
+    final book = learningBookFixture(id: 91, title: 'Newly uploaded study');
+    addTearDown(() => _FakeLearningBookNotificationsController.items = []);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          notificationsProvider.overrideWith(_FakeNotificationsController.new),
+          learningBookNotificationsProvider
+              .overrideWith(_FakeLearningBookNotificationsController.new),
+          learningCatalogueProvider.overrideWith((ref, query) async {
+            catalogueRefreshes++;
+            _FakeLearningBookNotificationsController.items = [
+              LearningBookNotification(
+                book: book,
+                createdAt: DateTime.utc(2026, 12, 21),
+                isRead: false,
+              ),
+            ];
+            return learningCatalogueFixture(books: [book]);
+          }),
+          settingsProvider.overrideWith(_FakeSettingsController.new),
+          profileProvider.overrideWith(
+            () => _FakeProfileController(null),
+          ),
+        ],
+        child: const MaterialApp(home: NotificationsScreen()),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Newly uploaded study'), findsNothing);
+    await tester.tap(find.byTooltip('Refresh notifications'));
+    await tester.pumpAndSettle();
+
+    expect(catalogueRefreshes, 1);
+    expect(find.text('Newly uploaded study'), findsOneWidget);
+  });
 }
 
 class _FakeNotificationsController extends NotificationsController {

@@ -19,6 +19,13 @@ abstract final class EdenColors {
   static const outline = Color(0xFFC9D8E8);
   static const outlineVariant = Color(0xFFE6EEF6);
   static const error = Color(0xFFB3261E);
+  static const darkPrimary = Color(0xFF8AB4F8);
+  static const darkOnPrimary = Color(0xFF081C2E);
+  static const darkPrimaryContainer = Color(0xFF0B3D6E);
+  static const darkOnPrimaryContainer = Color(0xFFDCEBFF);
+  static const darkSecondary = Color(0xFFA8C7FA);
+  static const darkError = Color(0xFFFFB4AB);
+  static const darkOnError = Color(0xFF690005);
   static const warning = Color(0xFFB7791F);
   static const success = Color(0xFF2F7D5A);
   static const info = primary;
@@ -76,42 +83,61 @@ abstract final class EdenTheme {
       brightness: brightness,
     );
     final colorScheme = baseScheme.copyWith(
-      primary: EdenColors.primary,
-      onPrimary: EdenColors.onPrimary,
-      primaryContainer: EdenColors.primaryContainer,
-      onPrimaryContainer: EdenColors.onPrimaryContainer,
-      secondary: EdenColors.secondary,
-      onSecondary: EdenColors.onSecondary,
+      primary: isDark ? EdenColors.darkPrimary : EdenColors.primary,
+      onPrimary: isDark ? EdenColors.darkOnPrimary : EdenColors.onPrimary,
+      primaryContainer: isDark
+          ? EdenColors.darkPrimaryContainer
+          : EdenColors.primaryContainer,
+      onPrimaryContainer: isDark
+          ? EdenColors.darkOnPrimaryContainer
+          : EdenColors.onPrimaryContainer,
+      secondary: isDark ? EdenColors.darkSecondary : EdenColors.secondary,
+      onSecondary: isDark ? EdenColors.darkOnPrimary : EdenColors.onSecondary,
       surface: isDark ? EdenColors.darkSurface : EdenColors.surface,
       onSurface: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
-      surfaceContainer: isDark ? EdenColors.darkSurfaceContainer : EdenColors.surfaceContainer,
-      surfaceContainerHighest: isDark ? EdenColors.darkSurfaceContainerHigh : EdenColors.surfaceContainerHigh,
-      onSurfaceVariant: isDark ? EdenColors.darkOnSurfaceVariant : EdenColors.onSurfaceVariant,
+      surfaceContainer: isDark
+          ? EdenColors.darkSurfaceContainer
+          : EdenColors.surfaceContainer,
+      surfaceContainerHigh: isDark
+          ? EdenColors.darkSurfaceContainerHigh
+          : EdenColors.surfaceContainerHigh,
+      surfaceContainerHighest: isDark
+          ? EdenColors.darkSurfaceContainerHigh
+          : EdenColors.surfaceContainerHigh,
+      onSurfaceVariant: isDark
+          ? EdenColors.darkOnSurfaceVariant
+          : EdenColors.onSurfaceVariant,
       outline: isDark ? EdenColors.darkOutline : EdenColors.outline,
-      outlineVariant: isDark ? EdenColors.darkOutlineVariant : EdenColors.outlineVariant,
-      error: EdenColors.error,
-      errorContainer: isDark ? const Color(0xFF3A1E1E) : const Color(0xFFFDEAEA),
-      onError: Colors.white,
+      outlineVariant:
+          isDark ? EdenColors.darkOutlineVariant : EdenColors.outlineVariant,
+      error: isDark ? EdenColors.darkError : EdenColors.error,
+      errorContainer:
+          isDark ? const Color(0xFF3A1E1E) : const Color(0xFFFDEAEA),
+      onError: isDark ? EdenColors.darkOnError : Colors.white,
       onErrorContainer: isDark ? const Color(0xFFF5D6D6) : EdenColors.error,
-      tertiary: EdenColors.info,
-      onTertiary: EdenColors.onPrimary,
+      tertiary: isDark ? EdenColors.darkPrimary : EdenColors.info,
+      onTertiary: isDark ? EdenColors.darkOnPrimary : EdenColors.onPrimary,
     );
 
     final textTheme = ThemeData(brightness: brightness).textTheme.apply(
-      bodyColor: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
-      displayColor: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
-    );
+          bodyColor: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
+          displayColor:
+              isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
+        );
 
     return ThemeData(
       useMaterial3: true,
       brightness: brightness,
       colorScheme: colorScheme,
-      scaffoldBackgroundColor: isDark ? EdenColors.darkBackground : EdenColors.background,
+      scaffoldBackgroundColor:
+          isDark ? EdenColors.darkBackground : EdenColors.background,
       textTheme: textTheme,
       appBarTheme: AppBarTheme(
         centerTitle: false,
-        backgroundColor: isDark ? EdenColors.darkBackground : EdenColors.background,
-        foregroundColor: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
+        backgroundColor:
+            isDark ? EdenColors.darkBackground : EdenColors.background,
+        foregroundColor:
+            isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
         elevation: EdenElevation.flat,
         surfaceTintColor: Colors.transparent,
         titleTextStyle: textTheme.titleMedium?.copyWith(
@@ -122,71 +148,93 @@ abstract final class EdenTheme {
       cardTheme: CardThemeData(
         elevation: EdenElevation.flat,
         margin: EdgeInsets.zero,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.extraLarge)),
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(EdenRadius.extraLarge)),
         color: isDark ? EdenColors.darkSurface : EdenColors.surface,
       ),
       dialogTheme: DialogThemeData(
         backgroundColor: isDark ? EdenColors.darkSurface : EdenColors.surface,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.large)),
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(EdenRadius.large)),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: isDark ? EdenColors.darkSurfaceContainer : Colors.white,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(EdenRadius.large),
-          borderSide: BorderSide(color: isDark ? EdenColors.darkOutline : EdenColors.outline),
+          borderSide: BorderSide(
+              color: isDark ? EdenColors.darkOutline : EdenColors.outline),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(EdenRadius.large),
-          borderSide: BorderSide(color: isDark ? EdenColors.darkOutline : EdenColors.outline),
+          borderSide: BorderSide(
+              color: isDark ? EdenColors.darkOutline : EdenColors.outline),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(EdenRadius.large),
-          borderSide: BorderSide(color: EdenColors.primary, width: 1.4),
+          borderSide: BorderSide(color: colorScheme.primary, width: 1.4),
         ),
         errorBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(EdenRadius.large),
-          borderSide: BorderSide(color: EdenColors.error, width: 1.2),
+          borderSide: BorderSide(color: colorScheme.error, width: 1.2),
         ),
-        hintStyle: textTheme.bodyMedium?.copyWith(color: isDark ? EdenColors.darkOnSurfaceVariant : EdenColors.onSurfaceVariant),
-        labelStyle: textTheme.bodyMedium?.copyWith(color: isDark ? EdenColors.darkOnSurfaceVariant : EdenColors.onSurfaceVariant),
+        hintStyle: textTheme.bodyMedium?.copyWith(
+            color: isDark
+                ? EdenColors.darkOnSurfaceVariant
+                : EdenColors.onSurfaceVariant),
+        labelStyle: textTheme.bodyMedium?.copyWith(
+            color: isDark
+                ? EdenColors.darkOnSurfaceVariant
+                : EdenColors.onSurfaceVariant),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: EdenColors.primary,
-          foregroundColor: EdenColors.onPrimary,
+          backgroundColor: colorScheme.primary,
+          foregroundColor: colorScheme.onPrimary,
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.large)),
-          textStyle: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(EdenRadius.large)),
+          textStyle:
+              textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
-          foregroundColor: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
-          side: BorderSide(color: isDark ? EdenColors.darkOutline : EdenColors.outline),
+          foregroundColor:
+              isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
+          side: BorderSide(
+              color: isDark ? EdenColors.darkOutline : EdenColors.outline),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.large)),
-          textStyle: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(EdenRadius.large)),
+          textStyle:
+              textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
         ),
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
-          foregroundColor: EdenColors.primary,
+          foregroundColor: colorScheme.primary,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.medium)),
-          textStyle: textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(EdenRadius.medium)),
+          textStyle:
+              textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
         ),
       ),
       iconButtonTheme: IconButtonThemeData(
         style: IconButton.styleFrom(
-          foregroundColor: isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.medium)),
+          foregroundColor:
+              isDark ? EdenColors.darkOnSurface : EdenColors.onSurface,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(EdenRadius.medium)),
         ),
       ),
       listTileTheme: ListTileThemeData(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(EdenRadius.medium)),
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(EdenRadius.medium)),
       ),
       dividerTheme: DividerThemeData(
         color: isDark ? EdenColors.darkDivider : EdenColors.divider,

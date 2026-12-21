@@ -262,3 +262,94 @@ The database alignment and local application verification gate is substantially 
 
 The system is **not yet ready for APK building** as a production end-to-end integration gate. The exact OneBit running commit/runtime remains unverified, live authenticated streaming is untested, and an authenticated test identity plus OneBit dashboard access are required for the final proof.
 
+## 12. Backend response-performance optimization (2026-12-20)
+
+The 120-second review bottleneck was in the independent answer-review provider call: review prompts and evidence were large, review output was allowed to grow to 12 KB, and review calls inherited the 120-second provider timeout. The backend also buffered final answers until review, correction, and re-review completed.
+
+The optimization pass:
+
+- Adds an optional `OPENAI_REVIEW_MODEL` and `OPENAI_REVIEW_TIMEOUT_MS` fallback contract; existing `OPENAI_MODEL`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY` remain unchanged.
+- Uses the existing provider architecture without inventing or changing the production model identifier.
+- Bounds review calls to 30 seconds, 3,000 NVIDIA tokens, and non-thinking reasoning where supported.
+- Bounds review/correction calls and reduces review draft, conversation history, claim, deficiency, and evidence excerpt sizes.
+- Skips a redundant independent provider review only for low-risk, short, context-free, source-free Ask requests.
+- Streams provider tokens live for that low-risk Ask path instead of waiting for review and persistence finalization.
+- Keeps evidence-sensitive Ask, Study, and Research on independent review. Correction and re-review behavior remains in place.
+
+Backend compilation passed. Vitest remains blocked in this Windows environment by Vite/esbuild `spawn UNKNOWN` during test collection. No production database or authentication changes were made, no APK was built, and no deployment or push was performed for this optimization.
+
+## 13. Latency optimization audit (2026-12-20)
+
+### Audit findings
+
+- The original synthetic “pass” result for low-risk Ask could have represented local bypass as independent review. It now emits `available: false`, `status: unavailable`, and no reviewed claims.
+- The bypass predicate is conservative. It excludes Scripture and passage references, biblical/theological topics, original-language and Strong references, history, archaeology, citations, external sources, attachments, context, and prior conversation.
+- Live simple-Ask tokens are emitted directly from the provider stream. The backend does not duplicate the live token event at final completion.
+- The provider uses the current `OPENAI_MODEL`; an optional review model and timeout remain backward-compatible additions.
+- Review requests are bounded to 30 seconds, 3,000 NVIDIA tokens, and no reasoning effort.
+- No production database, migration, environment variable, deployment, or APK changes were made.
+
+### Verification results
+
+| Check | Result |
+|---|---|
+| Backend TypeScript build | Passed |
+| Fast-Ask predicate compiled smoke test | 8/8 cases passed |
+| NVIDIA provider compiled smoke test | Passed; exact `/v1/chat/completions` URL, current model, streaming, Bearer auth, bounded review payload |
+| Flutter gateway/controller analysis | Passed; no issues found |
+| Vitest focused suites | Blocked before collection by Windows/esbuild `spawn UNKNOWN` |
+| Native esbuild executable | Blocked/quarantined by Windows security |
+| Real production benchmark | NOT MEASURED |
+| First visible Flutter token | NOT MEASURED |
+| Five-second Ask target | NOT MEASURED |
+
+## 14. Final verification and release assessment (2026-12-20)
+
+### Alternative test execution
+
+- Docker Desktop and the Docker CLI are installed, but the Linux Docker daemon is unavailable (`npipe:////./pipe/dockerDesktopLinuxEngine` / no Docker Desktop engine).
+- WSL is disabled and cannot provide an isolated Linux runtime in the current Windows configuration.
+- The Windows esbuild executable is quarantined/blocked, so Vitest suites remain blocked before test collection.
+- Existing Flutter tests executed successfully with the Flutter test runner: 72 relevant Eden AI tests passed.
+- The backend TypeScript build passed.
+- Compiled JavaScript smoke tests passed for the low-risk Ask bypass predicate and the NVIDIA streaming request contract.
+
+### Correctness conclusions
+
+- Low-risk Ask bypass is conservative; Scripture, biblical/theological, linguistic, historical, archaeological, source, citation, attachment, context, and prior-conversation requests do not qualify.
+- Bypassed answers are not represented as independently reviewed.
+- Live provider tokens are emitted by the backend and the Flutter controller appends each token progressively.
+- Flutter tests confirm cancellation, stream termination, partial response handling, persistence behavior, and no completed-answer overwrite.
+- Study and Research still use independent review and correction/re-review paths.
+
+### Production benchmark procedure
+
+Run authenticated requests for simple Ask, Bible-reference Ask, theological Ask, Study, and Research and record:
+
+- Request ID
+- request receipt
+- authentication completion
+- persistence setup
+- source retrieval
+- generation request start
+- first provider token
+- provider stream completion
+- review start
+- first review token
+- review completion
+- correction duration
+- final persistence
+- backend final token event
+- Flutter first visible token
+- total Flutter elapsed time
+- provider call count
+- model and review status
+
+No benchmark result is claimed until this procedure is run against the authorized OneBit deployment.
+
+### Release verdict
+
+- Backend deployment readiness: **CONDITIONAL PASS** — compile and Flutter evidence passed, but Vitest and real OneBit latency remain blocked or unmeasured.
+- Android APK build readiness: **CONDITIONAL PASS** — relevant Flutter tests and analysis passed, but no APK is built by this verification phase.
+- Public production release: **FAIL until measured** — production deployment and an authenticated performance benchmark are required; no OneBit deployment or production request was performed.
+

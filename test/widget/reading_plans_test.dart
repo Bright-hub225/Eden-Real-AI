@@ -1,3 +1,4 @@
+import 'package:eden_bible/app/app_theme.dart';
 import 'package:eden_bible/core/database/eden_database_service.dart';
 import 'package:eden_bible/core/database/user_database_service.dart';
 import 'package:eden_bible/features/bible/data/bible_search_repository.dart';
@@ -16,6 +17,43 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets('reading plan selections use dark-theme foreground colors',
+      (tester) async {
+    final theme = EdenTheme.dark;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          activeReadingJourneyProvider.overrideWith((ref) async => null),
+        ],
+        child: MaterialApp(
+          theme: EdenTheme.light,
+          darkTheme: theme,
+          themeMode: ThemeMode.dark,
+          home: const Scaffold(body: ReadingPlansScreen()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      Theme.of(tester.element(find.text('Bible Reading Plans'))).brightness,
+      Brightness.dark,
+    );
+    final selectedTitle = tester.widget<Text>(find.text('1 Year'));
+    expect(selectedTitle.style?.color, theme.colorScheme.primary);
+    expect(
+      find.ancestor(
+        of: find.text('1 Year'),
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is Material &&
+              widget.color == theme.colorScheme.primaryContainer,
+        ),
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('Home introduces reading plans when no journey is active',
       (tester) async {
     final router = _testRouter(const ReadingJourneyHomeCard());

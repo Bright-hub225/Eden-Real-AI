@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assessInvestigationCompletion,
   beginInvestigationStage,
+  buildHierarchicalSynthesis,
   classifyInvestigationContradiction,
   createInvestigation,
   markEvidenceExamined,
@@ -323,6 +324,49 @@ describe('progressive investigation state', () => {
     expect(state.synthesis[2]?.parentIds).toEqual(['summary-a-1', 'summary-a-2']);
     expect(state.synthesis[2]?.evidenceIds).toHaveLength(2);
     expect(parseInvestigationState(JSON.parse(JSON.stringify(state)))?.synthesis).toHaveLength(3);
+  });
+
+  it('builds provenance-preserving evidence, finding, topic, cross-topic and final synthesis checkpoints', () => {
+    let state = createInvestigation({
+      id: 'investigation-hierarchy',
+      originalQuestion: 'Synthesize factual and interpretive evidence.',
+      mode: 'research',
+    });
+    state = beginInvestigationStage(state, {
+      id: 'stage-hierarchy',
+      purpose: 'Build hierarchical synthesis',
+    });
+    state = recordDiscoveredEvidence(state, 'stage-hierarchy', [
+      evidence('primary-evidence'),
+    ]);
+    state = markEvidenceSelected(state, 'stage-hierarchy', ['primary-evidence']);
+    state = markEvidenceExamined(state, 'stage-hierarchy', ['primary-evidence']);
+    state = recordInvestigationFindings(state, 'stage-hierarchy', [{
+      id: 'finding-hierarchy',
+      statement: 'The primary evidence supports a limited factual conclusion.',
+      evidenceIds: ['primary-evidence'],
+      confidence: 'moderate',
+      interpretation: false,
+      stageId: 'stage-hierarchy',
+      supersedesFindingIds: [],
+    }]);
+    state = buildHierarchicalSynthesis(
+      state,
+      'stage-hierarchy',
+      'A coherent final conclusion with primary-evidence provenance.',
+    );
+
+    expect(state.synthesis.map((item) => item.level)).toEqual([
+      'evidence',
+      'source_finding',
+      'topic',
+      'cross_topic',
+      'final',
+    ]);
+    expect(state.synthesis.find((item) => item.level === 'final')?.evidenceIds)
+      .toEqual(['primary-evidence']);
+    expect(parseInvestigationState(JSON.parse(JSON.stringify(state)))?.synthesis)
+      .toHaveLength(5);
   });
 
   it('retains a structured contradiction and unresolved resolution evidence', () => {

@@ -23,6 +23,8 @@ describe('gateway configuration', () => {
       edenAllowedOrigin: 'https://eden.example.test',
       tavilyApiKey: undefined,
       tavilyBaseUrl: 'https://api.tavily.com',
+      openAiReviewModel: undefined,
+      openAiReviewTimeoutMs: 30000,
     });
   });
 
@@ -35,6 +37,22 @@ describe('gateway configuration', () => {
       tavilyApiKey: 'server-search-key',
       tavilyBaseUrl: 'https://search.example.test',
     });
+  });
+
+  it('supports a separate review model and bounded review timeout while preserving fallback', () => {
+    expect(loadConfig({
+      ...validEnvironment,
+      OPENAI_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      OPENAI_BASE_URL: 'https://integrate.api.nvidia.com/v1',
+      OPENAI_REVIEW_MODEL: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      OPENAI_REVIEW_TIMEOUT_MS: '30000',
+    })).toMatchObject({
+      openAiModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      openAiReviewModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+      openAiReviewTimeoutMs: 30000,
+    });
+
+    expect(loadConfig(validEnvironment).openAiReviewModel).toBeUndefined();
   });
 
   it('allows loopback HTTP URLs for local development only', () => {

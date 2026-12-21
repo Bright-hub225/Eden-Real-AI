@@ -118,10 +118,10 @@ class LearningBookNotificationRepository {
           'publication_date':
               book.publicationDate?.toUtc().millisecondsSinceEpoch,
         });
-        final publicationDate = book.publicationDate?.toUtc();
+        final availableAt = _availabilityDate(book);
         if (!notificationsEnabled ||
-            publicationDate == null ||
-            !publicationDate.isAfter(baselineAt)) {
+            availableAt == null ||
+            !availableAt.isAfter(baselineAt)) {
           continue;
         }
         final existingNotification = await transaction.query(
@@ -146,6 +146,16 @@ class LearningBookNotificationRepository {
       }
       return createdNotification;
     });
+  }
+
+  DateTime? _availabilityDate(LearningBook book) {
+    final publicationDate = book.publicationDate?.toUtc();
+    final updatedAt = book.updatedAt?.toUtc();
+    if (publicationDate == null) return updatedAt;
+    if (updatedAt == null || publicationDate.isAfter(updatedAt)) {
+      return publicationDate;
+    }
+    return updatedAt;
   }
 
   Future<void> markRead(int bookId) async {

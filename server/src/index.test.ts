@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createGatewayServer } from './index.js';
+import { createGatewayServer, isLowRiskSimpleAsk } from './index.js';
 import type { GatewayConfig } from './config.js';
 import {
   InvestigationRevisionConflictError,
@@ -8,7 +8,7 @@ import {
   type UsageRecord,
 } from './persistence.js';
 import { parseOpenAiStream, type ProviderStreamEvent } from './provider.js';
-import { EDEN_MODE_CONTRACTS } from './request.js';
+import { EDEN_MODE_CONTRACTS, parseEdenRequest } from './request.js';
 import {
   beginInvestigationStage,
   createInvestigation,
@@ -40,6 +40,28 @@ const config: GatewayConfig = {
 
 describe('Eden gateway mode streaming', () => {
   let server: ReturnType<typeof createGatewayServer> | undefined;
+
+  it('qualifies only low-risk, context-free Ask requests for live review bypass', () => {
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question: 'What does patience mean?',
+    }))).toBe(true);
+
+    for (const question of [
+      'Explain John 3:16.',
+      'What does Psalm 23 mean?',
+      'Analyze the Greek word for love.',
+      'Explain Strong G26.',
+      'What archaeological evidence supports this?',
+      'Compare this with an external source.',
+      'What is the exact historical date?',
+    ]) {
+      expect(isLowRiskSimpleAsk(parseEdenRequest({
+        mode: 'ask',
+        question,
+      })), question).toBe(false);
+    }
+  });
 
   afterEach(async () => {
     if (server) {

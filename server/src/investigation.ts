@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 
 export type InvestigationStatus =
+  | 'pending'
+  | 'running'
+  | 'paused'
   | 'in_progress'
   | 'awaiting_additional_retrieval'
   | 'awaiting_provider_continuation'
@@ -37,12 +40,17 @@ export type InvestigationEvidence = {
 export type InvestigationContradiction = {
   id: string;
   kind:
+    | 'direct_factual'
+    | 'historical_account'
     | 'genuine'
     | 'apparent'
     | 'chronology'
     | 'textual'
     | 'textual_reading'
     | 'interpretive'
+    | 'missing_context'
+    | 'unsupported'
+    | 'unresolved'
     | 'theological'
     | 'translation'
     | 'complementary'
@@ -121,7 +129,14 @@ export type InvestigationStage = {
 
 export type InvestigationSynthesis = {
   id: string;
-  level: 'section' | 'group' | 'final';
+  level:
+    | 'evidence'
+    | 'source_finding'
+    | 'topic'
+    | 'cross_topic'
+    | 'final'
+    | 'section'
+    | 'group';
   parentIds: string[];
   evidenceIds: string[];
   sourceIdentities: string[];
@@ -245,7 +260,7 @@ export function createInvestigation(input: {
     unresolvedQuestions: [],
     stages: [],
     synthesis: [],
-    status: 'in_progress',
+    status: 'pending',
     updatedAt: input.now ?? new Date().toISOString(),
   };
 }
@@ -270,7 +285,7 @@ export function beginInvestigationStage(
   return {
     ...state,
     stages: [...state.stages, stage],
-    status: 'in_progress',
+    status: 'running',
     completionRationale: undefined,
     updatedAt: input.now ?? new Date().toISOString(),
   };
@@ -429,6 +444,7 @@ export function recordInvestigationSynthesis(
     throw new Error('Synthesis references undiscovered evidence.');
   }
   if (synthesis.level !== 'section' &&
+      synthesis.level !== 'evidence' &&
       (synthesis.parentIds.length === 0 ||
         synthesis.parentIds.every((parentId) =>
           !state.synthesis.some((item) => item.id === parentId)))) {
@@ -449,6 +465,174 @@ export function recordInvestigationSynthesis(
     ],
     updatedAt: now,
   };
+}
+
+export function buildHierarchicalSynthesis(
+  state: InvestigationState,
+  stageId: string,
+  finalStatement: string,
+  now = new Date().toISOString(),
+): InvestigationState {
+  if (!state.stages.some((stage) => stage.id === stageId)) {
+    throw new Error(`Unknown investigation stage: ${stageId}`);
+  }
+
+  let result = state;
+  const evidenceNodes = new Map<string, string>();
+  for (const evidence of state.evidence) {
+    const id = `SYN-E-${evidence.id}`;
+    evidenceNodes.set(evidence.id, id);
+    result = recordInvestigationSynthesis(result, {
+      id,
+      level: 'evidence',
+      parentIds: [],
+      evidenceIds: [evidence.id],
+      sourceIdentities: [evidence.sourceIdentity],
+      statement: evidence.content.slice(0, 500),
+      limitations: evidence.limitations,
+      unresolvedQuestions: [],
+      stageId,
+      createdAt: now,
+    }, now);
+  }
+
+  const sourceFindingNodes: string[] = [];
+  for (const finding of state.findings) {
+    const id = `SYN-SF-${finding.id}`;
+    sourceFindingNodes.push(id);
+    result = recordInvestigationSynthesis(result, {
+      id,
+      level: 'source_finding',
+      parentIds: finding.evidenceIds
+        .map((evidenceId) => evidenceNodes.get(evidenceId))
+        .filter((parentId): parentId is string => Boolean(parentId)),
+      evidenceIds: finding.evidenceIds,
+      sourceIdentities: finding.evidenceIds.map((evidenceId) =>
+        state.evidence.find((evidence) => evidence.id === evidenceId)?.sourceIdentity
+      ).filter((identity): identity is string => Boolean(identity)),
+      statement: finding.statement,
+      limitations: finding.confidence === 'low' || finding.confidence === 'disputed'
+        ? [`finding_confidence:${finding.confidence}`]
+        : [],
+      unresolvedQuestions: finding.confidence === 'disputed'
+        ? ['The finding is disputed and requires resolution evidence.']
+        : [],
+      stageId,
+      createdAt: now,
+    }, now);
+  }
+
+  const factualIds = sourceFindingNodes.filter((id) =>
+    state.findings.find((finding) => `SYN-SF-${finding.id}` === id)?.interpretation === false,
+  );
+  const interpretationIds = sourceFindingNodes.filter((id) =>
+    state.findings.find((finding) => `SYN-SF-${finding.id}` === id)?.interpretation === true,
+  );
+  const topicIds: string[] = [];
+  if (factualIds.length > 0) {
+    const id = `SYN-TOPIC-FACTUAL-${stageId}`;
+    topicIds.push(id);
+    result = recordInvestigationSynthesis(result, {
+      id,
+      level: 'topic',
+      parentIds: factualIds,
+      evidenceIds: [...new Set(factualIds.flatMap((findingId) =>
+        state.findings.find((finding) => `SYN-SF-${finding.id}` === findingId)?.evidenceIds ?? [],
+      ))],
+      sourceIdentities: [...new Set(result.synthesis.find((item) => item.id === factualIds[0])?.sourceIdentities ?? [])],
+      statement: 'Established factual findings for the investigation.',
+      limitations: [],
+      unresolvedQuestions: [],
+      stageId,
+      createdAt: now,
+    }, now);
+  }
+  if (interpretationIds.length > 0) {
+    const id = `SYN-TOPIC-INTERPRETIVE-${stageId}`;
+    topicIds.push(id);
+    result = recordInvestigationSynthesis(result, {
+      id,
+      level: 'topic',
+      parentIds: interpretationIds,
+      evidenceIds: [...new Set(interpretationIds.flatMap((findingId) =>
+        state.findings.find((finding) => `SYN-SF-${finding.id}` === findingId)?.evidenceIds ?? [],
+      ))],
+      sourceIdentities: [...new Set(result.synthesis.find((item) => item.id === interpretationIds[0])?.sourceIdentities ?? [])],
+      statement: 'Interpretive and theoretical findings for the investigation.',
+      limitations: ['Interpretations are not equivalent to direct factual evidence.'],
+      unresolvedQuestions: [],
+      stageId,
+      createdAt: now,
+    }, now);
+  }
+
+  if (topicIds.length > 0) {
+    const crossTopicId = `SYN-CROSS-TOPIC-${stageId}`;
+    result = recordInvestigationSynthesis(result, {
+      id: crossTopicId,
+      level: 'cross_topic',
+      parentIds: topicIds,
+      evidenceIds: [...new Set(topicIds.flatMap((topicId) =>
+        result.synthesis.find((item) => item.id === topicId)?.evidenceIds ?? [],
+      ))],
+      sourceIdentities: [...new Set(result.synthesis
+        .filter((item) => topicIds.includes(item.id))
+        .flatMap((item) => item.sourceIdentities))],
+      statement: state.contradictions.length > 0
+        ? 'Cross-topic assessment preserves agreements, disagreements, chronology, and unresolved interpretations.'
+        : 'Cross-topic assessment identifies relationships and shared support across investigation topics.',
+      limitations: state.contradictions.length > 0
+        ? ['Some cross-topic relationships remain disputed or unresolved.']
+        : [],
+      unresolvedQuestions: state.contradictions.flatMap((contradiction) =>
+        contradiction.assessment === 'unresolved' ||
+        contradiction.assessment === 'insufficient_evidence'
+          ? contradiction.resolutionEvidenceNeeded
+          : [],
+      ),
+      stageId,
+      createdAt: now,
+    }, now);
+  }
+
+  const crossTopicIds = result.synthesis
+    .filter((item) => item.level === 'cross_topic')
+    .map((item) => item.id);
+  const finalParentIds = crossTopicIds.length > 0
+    ? crossTopicIds
+    : topicIds.length > 0
+      ? topicIds
+      : [...evidenceNodes.values()];
+  return recordInvestigationSynthesis(result, {
+    id: `SYN-FINAL-${stageId}`,
+    level: 'final',
+    parentIds: finalParentIds,
+    evidenceIds: [...new Set(result.synthesis.flatMap((item) =>
+      item.level === 'evidence' ? item.evidenceIds : [],
+    ))],
+    sourceIdentities: [...new Set(result.synthesis.flatMap((item) =>
+      item.level === 'evidence' ? item.sourceIdentities : [],
+    ))],
+    statement: finalStatement,
+    limitations: [
+      ...new Set([
+        ...state.evidence.flatMap((item) => item.limitations),
+        ...state.contradictions
+          .filter((item) => item.assessment === 'unresolved' || item.assessment === 'insufficient_evidence')
+          .map((item) => `Unresolved contradiction: ${item.rationale}`),
+      ]),
+    ],
+    unresolvedQuestions: [
+      ...new Set([
+        ...state.unresolvedQuestions,
+        ...state.contradictions.flatMap((contradiction) =>
+          contradiction.resolutionEvidenceNeeded,
+        ),
+      ]),
+    ],
+    stageId,
+    createdAt: now,
+  }, now);
 }
 
 export function selectEvidenceForStage(
@@ -490,6 +674,20 @@ export function classifyInvestigationContradiction(
       rationale: 'The competing claims or supporting source context are insufficient for a reliable classification.',
     };
   }
+  if (/\b(unverified|unsupported|invented|no (?:source|evidence)|without (?:source|evidence))\b/.test(text)) {
+    return {
+      kind: 'unsupported',
+      assessment: 'insufficient_evidence',
+      rationale: 'The claim is not established by the supplied evidence; the disagreement remains unresolved.',
+    };
+  }
+  if (/\b(missing context|out of context|audience|circumstance|scope)\b/.test(text)) {
+    return {
+      kind: 'missing_context',
+      assessment: 'open',
+      rationale: 'The apparent contradiction may be resolved by audience, scope, or missing contextual information.',
+    };
+  }
   if (/\b(same meaning|complement(?:ary|s)|both|not mutually exclusive|consistent with)\b/.test(text)) {
     return {
       kind: 'complementary',
@@ -525,6 +723,13 @@ export function classifyInvestigationContradiction(
       rationale: 'The apparent conflict may involve differing chronological models or historical dating conventions.',
     };
   }
+  if (/\b(history|historical account|chronicle|eyewitness|reconstruction)\b/.test(text)) {
+    return {
+      kind: 'historical_account',
+      assessment: 'open',
+      rationale: 'The disagreement concerns historical accounts or reconstruction rather than assumed source authority.',
+    };
+  }
   if (/\b(context|audience|genre|period|circumstance)\b/.test(text)) {
     return {
       kind: 'apparent',
@@ -533,7 +738,7 @@ export function classifyInvestigationContradiction(
     };
   }
   return {
-    kind: 'genuine',
+    kind: 'direct_factual',
     assessment: 'open',
     rationale: 'The supplied claims appear directly incompatible, but this remains a model assessment requiring independent verification.',
   };
@@ -858,7 +1063,10 @@ function isMode(value: unknown): value is InvestigationState['mode'] {
 }
 
 function isInvestigationStatus(value: unknown): value is InvestigationStatus {
-  return value === 'in_progress' ||
+  return value === 'pending' ||
+    value === 'running' ||
+    value === 'paused' ||
+    value === 'in_progress' ||
     value === 'awaiting_additional_retrieval' ||
     value === 'awaiting_provider_continuation' ||
     value === 'awaiting_user_clarification' ||
@@ -897,7 +1105,7 @@ function isInvestigationEvidence(value: unknown): value is InvestigationEvidence
 function isInvestigationContradiction(value: unknown): value is InvestigationContradiction {
   if (!isRecord(value)) return false;
   return typeof value.id === 'string' &&
-    ['genuine', 'apparent', 'chronology', 'textual', 'textual_reading', 'interpretive', 'theological', 'translation', 'complementary', 'terminological', 'insufficient_evidence'].includes(String(value.kind)) &&
+    ['direct_factual', 'historical_account', 'genuine', 'apparent', 'chronology', 'textual', 'textual_reading', 'interpretive', 'missing_context', 'unsupported', 'unresolved', 'theological', 'translation', 'complementary', 'terminological', 'insufficient_evidence'].includes(String(value.kind)) &&
     isStringArray(value.claims) &&
     isStringArray(value.evidenceIds) &&
     isStringArray(value.sourceIdentities) &&
@@ -913,7 +1121,7 @@ function isInvestigationContradiction(value: unknown): value is InvestigationCon
 function isInvestigationSynthesis(value: unknown): value is InvestigationSynthesis {
   return isRecord(value) &&
     typeof value.id === 'string' &&
-    ['section', 'group', 'final'].includes(String(value.level)) &&
+    ['evidence', 'source_finding', 'topic', 'cross_topic', 'final', 'section', 'group'].includes(String(value.level)) &&
     isStringArray(value.parentIds) &&
     isStringArray(value.evidenceIds) &&
     isStringArray(value.sourceIdentities) &&

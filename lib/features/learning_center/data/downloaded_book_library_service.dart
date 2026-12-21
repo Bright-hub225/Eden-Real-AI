@@ -20,6 +20,42 @@ abstract interface class LearningPdfOpener {
   Future<LearningPdfOpenResult> open(String filePath);
 }
 
+abstract interface class LearningPdfDeviceExporter {
+  Future<bool> save({
+    required String filePath,
+    required String fileName,
+  });
+}
+
+class MethodChannelLearningPdfDeviceExporter
+    implements LearningPdfDeviceExporter {
+  const MethodChannelLearningPdfDeviceExporter();
+
+  static const _channel =
+      MethodChannel('com.example.eden_bible/learning_pdf_export');
+
+  @override
+  Future<bool> save({
+    required String filePath,
+    required String fileName,
+  }) async {
+    return await _channel.invokeMethod<bool>(
+          'savePdfToDevice',
+          {'filePath': filePath, 'fileName': fileName},
+        ) ??
+        false;
+  }
+}
+
+class LearningBookExportException implements Exception {
+  const LearningBookExportException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 class OpenFilexLearningPdfOpener implements LearningPdfOpener {
   @override
   Future<LearningPdfOpenResult> open(String filePath) async {
@@ -110,15 +146,18 @@ class DownloadedBookLibraryService {
     required DownloadedBookRepository repository,
     required LearningCenterStorage storage,
     LearningPdfOpener? opener,
+    LearningPdfDeviceExporter? exporter,
     DateTime Function()? clock,
   })  : _repository = repository,
         _storage = storage,
         _opener = opener ?? OpenFilexLearningPdfOpener(),
+        _exporter = exporter ?? const MethodChannelLearningPdfDeviceExporter(),
         _clock = clock ?? DateTime.now;
 
   final DownloadedBookRepository _repository;
   final LearningCenterStorage _storage;
   final LearningPdfOpener _opener;
+  final LearningPdfDeviceExporter _exporter;
   final DateTime Function() _clock;
 
   Future<List<DownloadedBookLibraryEntry>> loadLibrary() async {
@@ -162,38 +201,12 @@ class DownloadedBookLibraryService {
   }
 
   Future<DownloadedBook> openBook(int bookId) async {
-    final book = await _repository.find(bookId);
-    if (book == null) {
-      throw const LearningBookOpenException(
-        LearningBookOpenFailure.notFound,
-        'This book is no longer in the downloaded library.',
-      );
-    }
-
-    final inspection = await _storage.inspectBookFile(book);
-    switch (inspection.status) {
-      case LearningBookFileStatus.available:
-        break;
-      case LearningBookFileStatus.missing:
-        throw const LearningBookOpenException(
-          LearningBookOpenFailure.missing,
-          'The downloaded PDF is missing from this device.',
-        );
-      case LearningBookFileStatus.invalid:
-        throw LearningBookOpenException(
-          LearningBookOpenFailure.invalid,
-          inspection.message ?? 'The downloaded PDF is invalid.',
-        );
-      case LearningBookFileStatus.unsafe:
-        throw LearningBookOpenException(
-          LearningBookOpenFailure.unsafe,
-          inspection.message ?? 'The downloaded PDF path is unsafe.',
-        );
-    }
+    final verified = await _verifiedBook(bookId);
+    final inspection = verified.inspection;
 
     late final LearningPdfOpenResult result;
     try {
-      result = await _opener.open(book.localPdfPath);
+      result = await _opener.open(inspection.canonicalPath!);
     } on PlatformException {
       throw const LearningBookOpenException(
         LearningBookOpenFailure.launchFailed,
@@ -241,6 +254,79 @@ class DownloadedBookLibraryService {
         );
     }
 
+    return _recordOpened(bookId, inspection, wasLaunched: true);
+  }
+
+  Future<DownloadedBook> prepareBookForReading(int bookId) async {
+    final verified = await _verifiedBook(bookId);
+    return _recordOpened(bookId, verified.inspection);
+  }
+
+  Future<bool> exportBookToDevice(int bookId) async {
+    final verified = await _verifiedBook(bookId);
+    try {
+      return await _exporter.save(
+        filePath: verified.inspection.canonicalPath!,
+        fileName: '${verified.book.title}.pdf',
+      );
+    } on PlatformException catch (error) {
+      throw LearningBookExportException(
+        error.message ?? 'The PDF could not be saved to your device.',
+      );
+    } on MissingPluginException {
+      throw const LearningBookExportException(
+        'Saving PDFs to this device is not available.',
+      );
+    } on UnsupportedError {
+      throw const LearningBookExportException(
+        'Saving PDFs to this device is not supported.',
+      );
+    } on FileSystemException {
+      throw const LearningBookExportException(
+        'The downloaded PDF is no longer available on this device.',
+      );
+    }
+  }
+
+  Future<({DownloadedBook book, LearningBookFileInspection inspection})>
+      _verifiedBook(int bookId) async {
+    final book = await _repository.find(bookId);
+    if (book == null) {
+      throw const LearningBookOpenException(
+        LearningBookOpenFailure.notFound,
+        'This book is no longer in the downloaded library.',
+      );
+    }
+
+    final inspection = await _storage.inspectBookFile(book);
+    switch (inspection.status) {
+      case LearningBookFileStatus.available:
+        break;
+      case LearningBookFileStatus.missing:
+        throw const LearningBookOpenException(
+          LearningBookOpenFailure.missing,
+          'The downloaded PDF is missing from this device.',
+        );
+      case LearningBookFileStatus.invalid:
+        throw LearningBookOpenException(
+          LearningBookOpenFailure.invalid,
+          inspection.message ?? 'The downloaded PDF is invalid.',
+        );
+      case LearningBookFileStatus.unsafe:
+        throw LearningBookOpenException(
+          LearningBookOpenFailure.unsafe,
+          inspection.message ?? 'The downloaded PDF path is unsafe.',
+        );
+    }
+
+    return (book: book, inspection: inspection);
+  }
+
+  Future<DownloadedBook> _recordOpened(
+    int bookId,
+    LearningBookFileInspection inspection, {
+    bool wasLaunched = false,
+  }) async {
     try {
       return await _repository.recordOpened(
         bookId,
@@ -248,28 +334,28 @@ class DownloadedBookLibraryService {
         localPdfPath: inspection.canonicalPath,
       );
     } on DatabaseException {
-      throw const LearningBookOpenException(
+      throw LearningBookOpenException(
         LearningBookOpenFailure.activityTracking,
-        'The PDF was opened, but its activity could not be saved.',
-        wasLaunched: true,
+        'The PDF is ready, but its reading activity could not be saved.',
+        wasLaunched: wasLaunched,
       );
     } on FileSystemException {
-      throw const LearningBookOpenException(
+      throw LearningBookOpenException(
         LearningBookOpenFailure.activityTracking,
-        'The PDF was opened, but its activity could not be saved.',
-        wasLaunched: true,
+        'The PDF is ready, but its reading activity could not be saved.',
+        wasLaunched: wasLaunched,
       );
     } on StateError {
-      throw const LearningBookOpenException(
+      throw LearningBookOpenException(
         LearningBookOpenFailure.activityTracking,
-        'The PDF was opened, but its activity could not be saved.',
-        wasLaunched: true,
+        'The PDF is ready, but its reading activity could not be saved.',
+        wasLaunched: wasLaunched,
       );
     } on FormatException {
-      throw const LearningBookOpenException(
+      throw LearningBookOpenException(
         LearningBookOpenFailure.activityTracking,
-        'The PDF was opened, but its activity could not be saved.',
-        wasLaunched: true,
+        'The PDF is ready, but its reading activity could not be saved.',
+        wasLaunched: wasLaunched,
       );
     }
   }

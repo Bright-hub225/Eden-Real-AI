@@ -24,6 +24,7 @@ import '../features/learning_center/presentation/learning_book_details_screen.da
 import '../features/learning_center/presentation/learning_book_search_screen.dart';
 import '../features/learning_center/presentation/downloaded_books_screen.dart';
 import '../features/learning_center/presentation/downloaded_book_details_screen.dart';
+import '../features/learning_center/presentation/downloaded_book_pdf_reader_screen.dart';
 import '../features/learning_center/presentation/learning_center_storage_screen.dart';
 import 'navigation/eden_shell.dart';
 
@@ -134,6 +135,15 @@ final edenRouter = GoRouter(
             return id == null || id < 1
                 ? const InvalidLearningBookRouteScreen()
                 : LearningBookDetailsScreen(bookId: id);
+          },
+        ),
+        GoRoute(
+          path: '/learning-center/reader/:id',
+          builder: (_, state) {
+            final id = int.tryParse(state.pathParameters['id'] ?? '');
+            return id == null || id < 1
+                ? const InvalidLearningBookRouteScreen()
+                : DownloadedBookPdfReaderScreen(bookId: id);
           },
         ),
         GoRoute(

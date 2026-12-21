@@ -10,6 +10,7 @@ import '../../../app/providers/learning_center_providers.dart';
 import '../../../app/providers/settings_providers.dart';
 import '../domain/notification.dart';
 import '../../learning_center/domain/learning_book_notification.dart';
+import '../../learning_center/data/learning_catalog_api_client.dart';
 
 class NotificationsScreen extends ConsumerWidget {
   const NotificationsScreen({super.key});
@@ -39,7 +40,7 @@ class NotificationsScreen extends ConsumerWidget {
             ),
           IconButton(
             tooltip: 'Refresh notifications',
-            onPressed: () => _refresh(ref),
+            onPressed: () => _refresh(context, ref),
             icon: const Icon(Icons.refresh_rounded),
           ),
           TextButton(
@@ -49,7 +50,7 @@ class NotificationsScreen extends ConsumerWidget {
         ],
       ),
       body: RefreshIndicator(
-        onRefresh: () => _refresh(ref),
+        onRefresh: () => _refresh(context, ref),
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
           padding: const EdgeInsets.all(20),
@@ -129,7 +130,41 @@ class NotificationsScreen extends ConsumerWidget {
     );
   }
 
-  Future<void> _refresh(WidgetRef ref) async {
+  Future<void> _refresh(BuildContext context, WidgetRef ref) async {
+    try {
+      final catalogue = await ref.refresh(
+        learningCatalogueProvider(
+          ref.read(learningCatalogHomeQueryProvider),
+        ).future,
+      );
+      final refreshError = catalogue.refreshError;
+      if (refreshError != null) {
+        developer.log(
+          'Learning Center catalog refresh failed; using cached books.',
+          name: 'eden.notifications',
+          error: refreshError,
+        );
+        if (context.mounted) {
+          _showMessage(
+            context,
+            'Learning Center could not be refreshed. Showing saved notifications.',
+          );
+        }
+      }
+    } on LearningCatalogException catch (error, stackTrace) {
+      developer.log(
+        'Could not refresh Learning Center books from notifications.',
+        name: 'eden.notifications',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (context.mounted) {
+        _showMessage(
+          context,
+          'Learning Center could not be refreshed. Showing saved notifications.',
+        );
+      }
+    }
     ref.invalidate(notificationsProvider);
     ref.invalidate(learningBookNotificationsProvider);
     await Future.wait([

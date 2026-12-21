@@ -26,6 +26,22 @@ class _FakePdfOpener implements LearningPdfOpener {
   }
 }
 
+class _FakePdfDeviceExporter implements LearningPdfDeviceExporter {
+  bool result = true;
+  final savedPaths = <String>[];
+  final savedNames = <String>[];
+
+  @override
+  Future<bool> save({
+    required String filePath,
+    required String fileName,
+  }) async {
+    savedPaths.add(filePath);
+    savedNames.add(fileName);
+    return result;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -36,6 +52,7 @@ void main() {
   late UserDatabaseService database;
   late DownloadedBookRepository repository;
   late _FakePdfOpener opener;
+  late _FakePdfDeviceExporter exporter;
   late DownloadedBookLibraryService library;
 
   setUp(() async {
@@ -49,10 +66,12 @@ void main() {
     );
     repository = DownloadedBookRepository(database);
     opener = _FakePdfOpener();
+    exporter = _FakePdfDeviceExporter();
     library = DownloadedBookLibraryService(
       repository: repository,
       storage: storage,
       opener: opener,
+      exporter: exporter,
       clock: () => DateTime.utc(2026, 12, 12),
     );
   });
@@ -160,6 +179,40 @@ void main() {
     expect(first.openCount, 1);
     expect(second.openCount, 2);
     expect(second.downloadCompletedAt, saved.downloadCompletedAt);
+  });
+
+  test('prepares verified PDFs for the in-app reader and records reading',
+      () async {
+    final saved = await saveBook(id: 25, title: 'Read inside Eden');
+
+    final prepared = await library.prepareBookForReading(saved.id);
+
+    expect(prepared.localPdfPath, saved.localPdfPath);
+    expect(prepared.openCount, 1);
+    expect(prepared.lastOpenedAt, DateTime.utc(2026, 12, 12));
+    expect(opener.openedPaths, isEmpty);
+  });
+
+  test('exports only verified PDFs through the device save picker', () async {
+    final saved = await saveBook(id: 26, title: 'Device Copy');
+
+    final exported = await library.exportBookToDevice(saved.id);
+
+    expect(exported, isTrue);
+    expect(exporter.savedPaths, [saved.localPdfPath]);
+    expect(exporter.savedNames, ['Device Copy.pdf']);
+    expect(opener.openedPaths, isEmpty);
+    expect((await repository.find(saved.id))?.openCount, 0);
+
+    final invalid = await saveBook(
+      id: 27,
+      bytes: utf8.encode('not a pdf'),
+    );
+    await expectLater(
+      library.exportBookToDevice(invalid.id),
+      throwsA(isA<LearningBookOpenException>()),
+    );
+    expect(exporter.savedPaths, hasLength(1));
   });
 
   test('normalizes a verified stale path into the canonical root', () async {

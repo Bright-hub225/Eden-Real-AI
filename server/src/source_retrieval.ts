@@ -28,6 +28,14 @@ export type SourceLookup = {
   status: 'not_requested' | 'not_configured' | 'available' | 'partial' | 'no_results' | 'failed';
   checkedAt?: string;
   sources: RetrievedSource[];
+  pagination?: {
+    providerPageSize: number;
+    pagesChecked: number;
+    recordsSeen: number;
+    exhausted: boolean;
+    duplicateRecordsRemoved: number;
+    providerLimitation?: string;
+  };
 };
 
 type SourceConfig = {
@@ -106,6 +114,23 @@ export function mergeSourceLookups(primary: SourceLookup, followUp: SourceLookup
       : hadFailure ? 'failed' : 'no_results',
     checkedAt: followUp.checkedAt ?? primary.checkedAt,
     sources,
+    pagination: primary.pagination || followUp.pagination
+      ? {
+          providerPageSize: MAX_RESULTS_PER_TAVILY_REQUEST,
+          pagesChecked: (primary.pagination?.pagesChecked ?? 0) +
+            (followUp.pagination?.pagesChecked ?? 0),
+          recordsSeen: (primary.pagination?.recordsSeen ?? 0) +
+            (followUp.pagination?.recordsSeen ?? 0),
+          exhausted: Boolean(primary.pagination?.exhausted) &&
+            Boolean(followUp.pagination?.exhausted),
+          duplicateRecordsRemoved: (primary.pagination?.duplicateRecordsRemoved ?? 0) +
+            (followUp.pagination?.duplicateRecordsRemoved ?? 0),
+          providerLimitation: [...new Set([
+            primary.pagination?.providerLimitation,
+            followUp.pagination?.providerLimitation,
+          ].filter((value): value is string => Boolean(value)))].join(' ') || undefined,
+        }
+      : undefined,
   };
 }
 
@@ -146,24 +171,93 @@ export async function retrieveSources(
     }
     const results = await Promise.all(queries.map(async (query) => {
       try {
-        const response = await fetcher(`${config.tavilyBaseUrl}/search`, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            api_key: config.tavilyApiKey,
-            query,
-            search_depth: mode === 'research' ? 'advanced' : 'basic',
-            max_results: MAX_RESULTS_PER_TAVILY_REQUEST,
-            include_answer: false,
-            include_raw_content: false,
-          }),
-        });
-        if (!response.ok) return { failed: true, sources: [] as RetrievedSource[] };
-        const payload: unknown = await response.json();
-        return { failed: false, sources: parseResults(payload) };
+        const querySources: RetrievedSource[] = [];
+        const seenIdentities = new Set<string>();
+        let duplicateRecordsRemoved = 0;
+        let pagesChecked = 0;
+        let recordsSeen = 0;
+        let exhausted = false;
+        for (let offset = 0; ; offset += MAX_RESULTS_PER_TAVILY_REQUEST) {
+          const response = await fetcher(`${config.tavilyBaseUrl}/search`, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              api_key: config.tavilyApiKey,
+              query,
+              search_depth: mode === 'research' ? 'advanced' : 'basic',
+              max_results: MAX_RESULTS_PER_TAVILY_REQUEST,
+              offset,
+              include_answer: false,
+              include_raw_content: false,
+            }),
+          });
+          pagesChecked += 1;
+          if (!response.ok) {
+            return {
+              failed: true,
+              sources: querySources,
+              pagination: {
+                providerPageSize: MAX_RESULTS_PER_TAVILY_REQUEST,
+                pagesChecked,
+                recordsSeen,
+                exhausted: false,
+                duplicateRecordsRemoved,
+                providerLimitation: 'Tavily returned an unsuccessful provider page.',
+              },
+            };
+          }
+          const payload: unknown = await response.json();
+          const page = parseResults(payload);
+          recordsSeen += page.length;
+          let added = 0;
+          for (const source of page) {
+            const identity = `${source.url}\u0000${source.excerpt}`;
+            if (seenIdentities.has(identity)) {
+              duplicateRecordsRemoved += 1;
+              continue;
+            }
+            seenIdentities.add(identity);
+            querySources.push({ ...source, id: `S${querySources.length + 1}` });
+            added += 1;
+          }
+          if (page.length < MAX_RESULTS_PER_TAVILY_REQUEST) {
+            exhausted = true;
+            break;
+          }
+          if (added === 0) {
+            exhausted = false;
+            break;
+          }
+          if (controller.signal.aborted) break;
+        }
+        return {
+          failed: false,
+          sources: querySources,
+          pagination: {
+            providerPageSize: MAX_RESULTS_PER_TAVILY_REQUEST,
+            pagesChecked,
+            recordsSeen,
+            exhausted,
+            duplicateRecordsRemoved,
+            providerLimitation: exhausted
+              ? undefined
+              : 'The provider page contained repeated records; Eden stopped to avoid an infinite pagination loop.',
+          },
+        };
       } catch {
-        return { failed: true, sources: [] as RetrievedSource[] };
+        return {
+          failed: true,
+          sources: [] as RetrievedSource[],
+          pagination: {
+            providerPageSize: MAX_RESULTS_PER_TAVILY_REQUEST,
+            pagesChecked: 0,
+            recordsSeen: 0,
+            exhausted: false,
+            duplicateRecordsRemoved: 0,
+            providerLimitation: 'Tavily retrieval failed before pagination could complete.',
+          },
+        };
       }
     }));
     const sources: RetrievedSource[] = [];
@@ -178,12 +272,30 @@ export async function retrieveSources(
       sources.push({ ...source, id: `S${sources.length + 1}` });
     }
     const hasFailures = results.some((result) => result.failed);
+    const paginationResults = results.map((result) => result.pagination);
+    const pagination = {
+      providerPageSize: MAX_RESULTS_PER_TAVILY_REQUEST,
+      pagesChecked: paginationResults.reduce((sum, item) => sum + item.pagesChecked, 0),
+      recordsSeen: paginationResults.reduce((sum, item) => sum + item.recordsSeen, 0),
+      exhausted: paginationResults.length > 0 &&
+        paginationResults.every((item) => item.exhausted),
+      duplicateRecordsRemoved: paginationResults.reduce(
+        (sum, item) => sum + item.duplicateRecordsRemoved,
+        0,
+      ),
+      providerLimitation: [...new Set(
+        paginationResults
+          .map((item) => item.providerLimitation)
+          .filter((value): value is string => Boolean(value)),
+      )].join(' ') || undefined,
+    };
     const searchLookup: SourceLookup = {
       status: sources.length
         ? hasFailures ? 'partial' : 'available'
         : hasFailures ? 'failed' : 'no_results',
       checkedAt: new Date().toISOString(),
       sources,
+      pagination,
     };
     searchResultCount = sources.length;
     if (searchQueryCount > 0) {

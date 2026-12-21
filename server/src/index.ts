@@ -42,6 +42,7 @@ import {
 import {
   assessInvestigationCompletion,
   beginInvestigationStage,
+  buildHierarchicalSynthesis,
   completeInvestigationStage,
   createInvestigation,
   finishInvestigationStage,
@@ -154,6 +155,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     let sourceLookupMs: number | null = null;
     let preProviderMs: number | null = null;
     let providerSetupMs: number | null = null;
+    let reviewStatus: string | undefined;
     let firstTokenMs: number | null = null;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let failureStage = 'authentication';
@@ -904,6 +906,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         mode: edenRequest.mode,
         providerStage: 'answer_generation',
       });
+      const streamSimpleAskLive = isLowRiskSimpleAsk(edenRequest);
       const tokens = await measureRequestStage(
         'provider_request_setup',
         () => providerForStage('answer_generation', requestUsage)(
@@ -926,7 +929,12 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
 
       let generatedAnswer = '';
       for await (const event of tokens) {
-        if (event.type === 'token') generatedAnswer += event.text;
+        if (event.type === 'token') {
+          generatedAnswer += event.text;
+          if (streamSimpleAskLive) {
+            writeEvent(response, { type: 'token', text: event.text });
+          }
+        }
       }
 
       const originalAnswer = generatedAnswer;
@@ -963,32 +971,60 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         { evidenceCount: evidence.length },
         requestId,
       );
-      workflowBudget.claimProviderCall('answer_review');
-      let review = await measureRequestStage(
-        'initial_answer_review_completed',
-        () => runAnswerReview(
-          providerForStage('answer_review', requestUsage),
-          buildReviewMessages(
-            edenRequest!,
-            answerReviewPlan,
-            currentAcceptedAnswer,
-            evidence,
-          ),
-          evidence,
-          currentAcceptedAnswer,
-          {
-            apiKey: config.openAiApiKey,
-            model: config.openAiModel,
-            baseUrl: config.openAiBaseUrl,
+      if (!isLowRiskSimpleAsk(edenRequest)) {
+        workflowBudget.claimProviderCall('answer_review');
+      }
+      let review: Awaited<ReturnType<typeof runAnswerReview>>;
+      if (isLowRiskSimpleAsk(edenRequest)) {
+        review = {
+          result: {
+            available: false,
+            status: 'unavailable',
+            claims: [],
+            dimensions: [{ name: 'intent_satisfaction', status: 'met', explanation: 'Local simple-Ask checks found no evidence-sensitive gap.' }],
+            deficiencies: ['Independent provider review was bypassed for a low-risk simple Ask request.'],
+            retryJustified: false,
+            deliverComplete: false,
           },
-          abort.signal,
-          requestId,
-        ),
-        {
+          usage: { inputTokens: null, outputTokens: null },
+        };
+        recordRequestStage('initial_answer_review_completed', 0, {
           mode: edenRequest.mode,
           providerStage: 'answer_review',
-        },
-      );
+          success: true,
+          status: 'local_bounded_review',
+        });
+      } else {
+        review = await measureRequestStage(
+          'initial_answer_review_completed',
+          () => runAnswerReview(
+            providerForStage('answer_review', requestUsage),
+            buildReviewMessages(
+              edenRequest!,
+              answerReviewPlan,
+              currentAcceptedAnswer,
+              evidence,
+            ),
+            evidence,
+            currentAcceptedAnswer,
+            {
+              apiKey: config.openAiApiKey,
+              model: config.openAiReviewModel ?? config.openAiModel,
+              baseUrl: config.openAiBaseUrl,
+              timeoutMs: config.openAiReviewTimeoutMs,
+              maxTokens: 3000,
+              reasoningEffort: 'none',
+            },
+            abort.signal,
+            requestId,
+          ),
+          {
+            mode: edenRequest.mode,
+            providerStage: 'answer_review',
+          },
+        );
+      }
+      reviewStatus = review.result.status;
       await emitResearch(
         response,
         dependencies.persistence,
@@ -1677,8 +1713,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             claim.category === 'theological_inference'
               ? 'interpretive'
               : claim.category === 'historical'
-                ? 'chronology'
-                : 'genuine';
+                ? 'historical_account'
+                : claim.category === 'academic'
+                  ? 'unresolved'
+                  : 'direct_factual';
           const identity = [
             claim.text,
             claim.explanation,
@@ -1706,6 +1744,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             contradiction,
           );
         }
+        investigation = buildHierarchicalSynthesis(
+          investigation,
+          stageId,
+          currentAcceptedAnswer,
+        );
         const reviewGaps = [
           ...review.result.deficiencies,
           ...review.result.claims
@@ -1933,7 +1976,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
       tokenCount = 1;
       console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs }));
-      writeEvent(response, { type: 'token', text: selectedFinalAnswer });
+      if (!isLowRiskSimpleAsk(edenRequest)) {
+        writeEvent(response, { type: 'token', text: selectedFinalAnswer });
+      }
       recordRequestStage('backend_final_answer_emitted', undefined, {
         eventType: 'token',
       });
@@ -2062,6 +2107,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         {
           success: requestStatus.value === 'completed',
           status: requestStatus.value,
+          providerCallCount: requestUsage.providerCallCount,
+          model: config.openAiModel,
+          ...(reviewStatus ? { reviewStatus } : {}),
         },
       );
       telemetry.finish(requestStatus.value);
@@ -2238,12 +2286,38 @@ function workflowProgressFor(
   }
 }
 
+export function isLowRiskSimpleAsk(request: EdenRequest): boolean {
+  if (request.mode !== 'ask') return false;
+  if (request.attachments?.length || request.context?.length || request.externalSources?.length || request.previousMessages?.length) {
+    return false;
+  }
+  const question = request.question.trim();
+  const wordCount = question.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 40) return false;
+  if (/\b(?:scripture|bible|passage|verse|chapter|book of|john|matthew|mark|luke|acts|genesis|exodus|leviticus|numbers|deuteronomy|joshua|judges|ruth|samuel|kings|chronicles|ezra|nehemiah|esther|job|psalm|proverb|ecclesiastes|isaiah|jeremiah|lamentations|ezekiel|daniel|hosea|joel|amos|obadiah|jonah|micah|nahum|habakkuk|zephaniah|haggai|zechariah|malachi|romans|corinthians|galatians|ephesians|philippians|colossians|thessalonians|timothy|titus|philemon|hebrews|james|peter|jude|revelation)\b/i.test(question)) {
+    return false;
+  }
+  if (/\b(?:god|jesus|christ|holy spirit|faith|sin|prayer|church|gospel|salvation|grace|saint|apostle|creation|heaven|hell|resurrection|trinity|baptism|covenant|worship|sermon|biblical|scriptural|spiritual)\b/i.test(question)) {
+    return false;
+  }
+  if (/\b(?:\d{1,2}:\d{1,2}(?:-\d{1,2})?|chapter\s+\d+|strong'?s?\s*#?\s*\d*[gh]\d+)\b/i.test(question)) {
+    return false;
+  }
+  if (/\b(?:one sentence|one-sentence|exactly \d+ (?:lines?|sentences?|words?)|bullet|bullets|format|respond in|answer in)\b/i.test(question)) {
+    return false;
+  }
+  if (/\b(?:research|investigate|analy[sz]e|compare|history|historical|archaeolog(?:y|ical)|manuscript|chronology|chronological|source|sources|citation|cite|prove|study|Hebrew|Hebrew|Greek|Aramaic|Strong|theolog(?:y|ical)|doctrine|denomination|apologetics)\b/i.test(question)) {
+    return false;
+  }
+  return true;
+}
+
 async function runAnswerReview(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   evidence: EvidenceRecord[],
   answer: string,
-  providerConfig: { apiKey: string; model: string; baseUrl: string },
+  providerConfig: { apiKey: string; model: string; baseUrl: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
   signal: AbortSignal,
   requestId: string,
 ): Promise<{
@@ -2251,10 +2325,16 @@ async function runAnswerReview(
   usage: { inputTokens: number | null; outputTokens: number | null };
 }> {
   try {
+    const boundedProviderConfig = {
+      ...providerConfig,
+      timeoutMs: providerConfig.timeoutMs ?? 30000,
+      maxTokens: providerConfig.maxTokens ?? 3000,
+      reasoningEffort: providerConfig.reasoningEffort ?? 'none',
+    };
     const collected = await collectProviderText(
       provider,
       messages,
-      providerConfig,
+      boundedProviderConfig,
       signal,
       12000,
     );
@@ -2291,7 +2371,7 @@ async function runAnswerReview(
 async function runAnswerCorrection(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  providerConfig: { apiKey: string; model: string; baseUrl: string },
+  providerConfig: { apiKey: string; model: string; baseUrl: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
   signal: AbortSignal,
   requestId: string,
 ): Promise<{
@@ -2300,10 +2380,16 @@ async function runAnswerCorrection(
   usage: { inputTokens: number | null; outputTokens: number | null };
 }> {
   try {
+    const boundedProviderConfig = {
+      ...providerConfig,
+      timeoutMs: providerConfig.timeoutMs ?? 30000,
+      maxTokens: providerConfig.maxTokens ?? 5000,
+      reasoningEffort: providerConfig.reasoningEffort ?? 'none',
+    };
     const collected = await collectProviderText(
       provider,
       messages,
-      providerConfig,
+      boundedProviderConfig,
       signal,
       Number.MAX_SAFE_INTEGER,
     );
@@ -2335,7 +2421,7 @@ async function runAnswerCorrection(
 async function collectProviderText(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  providerConfig: { apiKey: string; model: string; baseUrl: string },
+  providerConfig: { apiKey: string; model: string; baseUrl: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
   signal: AbortSignal,
   maximumCharacters: number,
 ): Promise<{
@@ -2546,6 +2632,9 @@ class RequestUsageAccumulator {
 
   get outputTokens(): number | null {
     return this.outputTokensComplete ? this.outputTotal : null;
+  }
+  get providerCallCount(): number {
+    return this.calls;
   }
 }
 

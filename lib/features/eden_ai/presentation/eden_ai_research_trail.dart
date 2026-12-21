@@ -77,6 +77,8 @@ class EdenAiResearchTrailPanel extends StatelessWidget {
 
   String get _statusTitle => switch (investigationStatus) {
         'completed' => 'Investigation complete',
+        'pending' || 'running' => 'Investigation in progress',
+        'paused' => 'Investigation paused',
         'interrupted' || 'failed' => 'Investigation interrupted',
         'partially_completed' ||
         'blocked' =>
@@ -91,6 +93,9 @@ class EdenAiResearchTrailPanel extends StatelessWidget {
 
   String get _statusDescription => switch (investigationStatus) {
         'completed' => 'The saved investigation met its completion criteria.',
+        'pending' => 'The investigation is queued for its next checkpoint.',
+        'running' => 'The investigation is actively progressing.',
+        'paused' => 'The investigation is paused and can be resumed.',
         'interrupted' ||
         'failed' =>
           'Progress is saved and can be resumed from its last checkpoint.',

@@ -5,6 +5,8 @@ export type GatewayConfig = {
   openAiApiKey: string;
   openAiModel: string;
   openAiBaseUrl: string;
+  openAiReviewModel?: string;
+  openAiReviewTimeoutMs?: number;
   edenAllowedOrigin: string;
   tavilyApiKey?: string;
   tavilyBaseUrl?: string;
@@ -20,13 +22,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   };
 
   const openAiBaseUrl = parseHttpUrl(required('OPENAI_BASE_URL'), 'OPENAI_BASE_URL').replace(/\/+$/, '');
+  const openAiModel = resolveProviderModel(openAiBaseUrl, required('OPENAI_MODEL'));
+  const configuredReviewModel = env.OPENAI_REVIEW_MODEL?.trim();
+  const openAiReviewTimeoutMs = parseOptionalPositiveInteger(
+    env.OPENAI_REVIEW_TIMEOUT_MS,
+    'OPENAI_REVIEW_TIMEOUT_MS',
+    30000,
+  );
 
   return {
     port: parsePort(required('PORT')),
     supabaseUrl: parseHttpUrl(required('SUPABASE_URL'), 'SUPABASE_URL', true),
     supabaseServiceRoleKey: required('SUPABASE_SERVICE_ROLE_KEY'),
     openAiApiKey: required('OPENAI_API_KEY'),
-    openAiModel: resolveProviderModel(openAiBaseUrl, required('OPENAI_MODEL')),
+    openAiModel,
+    openAiReviewModel: configuredReviewModel
+      ? resolveProviderModel(openAiBaseUrl, configuredReviewModel)
+      : undefined,
+    openAiReviewTimeoutMs,
     openAiBaseUrl,
     edenAllowedOrigin: parseAllowedOrigin(required('EDEN_ALLOWED_ORIGIN')),
     tavilyApiKey: env.TAVILY_API_KEY?.trim() || undefined,
@@ -58,6 +71,19 @@ function parsePort(value: string): number {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be an integer between 1 and 65535');
   return port;
+}
+
+function parseOptionalPositiveInteger(
+  value: string | undefined,
+  name: string,
+  defaultValue: number,
+): number {
+  if (!value?.trim()) return defaultValue;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1000 || parsed > 120000) {
+    throw new Error(`${name} must be an integer between 1000 and 120000`);
+  }
+  return parsed;
 }
 
 function parseHttpUrl(value: string, name: string, originOnly = false): string {

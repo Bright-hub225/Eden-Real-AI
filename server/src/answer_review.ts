@@ -121,7 +121,7 @@ const DIMENSIONS = new Set<QualityDimensionName>([
   'mode_compliance',
 ]);
 const DIMENSION_STATUSES = new Set(['met', 'partial', 'missed', 'not_applicable']);
-const MAX_REVIEW_OUTPUT = 12000;
+const MAX_REVIEW_OUTPUT = 250000;
 const ONE_SENTENCE_REQUEST_PATTERN =
   /\b(?:in|as)\s+(?:exactly\s+)?one sentence\b|\bone[- ]sentence\b/i;
 const ONE_LINE_REQUEST_PATTERN =
@@ -324,7 +324,7 @@ export function buildReviewMessages(
         ...(studyReviewGuidance ? [studyReviewGuidance] : []),
         ...(researchReviewGuidance ? [researchReviewGuidance] : []),
         'Return only JSON: {"claims":[{"text":"...","category":"...","sourceIds":["C1"],"evidenceQuotes":[{"sourceId":"C1","quote":"exact excerpt"}],"status":"...","explanation":"..."}],"dimensions":[{"name":"...","status":"met|partial|missed|not_applicable","explanation":"..."}],"deficiencies":["..."],"correctiveAction":"... or null","retryJustified":true,"deliverComplete":false}.',
-        `Review material claims without an arbitrary claim budget. Use six evidence quotes per claim and provide enough deficiencies for all identified gaps. Allowed claim categories: ${[...CLAIM_CATEGORIES].join(', ')}.`,
+        `Review all material claims and all identified evidence deficiencies. Every claim may include enough exact evidence quotes to establish or reject it; do not omit material contradictions or gaps. Allowed claim categories: ${[...CLAIM_CATEGORIES].join(', ')}.`,
         `Allowed claim statuses: ${[...CLAIM_STATUSES].join(', ')}. Allowed evaluation dimensions: ${[...DIMENSIONS].join(', ')}.`,
         `Mode completion criteria: ${plan.completionCriteria.join(', ')}.`,
         'Keep each explanation, claim, deficiency, and correction action concise. Do not claim verification where no supplied evidence supports it.',
@@ -370,8 +370,8 @@ export function buildReviewMessages(
           }
           : {}),
         question: request.question.slice(0, 8000),
-        conversation: (request.previousMessages ?? []).slice(-4),
-        draft: answer,
+        conversation: (request.previousMessages ?? []).slice(-2),
+        draft: answer.slice(0, 6000),
         evidence: evidence.map((item) => ({
           id: item.id,
           provenance: item.kind,
@@ -381,7 +381,7 @@ export function buildReviewMessages(
           publishedAt: item.publishedAt,
           sourceFormat: item.sourceFormat,
           sourceCategory: item.sourceCategory,
-          excerpt: item.content,
+          excerpt: item.content.slice(0, 1200),
         })),
       }),
     },
@@ -407,7 +407,7 @@ export function parseAnswerReview(
   const record = value as Record<string, unknown>;
   if (!Array.isArray(record.claims) ||
       !Array.isArray(record.dimensions) || record.dimensions.length > DIMENSIONS.size ||
-      !Array.isArray(record.deficiencies) || record.deficiencies.length > 8 ||
+      !Array.isArray(record.deficiencies) ||
       record.deficiencies.some((item) => typeof item !== 'string' || item.length > 400) ||
       typeof record.retryJustified !== 'boolean' ||
       typeof record.deliverComplete !== 'boolean') return undefined;
@@ -421,9 +421,9 @@ export function parseAnswerReview(
         typeof claim.category !== 'string' || !CLAIM_CATEGORIES.has(claim.category as ClaimCategory) ||
         typeof claim.status !== 'string' || !CLAIM_STATUSES.has(claim.status as ClaimVerificationStatus) ||
         typeof claim.explanation !== 'string' || claim.explanation.length > 500 ||
-        !Array.isArray(claim.sourceIds) || claim.sourceIds.length > 8 ||
+        !Array.isArray(claim.sourceIds) ||
         claim.sourceIds.some((id) => typeof id !== 'string') ||
-        !Array.isArray(claim.evidenceQuotes) || claim.evidenceQuotes.length > 6) return undefined;
+        !Array.isArray(claim.evidenceQuotes)) return undefined;
 
     const sourceIds = [...new Set(claim.sourceIds as string[])];
     const evidenceQuotes: ClaimVerification['evidenceQuotes'] = [];

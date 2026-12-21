@@ -2,14 +2,14 @@
 
 ## Final status
 
-**FAIL — Phase 1 is not ready for Phase 2.**
+**FAIL — Phase 1G is not accepted and Phase 2 remains prohibited.**
 
 Ask, Study, and Research share request, evidence, review, and persistence interfaces. The Phase 1 foundation is not accepted: hierarchical synthesis is absent, progressive archive paging and evidence selection still have product limits, review retrieval does not rewrite the draft, contradiction classification is incomplete, and backend tests and remote migration state are unavailable.
 
 ## Phase status
 
 - Phase 1A–1F: substantial implementation exists locally; historical and current verification is mixed.
-- Phase 1G: persisted investigation/checkpoint model, explicit user-triggered Resume, follow-up actions, and review-gap retrieval exist, but no hierarchical synthesis or complete no-limits evidence paging.
+- Phase 1G: persisted investigation/checkpoint model, explicit Resume, review-gap retrieval, pagination metadata, hierarchy construction, and contradiction records exist, but autonomous continuation and remote migration verification remain incomplete.
 - Phase 1H: document extraction metadata, explicit retry semantics, contradiction records, and review-gap retrieval exist. Production compilation passes; backend tests are blocked by Windows security preventing Vitest's bundled esbuild executable from launching. Full Flutter analysis exits 1 with 12 info-only findings; five focused Flutter regression suites pass (122 tests).
 - Phase 2: **not authorized by this acceptance result; do not begin implementation.**
 
@@ -24,6 +24,17 @@ Ask, Study, and Research share request, evidence, review, and persistence interf
 | Updated Flutter context-builder analysis | Pass — no issues |
 | Supabase remote migrations | Unknown — CLI/project/auth unavailable; no deployment attempted |
 | Live provider behavior | Unknown — no live provider call was made |
+
+## Phase 1G final implementation snapshot
+
+- Stable offset traversal and duplicate detection are implemented for provider search pages.
+- Answer-review claim, quote, deficiency, and review-output parser ceilings were removed or materially raised to the evidence-ledger/provider limit.
+- Hierarchical synthesis now has evidence, source-finding, topic, cross-topic, and final nodes with parent/evidence/source references.
+- Direct factual, historical-account, missing-context, unsupported, unresolved, textual, chronological, and interpretive contradiction categories are represented.
+- Pending, running, paused, interrupted, blocked, failed, completed, partially completed, and waiting states are part of the investigation model and Flutter presentation.
+- A native Node/TypeScript harness passed production-module checks for hierarchy, checkpoint round-trip, pagination, text extraction, contradiction classification, and review parsing.
+- The full Vitest suite remains blocked by the quarantined esbuild executable.
+- Remote Phase 1G migration deployment is not established.
 
 ## Stable interfaces and current boundaries
 

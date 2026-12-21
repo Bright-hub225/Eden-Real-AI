@@ -14,6 +14,38 @@ const config = {
 };
 
 describe('Eden AI external source retrieval', () => {
+  it('paginates stable result pages and stops without duplicate evidence', async () => {
+    let callCount = 0;
+    const fetcher = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body)) as { offset: number };
+      expect(body.offset).toBe(callCount === 1 ? 0 : 20);
+      return new Response(JSON.stringify({
+        results: callCount === 1
+          ? Array.from({ length: 20 }, (_, index) => ({
+              title: `Source ${index + 1}`,
+              url: `https://example.org/page-source-${index + 1}`,
+              content: `Evidence ${index + 1}`,
+            }))
+          : [],
+      }), { status: 200 });
+    });
+
+    const lookup = await retrieveSources(
+      'ask',
+      'What is the latest historical evidence?',
+      config,
+      fetcher,
+      undefined,
+      { requiresCurrentInformation: true, queries: ['latest historical evidence'] },
+    );
+
+    expect(lookup.sources).toHaveLength(20);
+    expect(new Set(lookup.sources.map((source) => source.url)).size).toBe(20);
+    expect(lookup.pagination?.pagesChecked).toBe(2);
+    expect(lookup.pagination?.exhausted).toBe(true);
+  });
+
   it('retrieves extractable full documents and records pagination checkpoints', async () => {
     const fetcher = vi.fn(async (
       _input: string | URL | Request,
