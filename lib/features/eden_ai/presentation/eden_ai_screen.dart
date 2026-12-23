@@ -24,6 +24,7 @@ import '../domain/eden_ai_models.dart';
 import 'eden_ai_account_menu.dart';
 import 'eden_ai_markdown.dart';
 import 'eden_ai_controller.dart';
+import 'eden_ai_research_trail.dart';
 import 'eden_ai_diagram_view.dart';
 import 'eden_ai_export_dialogs.dart';
 import 'eden_ai_history_sheet.dart';
@@ -176,7 +177,6 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
                 icon: const Icon(Icons.history_rounded)),
             EdenAiAccountMenu(
               email: authState.user?.email ?? 'Eden user',
-              translation: chat.translation,
               isIncognito: chat.isIncognito,
               incognitoDarkBackground: chat.incognitoDarkBackground,
               enabled: !_isLoggingOut,
@@ -687,22 +687,15 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
 
   Future<void> _showHistory() async {
     final repository = ref.read(edenAiConversationRepositoryProvider);
-    await showModalBottomSheet<void>(
+    await showEdenAiHistory(
       context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) => FractionallySizedBox(
-        heightFactor: 0.92,
-        child: EdenAiHistorySheet(
-          repository: repository,
-          onOpen: (conversation) {
-            Navigator.pop(sheetContext);
-            context.go(Uri(
-                path: '/eden-ai',
-                queryParameters: {'conversation': conversation.id}).toString());
-          },
-        ),
-      ),
+      repository: repository,
+      onOpen: (conversation) {
+        context.go(Uri(
+          path: '/eden-ai',
+          queryParameters: {'conversation': conversation.id},
+        ).toString());
+      },
     );
   }
 }
@@ -713,30 +706,47 @@ class _AuthenticationGate extends StatelessWidget {
   final AuthenticationState state;
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) {
+    final compact = MediaQuery.sizeOf(context).width < 400;
+    return Scaffold(
       appBar: AppBar(title: const Text('Eden AI')),
-      body: ListView(padding: const EdgeInsets.all(24), children: [
-        const Text('Eden AI requires an account',
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-        const SizedBox(height: 8),
-        const Text(
-            'Log in to use the secure AI gateway and keep your study conversations connected to your account.'),
-        const SizedBox(height: 20),
-        FilledButton.icon(
+      body: ListView(
+        padding: EdgeInsets.all(compact ? 16 : 24),
+        children: [
+          Text(
+            'Eden AI requires an account',
+            style: TextStyle(
+              fontSize: compact ? 18 : 20,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Log in to use the secure AI gateway and keep your study conversations connected to your account.',
+          ),
+          const SizedBox(height: 20),
+          FilledButton.icon(
             onPressed: () => context.push('/auth/register'),
             icon: const Icon(Icons.person_add_alt_1_rounded),
-            label: const Text('Create an Eden account')),
-        OutlinedButton.icon(
+            label: const Text('Create an Eden account'),
+          ),
+          OutlinedButton.icon(
             onPressed: () => context.push('/auth/login'),
             icon: const Icon(Icons.login_rounded),
-            label: const Text('Log in')),
-        if (state.message != null)
-          Padding(
+            label: const Text('Log in'),
+          ),
+          if (state.message != null)
+            Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: Text(state.message!,
-                  style:
-                      TextStyle(color: Theme.of(context).colorScheme.error))),
-      ]));
+              child: Text(
+                state.message!,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class _ConfigurationGate extends StatelessWidget {
@@ -897,7 +907,14 @@ class _ConversationList extends StatelessWidget {
   Widget build(BuildContext context) {
     final canResumeInvestigation =
         !state.isLoading && (state.investigationProgress?.canResume ?? false);
-    if (state.messages.isEmpty && !canResumeInvestigation) {
+    final showInvestigationProgress = state.investigationProgress != null &&
+        (state.researchTrail.isNotEmpty ||
+            state.investigationProgress!.evidenceCount > 0 ||
+            state.investigationProgress!.findingCount > 0 ||
+            state.investigationProgress!.unresolvedQuestions.isNotEmpty);
+    if (state.messages.isEmpty &&
+        !canResumeInvestigation &&
+        !showInvestigationProgress) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -911,9 +928,28 @@ class _ConversationList extends StatelessWidget {
     return ListView.builder(
         controller: scrollController,
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-        itemCount: state.messages.length + (canResumeInvestigation ? 1 : 0),
+        itemCount: state.messages.length +
+            (showInvestigationProgress
+                ? 1
+                : canResumeInvestigation
+                    ? 1
+                    : 0),
         itemBuilder: (context, index) {
           if (index >= state.messages.length) {
+            if (showInvestigationProgress) {
+              final progress = state.investigationProgress!;
+              return EdenAiResearchTrailPanel(
+                steps: state.researchTrail,
+                isLoading: state.isLoading,
+                investigationStatus: progress.status,
+                evidenceCount: progress.evidenceCount,
+                findingCount: progress.findingCount,
+                unresolvedQuestionCount: progress.unresolvedQuestions.length,
+                contradictionCount: progress.contradictionCount,
+                canResume: canResumeInvestigation,
+                onResume: onResumeInvestigation,
+              );
+            }
             return Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
@@ -1081,8 +1117,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
     final visibleCitations = const EdenAiCitationDisplay().select(citations);
     final colorScheme = Theme.of(context).colorScheme;
     final contentStyle =
-        (Theme.of(context).textTheme.bodyMedium ?? const TextStyle())
-            .copyWith(
+        (Theme.of(context).textTheme.bodyMedium ?? const TextStyle()).copyWith(
       fontSize: fontSize,
       color: message.fromUser ? colorScheme.onPrimaryContainer : null,
     );
@@ -1103,308 +1138,291 @@ class _MessageBubbleState extends State<_MessageBubble> {
             ? 2.0
             : 4.0;
     final bubbleCard = Card(
-                margin: EdgeInsets.symmetric(vertical: compact ? 2 : 3),
-                color: color,
-                child: Padding(
-                    padding: EdgeInsets.all(bubblePadding),
-                    child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(message.fromUser ? 'You' : 'Eden AI',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .labelLarge
-                                  ?.copyWith(
-                                    fontWeight: FontWeight.w800,
-                                    color: message.fromUser
-                                        ? colorScheme.onPrimaryContainer
-                                        : null,
-                                  )),
-                          SizedBox(height: labelSpacing),
-                          if (message.text.isEmpty &&
-                              message.status == EdenAiMessageStatus.streaming)
-                            const LinearProgressIndicator()
-                          else if (message.fromUser && isEditing)
-                            TextField(
-                              controller: editController,
-                              focusNode: editFocusNode,
-                              style: contentStyle,
-                              minLines: 1,
-                              maxLines: 4,
-                              textInputAction: TextInputAction.send,
-                              onSubmitted: (_) => onEditSubmit(),
-                              decoration: InputDecoration(
-                                hintText: 'Edit your question',
-                                suffixIcon: IconButton(
-                                  tooltip: 'Send edited question',
-                                  onPressed: onEditSubmit,
-                                  icon: const Icon(Icons.send_rounded),
-                                ),
-                              ),
-                            )
-                          else if (message.fromUser)
-                            SelectableText(message.text, style: contentStyle)
-                          else if (message.diagramRequest &&
-                              diagramSpec != null)
-                            EdenAiDiagramCard(
-                              spec: diagramSpec,
-                              onOpen: onOpenDiagram,
-                            )
-                          else if (message.diagramRequest &&
-                              message.status == EdenAiMessageStatus.complete)
-                            const Text(
-                              'A diagram could not be verified from the '
-                              'available local KJV text. Try again with a '
-                              'specific passage reference.',
-                            )
-                          else if (message.diagramRequest)
-                            const LinearProgressIndicator()
-                          else
-                            SelectableText.rich(
-                                edenAiMarkdownText(message.text, contentStyle)),
-                          if (message.fromUser && isEditing)
-                            Align(
-                              alignment: Alignment.centerRight,
-                              child: TextButton.icon(
-                                onPressed: onEditCancel,
-                                icon: const Icon(Icons.close_rounded),
-                                label: const Text('Cancel'),
-                              ),
-                            ),
-                          if (message.fromUser && !isEditing)
-                            Wrap(
-                              spacing: 0,
-                              children: [
-                                IconButton(
-                                  tooltip: 'Edit question',
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.only(top: 4),
-                                  alignment: Alignment.topCenter,
-                                  constraints: const BoxConstraints.tightFor(
-                                    width: 40,
-                                    height: 40,
-                                  ),
-                                  color: colorScheme.onPrimaryContainer,
-                                  onPressed: canEdit ? onEdit : null,
-                                  icon:
-                                      const Icon(Icons.edit_outlined, size: 18),
-                                ),
-                                IconButton(
-                                  tooltip: 'Copy question',
-                                  visualDensity: VisualDensity.compact,
-                                  padding: const EdgeInsets.only(top: 4),
-                                  alignment: Alignment.topCenter,
-                                  constraints: const BoxConstraints.tightFor(
-                                    width: 40,
-                                    height: 40,
-                                  ),
-                                  color: colorScheme.onPrimaryContainer,
-                                  onPressed: onCopy,
-                                  icon:
-                                      const Icon(Icons.copy_rounded, size: 18),
-                                ),
-                              ],
-                            ),
-                          if (!message.fromUser && visibleCitations.isNotEmpty)
-                            Column(
+        margin: EdgeInsets.symmetric(vertical: compact ? 2 : 3),
+        color: color,
+        child: Padding(
+            padding: EdgeInsets.all(bubblePadding),
+            child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(message.fromUser ? 'You' : 'Eden AI',
+                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            color: message.fromUser
+                                ? colorScheme.onPrimaryContainer
+                                : null,
+                          )),
+                  SizedBox(height: labelSpacing),
+                  if (message.text.isEmpty &&
+                      message.status == EdenAiMessageStatus.streaming)
+                    const LinearProgressIndicator()
+                  else if (message.fromUser && isEditing)
+                    TextField(
+                      controller: editController,
+                      focusNode: editFocusNode,
+                      style: contentStyle,
+                      minLines: 1,
+                      maxLines: 4,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => onEditSubmit(),
+                      decoration: InputDecoration(
+                        hintText: 'Edit your question',
+                        suffixIcon: IconButton(
+                          tooltip: 'Send edited question',
+                          onPressed: onEditSubmit,
+                          icon: const Icon(Icons.send_rounded),
+                        ),
+                      ),
+                    )
+                  else if (message.fromUser)
+                    SelectableText(message.text, style: contentStyle)
+                  else if (message.diagramRequest && diagramSpec != null)
+                    EdenAiDiagramCard(
+                      spec: diagramSpec,
+                      onOpen: onOpenDiagram,
+                    )
+                  else if (message.diagramRequest &&
+                      message.status == EdenAiMessageStatus.complete)
+                    const Text(
+                      'A diagram could not be verified from the '
+                      'available local KJV text. Try again with a '
+                      'specific passage reference.',
+                    )
+                  else if (message.diagramRequest)
+                    const LinearProgressIndicator()
+                  else
+                    SelectableText.rich(
+                        edenAiMarkdownText(message.text, contentStyle)),
+                  if (message.fromUser && isEditing)
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton.icon(
+                        onPressed: onEditCancel,
+                        icon: const Icon(Icons.close_rounded),
+                        label: const Text('Cancel'),
+                      ),
+                    ),
+                  if (message.fromUser && !isEditing)
+                    Wrap(
+                      spacing: 0,
+                      children: [
+                        IconButton(
+                          tooltip: 'Edit question',
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.only(top: 4),
+                          alignment: Alignment.topCenter,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 40,
+                            height: 40,
+                          ),
+                          color: colorScheme.onPrimaryContainer,
+                          onPressed: canEdit ? onEdit : null,
+                          icon: const Icon(Icons.edit_outlined, size: 18),
+                        ),
+                        IconButton(
+                          tooltip: 'Copy question',
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.only(top: 4),
+                          alignment: Alignment.topCenter,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 40,
+                            height: 40,
+                          ),
+                          color: colorScheme.onPrimaryContainer,
+                          onPressed: onCopy,
+                          icon: const Icon(Icons.copy_rounded, size: 18),
+                        ),
+                      ],
+                    ),
+                  if (!message.fromUser && visibleCitations.isNotEmpty)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Scriptures to read',
+                          style: Theme.of(context).textTheme.labelMedium,
+                        ),
+                        const SizedBox(height: 4),
+                        _CitationRow(
+                          citations: visibleCitations,
+                          onTap: widget.onCitationTap,
+                        ),
+                      ],
+                    ),
+                  if (!message.fromUser &&
+                      message.sourceBundle?.sources.isNotEmpty == true)
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const SizedBox(height: 8),
+                        Text(
+                          'Research sources',
+                          style: Theme.of(context).textTheme.labelMedium,
+                        ),
+                        const SizedBox(height: 4),
+                        for (final source in message.sourceBundle!.sources)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text(
-                                  'Scriptures to read',
-                                  style:
-                                      Theme.of(context).textTheme.labelMedium,
-                                ),
-                                const SizedBox(height: 4),
-                                _CitationRow(
-                                  citations: visibleCitations,
-                                  onTap: widget.onCitationTap,
-                                ),
-                              ],
-                            ),
-                          if (!message.fromUser &&
-                              message.sourceBundle?.sources.isNotEmpty == true)
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const SizedBox(height: 8),
-                                Text(
-                                  'Research sources',
-                                  style:
-                                      Theme.of(context).textTheme.labelMedium,
-                                ),
-                                const SizedBox(height: 4),
-                                for (final source
-                                    in message.sourceBundle!.sources)
-                                  Padding(
-                                    padding: const EdgeInsets.only(bottom: 4),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        InkWell(
-                                          onTap: () async {
-                                            final uri =
-                                                Uri.tryParse(source.url);
-                                            if (uri == null) return;
-                                            try {
-                                              await launchUrl(
-                                                uri,
-                                                mode: LaunchMode
-                                                    .externalApplication,
-                                              );
-                                            } on Exception {
-                                              if (!context.mounted) return;
-                                              ScaffoldMessenger.of(context)
-                                                  .showSnackBar(
-                                                const SnackBar(
-                                                  content: Text(
-                                                    'This source link could not be opened.',
-                                                  ),
-                                                ),
-                                              );
-                                            }
-                                          },
-                                          child: Text(
-                                            '${source.id}: ${source.title}',
-                                            style: contentStyle.copyWith(
-                                              fontWeight: FontWeight.w700,
-                                              decoration:
-                                                  TextDecoration.underline,
-                                            ),
+                                InkWell(
+                                  onTap: () async {
+                                    final uri = Uri.tryParse(source.url);
+                                    if (uri == null) return;
+                                    try {
+                                      await launchUrl(
+                                        uri,
+                                        mode: LaunchMode.externalApplication,
+                                      );
+                                    } on Exception {
+                                      if (!context.mounted) return;
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        const SnackBar(
+                                          content: Text(
+                                            'This source link could not be opened.',
                                           ),
                                         ),
-                                        Text(
-                                          [
-                                            if (source.publisher != null)
-                                              source.publisher!,
-                                            source.sourceFormat ==
-                                                    'search_snippet'
-                                                ? 'Search snippet'
+                                      );
+                                    }
+                                  },
+                                  child: Text(
+                                    '${source.id}: ${source.title}',
+                                    style: contentStyle.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      decoration: TextDecoration.underline,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  [
+                                    if (source.publisher != null)
+                                      source.publisher!,
+                                    source.sourceFormat == 'search_snippet'
+                                        ? 'Search snippet'
+                                        : source.sourceFormat == 'full_document'
+                                            ? 'Full document'
+                                            : source.sourceFormat ==
+                                                    'partial_document'
+                                                ? 'Partial document'
                                                 : source.sourceFormat ==
-                                                        'full_document'
-                                                    ? 'Full document'
+                                                        'section'
+                                                    ? 'Document section'
                                                     : source.sourceFormat ==
-                                                            'partial_document'
-                                                        ? 'Partial document'
-                                                        : source.sourceFormat ==
-                                                                'section'
-                                                            ? 'Document section'
-                                                            : source.sourceFormat ==
-                                                                    'inaccessible'
-                                                                ? 'Inaccessible document'
-                                                                : 'Source result',
-                                            if (source.sourceCategory != null)
-                                              'Candidate category: ${source.sourceCategory}',
-                                          ].join(' · '),
-                                          style: contentStyle.copyWith(
-                                            color: Theme.of(context)
-                                                .colorScheme
-                                                .onSurfaceVariant,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          if (!message.fromUser &&
-                              message.text.isNotEmpty &&
-                              message.status == EdenAiMessageStatus.complete)
-                            Wrap(
-                              spacing: 0,
-                              runSpacing: 0,
-                              children: [
-                                IconButton(
-                                  tooltip: 'Helpful',
-                                  visualDensity: VisualDensity.compact,
-                                  isSelected: feedbackRating == 'positive',
-                                  onPressed: () => onFeedback('positive'),
-                                  icon: const Icon(
-                                    Icons.thumb_up_alt_outlined,
-                                    size: 18,
-                                  ),
-                                  selectedIcon: const Icon(
-                                    Icons.thumb_up,
-                                    size: 18,
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: 'Not helpful',
-                                  visualDensity: VisualDensity.compact,
-                                  isSelected: feedbackRating == 'negative',
-                                  onPressed: () => onFeedback('negative'),
-                                  icon: const Icon(
-                                    Icons.thumb_down_alt_outlined,
-                                    size: 18,
-                                  ),
-                                  selectedIcon: const Icon(
-                                    Icons.thumb_down,
-                                    size: 18,
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: 'Share response',
-                                  visualDensity: VisualDensity.compact,
-                                  onPressed: onShare,
-                                  icon: const Icon(
-                                    Icons.share_outlined,
-                                    size: 18,
-                                  ),
-                                ),
-                                IconButton(
-                                  tooltip: 'Copy response',
-                                  visualDensity: VisualDensity.compact,
-                                  onPressed: onCopy,
-                                  icon: const Icon(
-                                    Icons.copy_rounded,
-                                    size: 18,
-                                  ),
-                                ),
-                                if (!message.diagramRequest)
-                                  IconButton(
-                                    tooltip:
-                                        'Preview or download as a document',
-                                    visualDensity: VisualDensity.compact,
-                                    onPressed: onCreateDocument,
-                                    icon: const Icon(
-                                      Icons.file_download_outlined,
-                                      size: 18,
-                                    ),
-                                  ),
-                                IconButton(
-                                  tooltip: 'Start new with memory',
-                                  visualDensity: VisualDensity.compact,
-                                  onPressed: onStartNewWithMemory,
-                                  icon: const Icon(
-                                    Icons.forum_outlined,
-                                    size: 18,
+                                                            'inaccessible'
+                                                        ? 'Inaccessible document'
+                                                        : 'Source result',
+                                    if (source.sourceCategory != null)
+                                      'Candidate category: ${source.sourceCategory}',
+                                  ].join(' · '),
+                                  style: contentStyle.copyWith(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant,
                                   ),
                                 ),
                               ],
                             ),
-                          if (message.status == EdenAiMessageStatus.failed)
-                            Row(children: [
-                              const Expanded(
-                                  child: Text('This response failed.')),
-                              TextButton.icon(
-                                  onPressed: onRetry,
-                                  icon: const Icon(Icons.refresh_rounded),
-                                  label: const Text('Retry'))
-                            ]),
-                        ])));
+                          ),
+                      ],
+                    ),
+                  if (!message.fromUser &&
+                      message.text.isNotEmpty &&
+                      message.status == EdenAiMessageStatus.complete)
+                    Wrap(
+                      spacing: 0,
+                      runSpacing: 0,
+                      children: [
+                        IconButton(
+                          tooltip: 'Helpful',
+                          visualDensity: VisualDensity.compact,
+                          isSelected: feedbackRating == 'positive',
+                          onPressed: () => onFeedback('positive'),
+                          icon: const Icon(
+                            Icons.thumb_up_alt_outlined,
+                            size: 18,
+                          ),
+                          selectedIcon: const Icon(
+                            Icons.thumb_up,
+                            size: 18,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Not helpful',
+                          visualDensity: VisualDensity.compact,
+                          isSelected: feedbackRating == 'negative',
+                          onPressed: () => onFeedback('negative'),
+                          icon: const Icon(
+                            Icons.thumb_down_alt_outlined,
+                            size: 18,
+                          ),
+                          selectedIcon: const Icon(
+                            Icons.thumb_down,
+                            size: 18,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Share response',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: onShare,
+                          icon: const Icon(
+                            Icons.share_outlined,
+                            size: 18,
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Copy response',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: onCopy,
+                          icon: const Icon(
+                            Icons.copy_rounded,
+                            size: 18,
+                          ),
+                        ),
+                        if (!message.diagramRequest)
+                          IconButton(
+                            tooltip: 'Preview or download as a document',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: onCreateDocument,
+                            icon: const Icon(
+                              Icons.file_download_outlined,
+                              size: 18,
+                            ),
+                          ),
+                        IconButton(
+                          tooltip: 'Start new with memory',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: onStartNewWithMemory,
+                          icon: const Icon(
+                            Icons.forum_outlined,
+                            size: 18,
+                          ),
+                        ),
+                      ],
+                    ),
+                  if (message.status == EdenAiMessageStatus.failed)
+                    Row(children: [
+                      const Expanded(child: Text('This response failed.')),
+                      TextButton.icon(
+                          onPressed: onRetry,
+                          icon: const Icon(Icons.refresh_rounded),
+                          label: const Text('Retry'))
+                    ]),
+                ])));
     return Align(
         alignment:
             message.fromUser ? Alignment.centerRight : Alignment.centerLeft,
         child: ConstrainedBox(
-            constraints: BoxConstraints(maxWidth: maxBubbleWidth),
-            child: message.fromUser
-                ? Align(
-                    widthFactor: 1,
-                    alignment: Alignment.centerLeft,
-                    child: bubbleCard,
-                  )
-                : bubbleCard,
+          constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+          child: message.fromUser
+              ? Align(
+                  widthFactor: 1,
+                  alignment: Alignment.centerLeft,
+                  child: bubbleCard,
+                )
+              : bubbleCard,
         ));
   }
 }

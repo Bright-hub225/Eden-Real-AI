@@ -371,6 +371,7 @@ describe('Eden gateway mode streaming', () => {
             requiresCurrentInformation: false,
             subQuestions: ['What does the biblical account establish?'],
             searchQueries: ['Paul visit Ephesus historical context'],
+            confidence: 0.9,
             complexity: 3,
           }));
         }
@@ -591,6 +592,7 @@ describe('Eden gateway mode streaming', () => {
       requiresCurrentInformation: false,
       subQuestions: ['What are the major historical positions?'],
       searchQueries: ['historical development of the doctrine'],
+      confidence: 0.9,
       complexity: 4,
     });
     server = createGatewayServer(config, {
@@ -955,6 +957,7 @@ describe('Eden gateway mode streaming', () => {
         requiresCurrentInformation: false,
         subQuestions: ['What does the primary evidence establish?'],
         searchQueries: [],
+        confidence: 0.9,
         complexity: 3,
       });
       const gapAction = JSON.stringify({
@@ -1757,6 +1760,7 @@ describe('Eden gateway mode streaming', () => {
       requiresCurrentInformation: false,
       subQuestions: ['What does the primary evidence establish?'],
       searchQueries: [],
+      confidence: 0.9,
       complexity: 3,
     });
     let reviewCount = 0;
@@ -1899,6 +1903,7 @@ describe('Eden gateway mode streaming', () => {
         requiresCurrentInformation: false,
         subQuestions: ['What does the primary evidence establish?'],
         searchQueries: [],
+        confidence: 0.9,
         complexity: 3,
       });
       const gapAction = JSON.stringify({
@@ -2448,6 +2453,7 @@ describe('Eden gateway mode streaming', () => {
             requiresCurrentInformation: false,
             subQuestions: ['What characterized early practice?', 'How did later practice change?'],
             searchQueries: ['early church baptism history', 'medieval baptism history'],
+            confidence: 0.9,
             complexity: 4,
           }));
         }
@@ -2514,6 +2520,7 @@ describe('Eden gateway mode streaming', () => {
       requiresCurrentInformation: false,
       subQuestions: [],
       searchQueries: [],
+      confidence: 0.9,
       complexity: 2,
     });
     const reviewedClaims = researchSources.map((source) => ({
@@ -2879,6 +2886,7 @@ function completedResearchProvider(
       requiresCurrentInformation: false,
       subQuestions: ['What does the supplied passage establish?'],
       searchQueries: [],
+      confidence: 0.9,
       complexity: 1,
     }));
   }

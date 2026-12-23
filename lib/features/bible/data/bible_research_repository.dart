@@ -294,6 +294,76 @@ class BibleWordStudyDetails {
   final List<BibleStrongWordDetail> strongEntries;
 }
 
+enum BibleOriginalLanguageLookupStatus {
+  resolved,
+  unresolved,
+  missing,
+  unavailable,
+  failed,
+  notRequested,
+}
+
+enum BibleOriginalLanguageCompleteness {
+  complete,
+  partial,
+  missing,
+  unknown,
+}
+
+class BibleOriginalLanguageEvidence {
+  const BibleOriginalLanguageEvidence({
+    this.surfaceForm,
+    this.originalScript,
+    this.transliteration,
+    this.lemma,
+    this.strongIdentifier,
+    this.language,
+    this.morphologyCode,
+    this.strongDefinition,
+    this.englishAlignmentGloss,
+    this.book,
+    this.chapter,
+    this.verse,
+    this.immediateContext,
+    required this.completeness,
+    required this.lookupStatus,
+    this.sourceRecordIds = const [],
+  });
+
+  final String? surfaceForm;
+  final String? originalScript;
+  final String? transliteration;
+  final String? lemma;
+  final String? strongIdentifier;
+  final String? language;
+  final String? morphologyCode;
+  final String? strongDefinition;
+  final String? englishAlignmentGloss;
+  final String? book;
+  final int? chapter;
+  final int? verse;
+  final String? immediateContext;
+  final BibleOriginalLanguageCompleteness completeness;
+  final BibleOriginalLanguageLookupStatus lookupStatus;
+  final List<String> sourceRecordIds;
+
+  String get lookupStatusValue => switch (lookupStatus) {
+        BibleOriginalLanguageLookupStatus.resolved => 'resolved',
+        BibleOriginalLanguageLookupStatus.unresolved => 'unresolved',
+        BibleOriginalLanguageLookupStatus.missing => 'missing',
+        BibleOriginalLanguageLookupStatus.unavailable => 'unavailable',
+        BibleOriginalLanguageLookupStatus.failed => 'failed',
+        BibleOriginalLanguageLookupStatus.notRequested => 'not_requested',
+      };
+
+  String get completenessValue => switch (completeness) {
+        BibleOriginalLanguageCompleteness.complete => 'complete',
+        BibleOriginalLanguageCompleteness.partial => 'partial',
+        BibleOriginalLanguageCompleteness.missing => 'missing',
+        BibleOriginalLanguageCompleteness.unknown => 'unknown',
+      };
+}
+
 class BibleResearchUnavailableException implements Exception {
   const BibleResearchUnavailableException(this.message);
 
@@ -337,12 +407,23 @@ abstract interface class BibleEnglishOccurrenceDataSource {
   });
 }
 
+abstract interface class BibleOriginalLanguageEvidenceDataSource {
+  Future<BibleOriginalLanguageEvidence> loadOriginalLanguageEvidence({
+    String? strongIdentifier,
+    String? word,
+    String? book,
+    int? chapter,
+    int? verse,
+  });
+}
+
 class BibleResearchRepository
     implements
         BibleResearchDataSource,
         BibleConceptEvidenceDataSource,
         BibleOccurrenceSummaryDataSource,
-        BibleEnglishOccurrenceDataSource {
+        BibleEnglishOccurrenceDataSource,
+        BibleOriginalLanguageEvidenceDataSource {
   BibleResearchRepository(this._databaseService, this._bibleSearchRepository);
 
   static const _maxCachedInterlinearChapters = 32;
@@ -351,6 +432,8 @@ class BibleResearchRepository
   final BibleSearchRepository _bibleSearchRepository;
   final Map<String, Future<Map<int, BibleInterlinearVerse>>>
       _interlinearChapterCache = {};
+  final Map<String, Future<BibleOriginalLanguageEvidence>>
+      _originalLanguageEvidenceCache = {};
   Map<String, Map<String, Object?>>? _compactStrongLexicon;
 
   @override
@@ -1248,6 +1331,196 @@ class BibleResearchRepository
     };
     _compactStrongLexicon = lexicon;
     return lexicon;
+  }
+
+  @override
+  Future<BibleOriginalLanguageEvidence> loadOriginalLanguageEvidence({
+    String? strongIdentifier,
+    String? word,
+    String? book,
+    int? chapter,
+    int? verse,
+  }) {
+    final key =
+        '${strongIdentifier?.trim() ?? ''}|${word?.trim() ?? ''}|${book?.trim() ?? ''}|${chapter ?? ''}|${verse ?? ''}';
+    final cached = _originalLanguageEvidenceCache[key];
+    if (cached != null) return cached;
+    final load = _loadOriginalLanguageEvidence(
+      strongIdentifier: strongIdentifier,
+      word: word,
+      book: book,
+      chapter: chapter,
+      verse: verse,
+    );
+    _originalLanguageEvidenceCache[key] = load;
+    while (_originalLanguageEvidenceCache.length > 64) {
+      _originalLanguageEvidenceCache.remove(
+        _originalLanguageEvidenceCache.keys.first,
+      );
+    }
+    return load;
+  }
+
+  Future<BibleOriginalLanguageEvidence> _loadOriginalLanguageEvidence({
+    String? strongIdentifier,
+    String? word,
+    String? book,
+    int? chapter,
+    int? verse,
+  }) async {
+    final identifier = strongIdentifier?.trim();
+    final wordQuery = word?.trim();
+    if ((identifier == null || identifier.isEmpty) &&
+        (wordQuery == null || wordQuery.isEmpty)) {
+      return const BibleOriginalLanguageEvidence(
+        completeness: BibleOriginalLanguageCompleteness.missing,
+        lookupStatus: BibleOriginalLanguageLookupStatus.notRequested,
+      );
+    }
+    try {
+      final database = await _databaseService.open();
+      final query = identifier?.isNotEmpty == true ? identifier! : wordQuery!;
+      final items = await _searchStrongs(
+        database,
+        query,
+        5,
+      );
+      if (items.isEmpty) {
+        return BibleOriginalLanguageEvidence(
+          strongIdentifier: RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
+              .firstMatch(query)
+              ?.group(0)
+              ?.toUpperCase(),
+          completeness: BibleOriginalLanguageCompleteness.missing,
+          lookupStatus: identifier != null && identifier.isNotEmpty
+              ? BibleOriginalLanguageLookupStatus.unresolved
+              : BibleOriginalLanguageLookupStatus.missing,
+        );
+      }
+      final item = items.first;
+      final fields = item.fields;
+      final resolvedIdentifier = fields['Strong identifier'] ??
+          fields['Strong’s number'] ??
+          identifier;
+      final normalizedIdentifier =
+          RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
+              .firstMatch(resolvedIdentifier ?? '')
+              ?.group(0)
+              ?.toUpperCase();
+      final language = fields['Language']?.trim();
+      final supportedLanguage =
+          language == 'Greek' || language == 'Hebrew' ? language : null;
+      final lemma = fields['Lexical form'];
+      final transliteration = fields['Transliteration'];
+      final strongDefinition = fields['Strong dictionary definition'] ??
+          (item.description.trim().isNotEmpty ? item.description.trim() : null);
+      String? morphologyCode;
+      String? alignmentGloss;
+      String? interlinearSurfaceForm;
+      int? interlinearRecordId;
+      String? interlinearImmediateContext;
+      final reference =
+          item.references.isNotEmpty ? item.references.first : null;
+      if (book != null && chapter != null && verse != null) {
+        final kjvRows = await database.rawQuery(
+          'SELECT kjv_verse_id, verse_text FROM kjv_verse '
+          'WHERE book_name = ? AND chapter_number = ? AND verse_number = ? '
+          'LIMIT 1',
+          [book, chapter, verse],
+        );
+        if (kjvRows.isNotEmpty) {
+          interlinearImmediateContext =
+              '${kjvRows.first['verse_text'] ?? ''}'.trim();
+          final mappingRows = await database.rawQuery(
+            'SELECT hgib_verse_id FROM hgib_kjv_verse_map '
+            'WHERE kjv_verse_id = ? LIMIT 1',
+            [_intValue(kjvRows.first['kjv_verse_id'])],
+          );
+          if (mappingRows.isNotEmpty) {
+            final rows = await database.rawQuery(
+              'SELECT ID, CONTEXTUAL_FORM, TRANSLITERATED_CONTEXTUAL_FORM, '
+              'MORPHOLOGY_ID, ENGLISH, STRONGS_WORD_ID '
+              'FROM INTERLINEAR_WORD '
+              'WHERE VERSE_ID = ? '
+              'AND LOWER(STRONGS_WORD_ID) = LOWER(?) '
+              'LIMIT 1',
+              [
+                _intValue(mappingRows.first['hgib_verse_id']),
+                normalizedIdentifier ?? '',
+              ],
+            );
+            if (rows.isNotEmpty) {
+              final row = rows.first;
+              interlinearRecordId = _intValue(row['ID']);
+              final surface = '${row['CONTEXTUAL_FORM'] ?? ''}'.trim();
+              interlinearSurfaceForm =
+                  surface.isEmpty || surface == '-' ? null : surface;
+              morphologyCode = '${row['MORPHOLOGY_ID'] ?? ''}'.trim();
+              if (morphologyCode.isEmpty ||
+                  morphologyCode == '-' ||
+                  morphologyCode == 'Unavailable') {
+                morphologyCode = null;
+              }
+              final gloss = '${row['ENGLISH'] ?? ''}'.trim();
+              alignmentGloss = gloss.isEmpty || gloss == '-' ? null : gloss;
+            }
+          }
+        }
+      }
+      final hasSurfaceEvidence =
+          reference?.details['Original form']?.trim().isNotEmpty == true;
+      final surfaceForm = interlinearSurfaceForm ??
+          (hasSurfaceEvidence ? reference?.details['Original form'] : null);
+      final hasLexicalEvidence =
+          lemma != null && lemma.isNotEmpty && lemma != 'Unavailable';
+      final hasCompactEvidence = strongDefinition != null &&
+          strongDefinition.isNotEmpty &&
+          strongDefinition != 'Unavailable';
+      final completeness = hasLexicalEvidence && hasCompactEvidence
+          ? BibleOriginalLanguageCompleteness.partial
+          : hasLexicalEvidence || hasCompactEvidence
+              ? BibleOriginalLanguageCompleteness.partial
+              : BibleOriginalLanguageCompleteness.unknown;
+      return BibleOriginalLanguageEvidence(
+        surfaceForm: surfaceForm,
+        originalScript: supportedLanguage,
+        transliteration: transliteration == null ||
+                transliteration.isEmpty ||
+                transliteration == 'Unavailable'
+            ? null
+            : transliteration,
+        lemma: hasLexicalEvidence ? lemma : null,
+        strongIdentifier: normalizedIdentifier,
+        language: supportedLanguage,
+        morphologyCode: morphologyCode,
+        strongDefinition: hasCompactEvidence ? strongDefinition : null,
+        englishAlignmentGloss: alignmentGloss,
+        book: book ?? reference?.book,
+        chapter: chapter ?? reference?.chapter,
+        verse: verse ?? reference?.verse,
+        immediateContext: interlinearImmediateContext?.isNotEmpty == true
+            ? interlinearImmediateContext
+            : reference?.text.trim().isNotEmpty == true
+                ? reference!.text.trim()
+                : null,
+        completeness: completeness,
+        lookupStatus: BibleOriginalLanguageLookupStatus.resolved,
+        sourceRecordIds: [
+          if (normalizedIdentifier != null)
+            'STRONGS_WORD:$normalizedIdentifier',
+          if (interlinearRecordId != null)
+            'INTERLINEAR_WORD:$interlinearRecordId',
+          if (interlinearRecordId == null)
+            'INTERLINEAR_WORD:${normalizedIdentifier ?? query}',
+        ],
+      );
+    } on Exception {
+      return BibleOriginalLanguageEvidence(
+        strongIdentifier: strongIdentifier?.trim(),
+        completeness: BibleOriginalLanguageCompleteness.unknown,
+        lookupStatus: BibleOriginalLanguageLookupStatus.failed,
+      );
+    }
   }
 
   Future<BibleWordStudyDetails> loadWordStudyDetails(

@@ -442,6 +442,7 @@ describe('Eden workflow orchestration', () => {
       requiresCurrentInformation: false,
       subQuestions: ['What changed over time?'],
       searchQueries: ['Christian baptism historical development'],
+      confidence: 0.9,
       complexity: 1,
     }), fallback);
 
@@ -463,6 +464,7 @@ describe('Eden workflow orchestration', () => {
       requiresCurrentInformation: false,
       subQuestions: [],
       searchQueries: [],
+      confidence: 0.9,
       complexity: 3,
     }), fallback)).toBeUndefined();
   });
@@ -484,6 +486,7 @@ describe('Eden workflow orchestration', () => {
       requiresCurrentInformation: false,
       subQuestions: [],
       searchQueries: ['latest published inflation rate'],
+      confidence: 0.9,
       complexity: 3,
     }), fallback);
 

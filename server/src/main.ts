@@ -1,13 +1,22 @@
 import { loadConfig } from './config.js';
 import { createGatewayServer } from './index.js';
 import { SupabasePersistence } from './persistence.js';
+import { InvestigationWorker } from './investigation_worker.js';
 
 const config = loadConfig();
-const server = createGatewayServer(config, { persistence: new SupabasePersistence(config) });
+const persistence = new SupabasePersistence(config);
+const server = createGatewayServer(config, { persistence });
 server.listen(config.port, () => console.log(`Eden AI gateway listening on :${config.port}`));
+const investigationWorker = new InvestigationWorker({
+  persistence,
+  tavilyApiKey: config.tavilyApiKey,
+  tavilyBaseUrl: config.tavilyBaseUrl ?? 'https://api.tavily.com',
+});
+investigationWorker.start();
 
 const shutdown = (signal: string) => {
 	console.log(JSON.stringify({ signal, status: 'shutting_down' }));
+	investigationWorker.stop();
 	server.close((error) => {
 		if (error) {
 			console.error(JSON.stringify({ signal, status: 'shutdown_failed' }));

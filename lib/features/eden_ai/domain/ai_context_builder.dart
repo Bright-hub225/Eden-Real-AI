@@ -1151,9 +1151,19 @@ class AIContextBuilder {
         query.query,
         limit: query.limit,
       );
-      resultCount = items.length;
+      final evidenceSource = source is BibleOriginalLanguageEvidenceDataSource
+          ? source as BibleOriginalLanguageEvidenceDataSource
+          : null;
+      final enriched = evidenceSource == null
+          ? items
+          : await _enrichOriginalLanguageItems(
+              query,
+              items,
+              evidenceSource,
+            );
+      resultCount = enriched.length;
       succeeded = true;
-      return _ResearchResult(items);
+      return _ResearchResult(enriched);
     } on Exception catch (error, stackTrace) {
       developer.log(
         'Local Bible research category lookup failed.',
@@ -1171,6 +1181,104 @@ class AIContextBuilder {
             'success': succeeded,
           });
     }
+  }
+
+  Future<List<BibleResearchItem>> _enrichOriginalLanguageItems(
+    EdenAiResearchQuery query,
+    List<BibleResearchItem> items,
+    BibleOriginalLanguageEvidenceDataSource evidenceSource,
+  ) async {
+    if (!{'strongs', 'greek_lexicon', 'hebrew_lexicon', 'morphology'}
+        .contains(query.category)) {
+      return items;
+    }
+    if (items.isEmpty) {
+      final strongMatch = RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
+          .firstMatch(query.query);
+      if (strongMatch == null) return items;
+      final unresolved = await evidenceSource.loadOriginalLanguageEvidence(
+        strongIdentifier: strongMatch.group(0)!.toUpperCase(),
+      );
+      return [
+        BibleResearchItem(
+          title: unresolved.strongIdentifier ??
+              strongMatch.group(0)!.toUpperCase(),
+          description:
+              'No resolvable compact Strong entry was returned by the local database.',
+          provenance: 'Compact database Strong lookup status',
+          fields: {
+            'Strong identifier':
+                unresolved.strongIdentifier ?? strongMatch.group(0)!,
+            'Lookup status': unresolved.lookupStatusValue,
+            'Evidence completeness': unresolved.completenessValue,
+          },
+        ),
+      ];
+    }
+    final output = <BibleResearchItem>[];
+    for (final item in items.take(4)) {
+      final identifier = item.fields['Strong identifier'] ??
+          item.fields['Strong’s number'] ??
+          item.fields['Strong dictionary key (stored)'] ??
+          RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
+              .firstMatch(item.title)
+              ?.group(0);
+      final normalizedIdentifier = identifier == null
+          ? null
+          : RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
+              .firstMatch(identifier)
+              ?.group(0)
+              ?.toUpperCase();
+      final evidence = await evidenceSource.loadOriginalLanguageEvidence(
+        strongIdentifier: normalizedIdentifier,
+        word: normalizedIdentifier == null ? query.query : null,
+      );
+      final fields = <String, String>{...item.fields};
+      if (evidence.strongIdentifier != null) {
+        fields['Strong identifier'] = evidence.strongIdentifier!;
+      }
+      if (evidence.surfaceForm != null) {
+        fields['Surface form'] = evidence.surfaceForm!;
+        fields['Original form'] = evidence.surfaceForm!;
+      }
+      if (evidence.transliteration != null) {
+        fields['Transliteration'] = evidence.transliteration!;
+      }
+      if (evidence.lemma != null) {
+        fields['Lemma'] = evidence.lemma!;
+        fields['Lexical form'] = evidence.lemma!;
+      }
+      if (evidence.language != null) {
+        fields['Language'] = evidence.language!;
+      }
+      if (evidence.morphologyCode != null) {
+        fields['Stored morphology code'] = evidence.morphologyCode!;
+        fields['Decoded description'] = 'Unavailable';
+      }
+      if (evidence.strongDefinition != null) {
+        fields['Strong dictionary definition'] = evidence.strongDefinition!;
+      }
+      if (evidence.englishAlignmentGloss != null) {
+        fields['English alignment gloss'] = evidence.englishAlignmentGloss!;
+      }
+      fields['Lookup status'] = evidence.lookupStatusValue;
+      fields['Evidence completeness'] = evidence.completenessValue;
+      if (evidence.sourceRecordIds.isNotEmpty) {
+        fields['Source record identifiers'] =
+            evidence.sourceRecordIds.join(', ');
+      }
+      output.add(BibleResearchItem(
+        title: item.title,
+        description: item.description,
+        provenance: item.provenance,
+        references: item.references,
+        fields: fields,
+      ));
+    }
+    if (items.length > 4) {
+      output.addAll(items.skip(4));
+    }
+    return output;
   }
 
   Future<_ResearchResult> _deepResearch(String query, int limit,
@@ -1214,6 +1322,133 @@ class AIContextBuilder {
       if (item.references.isNotEmpty)
         'Scripture reference candidates: ${item.references.map((reference) => reference.label).join(', ')}',
     ];
+    final fields = item.fields;
+    final strongIdentifier = fields['Strong identifier'] ??
+        fields['Strong’s number'] ??
+        fields['Strong dictionary key (stored)'];
+    final normalizedIdentifier = strongIdentifier == null
+        ? null
+        : RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
+            .firstMatch(strongIdentifier)
+            ?.group(0)
+            ?.toUpperCase();
+    final rawLanguage = fields['Language']?.trim();
+    final language = rawLanguage == null ||
+            rawLanguage.isEmpty ||
+            rawLanguage == 'Unavailable' ||
+            rawLanguage.toLowerCase().contains('uncertain')
+        ? null
+        : rawLanguage;
+    final lexicalForm =
+        (fields['Lexical form'] ?? fields['Lemma'] ?? fields['Lexical lemma'])
+            ?.trim();
+    final surfaceForm =
+        (fields['Surface form'] ?? fields['Original form'])?.trim();
+    final transliteration = fields['Transliteration']?.trim();
+    final morphologyCode = fields['Stored morphology code']?.trim();
+    final strongDefinition =
+        (fields['Strong dictionary definition'] ?? fields['Strong definition'])
+            ?.trim();
+    final englishGloss = fields['Original language gloss']?.trim() ??
+        fields['English alignment gloss']?.trim();
+    EdenAiOriginalLanguageEvidence? originalLanguageEvidence;
+    final hasOriginalLanguageEvidence = normalizedIdentifier != null ||
+        (language != null && {'Greek', 'Hebrew'}.contains(language)) ||
+        (lexicalForm != null &&
+            lexicalForm.isNotEmpty &&
+            lexicalForm != 'Unavailable') ||
+        (morphologyCode != null &&
+            morphologyCode.isNotEmpty &&
+            morphologyCode != 'Unavailable');
+    if (hasOriginalLanguageEvidence) {
+      final resolvedLexeme = lexicalForm != null &&
+          lexicalForm.isNotEmpty &&
+          lexicalForm != 'Unavailable';
+      final unresolvedStrong = normalizedIdentifier == null &&
+          (strongIdentifier?.toLowerCase().contains('unavailable') == true ||
+              strongIdentifier?.toLowerCase().contains('unresolved') == true);
+      final explicitLookupStatus = fields['Lookup status']?.trim();
+      final lookupStatus =
+          explicitLookupStatus != null && explicitLookupStatus.isNotEmpty
+              ? explicitLookupStatus
+              : unresolvedStrong
+                  ? 'unresolved'
+                  : normalizedIdentifier == null
+                      ? 'missing'
+                      : resolvedLexeme || strongDefinition != null
+                          ? 'resolved'
+                          : 'unresolved';
+      final hasMeaning = resolvedLexeme ||
+          transliteration != null && transliteration != 'Unavailable' ||
+          strongDefinition != null && strongDefinition.isNotEmpty;
+      final explicitCompleteness = fields['Evidence completeness']?.trim();
+      final completeness =
+          explicitCompleteness != null && explicitCompleteness.isNotEmpty
+              ? explicitCompleteness
+              : lookupStatus == 'resolved' && hasMeaning
+                  ? 'partial'
+                  : lookupStatus == 'resolved'
+                      ? 'missing'
+                      : 'unknown';
+      final firstReference =
+          item.references.isNotEmpty ? item.references.first : null;
+      final referenceSurfaceForm = firstReference?.details['Surface form'] ??
+          firstReference?.details['Original form'];
+      final referenceEnglishGloss =
+          firstReference?.details['English alignment gloss'] ??
+              firstReference?.details['Original language gloss'];
+      originalLanguageEvidence = EdenAiOriginalLanguageEvidence(
+        surfaceForm: (referenceSurfaceForm?.trim().isNotEmpty == true &&
+                referenceSurfaceForm != 'Unavailable')
+            ? referenceSurfaceForm?.trim()
+            : (surfaceForm?.isNotEmpty == true && surfaceForm != 'Unavailable')
+                ? surfaceForm
+                : null,
+        originalScript:
+            language == 'Greek' || language == 'Hebrew' ? language : null,
+        transliteration: (transliteration?.isNotEmpty == true &&
+                transliteration != 'Unavailable')
+            ? transliteration
+            : null,
+        lemma: resolvedLexeme ? lexicalForm : null,
+        strongIdentifier: normalizedIdentifier,
+        language: language,
+        morphologyCode: (morphologyCode?.isNotEmpty == true &&
+                morphologyCode != 'Unavailable')
+            ? morphologyCode
+            : null,
+        strongDefinition: (strongDefinition?.isNotEmpty == true &&
+                strongDefinition != 'Unavailable')
+            ? strongDefinition
+            : null,
+        englishAlignmentGloss:
+            (referenceEnglishGloss?.trim().isNotEmpty == true &&
+                    referenceEnglishGloss != 'Unavailable')
+                ? referenceEnglishGloss?.trim()
+                : (englishGloss?.isNotEmpty == true &&
+                        englishGloss != 'Unavailable')
+                    ? englishGloss
+                    : null,
+        book: firstReference?.book,
+        chapter: firstReference?.chapter,
+        verse: firstReference?.verse,
+        immediateContext: firstReference?.text.trim().isNotEmpty == true
+            ? firstReference!.text.trim()
+            : null,
+        completeness: completeness,
+        lookupStatus: lookupStatus,
+        sourceRecordIds: [
+          if (normalizedIdentifier != null)
+            'STRONGS_WORD:$normalizedIdentifier',
+          ...((fields['Source record identifiers']?.split(',') ??
+                  const <String>[])
+              .map((id) => id.trim())
+              .where((id) => id.isNotEmpty)),
+          if (fields['Source record identifier']?.trim().isNotEmpty == true)
+            fields['Source record identifier']!.trim(),
+        ],
+      );
+    }
     return EdenAiContextItem(
       sourceType: EdenAiSourceType.research,
       label: item.title,
@@ -1225,6 +1460,7 @@ class AIContextBuilder {
       subject: subject,
       retrievalMethod: item.fields['Retrieval method'],
       retrievalClassification: item.fields['Retrieval classification'],
+      originalLanguageEvidence: originalLanguageEvidence,
     );
   }
 
@@ -1321,6 +1557,9 @@ class AIContextBuilder {
           ? null
           : retrievalClassifications.join('; '),
       evidence: preferred.evidence,
+      originalLanguageEvidence: preferred.originalLanguageEvidence ??
+          (existing.originalLanguageEvidence ??
+              additional.originalLanguageEvidence),
     );
   }
 
@@ -1341,6 +1580,7 @@ extension on EdenAiContextItem {
         retrievalMethod: retrievalMethod,
         retrievalClassification: retrievalClassification,
         evidence: evidence,
+        originalLanguageEvidence: originalLanguageEvidence,
       );
 }
 

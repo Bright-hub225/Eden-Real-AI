@@ -108,7 +108,9 @@ class _ReadingPlansScreenState extends ConsumerState<ReadingPlansScreen> {
                   ?.copyWith(fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: EdenSpacing.md),
-            for (final arrangement in ReadingArrangement.values)
+            for (final arrangement in ReadingArrangement.values.where(
+              (arrangement) => arrangement != ReadingArrangement.chronological,
+            ))
               Padding(
                 padding: const EdgeInsets.only(bottom: EdenSpacing.sm),
                 child: _ArrangementOption(
@@ -117,10 +119,6 @@ class _ReadingPlansScreenState extends ConsumerState<ReadingPlansScreen> {
                   onTap: () => setState(() => _arrangement = arrangement),
                 ),
               ),
-            if (_arrangement == ReadingArrangement.chronological) ...[
-              const SizedBox(height: EdenSpacing.sm),
-              const _ChronologyNotice(),
-            ],
             const SizedBox(height: EdenSpacing.lg),
             activeJourney.when(
               loading: () => const FilledButton(
@@ -366,33 +364,6 @@ class _ActiveJourneyLoadError extends StatelessWidget {
           children: [
             Text('Could not load journey status: $message'),
             TextButton(onPressed: onRetry, child: const Text('Try again')),
-          ],
-        ),
-      );
-}
-
-class _ChronologyNotice extends StatelessWidget {
-  const _ChronologyNotice();
-
-  @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.all(EdenSpacing.md),
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(EdenRadius.medium),
-        ),
-        child: const Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.info_outline_rounded),
-            SizedBox(width: EdenSpacing.sm),
-            Expanded(
-              child: Text(
-                'Chronological selection is available, but a verified '
-                'chapter-order source is not included yet. No schedule will '
-                'be invented.',
-              ),
-            ),
           ],
         ),
       );

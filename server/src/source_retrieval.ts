@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import type { EdenMode } from './request.js';
 import { recordRequestStage } from './performance_telemetry.js';
+import { extractPassageTargets } from './semantic_intelligence.js';
 
 export type RetrievedSource = {
   id: string;
@@ -16,6 +17,10 @@ export type RetrievedSource = {
   pageStart?: number;
   pageEnd?: number;
   retrievalCheckpoint?: string;
+  relevance?: {
+    score: number;
+    signals: string[];
+  };
   sourceCategory?:
     | 'primary_candidate'
     | 'secondary_candidate'
@@ -37,6 +42,121 @@ export type SourceLookup = {
     providerLimitation?: string;
   };
 };
+
+export function rankRelevantSources(
+  sources: RetrievedSource[],
+  query: string,
+): RetrievedSource[] {
+  const references = extractPassageTargets(query);
+  const terms = [...new Set(
+    query.toLowerCase()
+      .replace(/[^a-z0-9\s]/gi, ' ')
+      .split(/\s+/)
+      .filter((term) => term.length >= 4 && !RANKING_STOP_WORDS.has(term)),
+  )];
+  return sources
+    .map((source, originalIndex) => {
+      const title = `${source.title} ${source.section ?? ''}`.toLowerCase();
+      const excerpt = source.excerpt.toLowerCase();
+      const metadata = `${source.publisher ?? ''} ${source.author ?? ''} ${source.url}`.toLowerCase();
+      const haystack = `${title} ${excerpt} ${metadata}`;
+      const sourceReferences = extractPassageTargets(haystack);
+      let score = 0;
+      const signals: string[] = [];
+      if (references.some((reference) =>
+        sourceReferences.some((sourceReference) =>
+          normalizeReference(reference) === normalizeReference(sourceReference),
+        ),
+      )) {
+        score += 1000;
+        signals.push('exact_biblical_reference');
+      } else if (references.some((reference) =>
+        sourceReferences.some((sourceReference) =>
+          referenceBookChapter(reference) === referenceBookChapter(sourceReference),
+        ),
+      )) {
+        score += 100;
+        signals.push('related_biblical_passage');
+      }
+      const titleMatches = terms.filter((term) => title.includes(term)).length;
+      const excerptMatches = terms.filter((term) => excerpt.includes(term)).length;
+      const metadataMatches = terms.filter((term) => metadata.includes(term)).length;
+      if (titleMatches + excerptMatches + metadataMatches > 0) {
+        score += titleMatches * 4 + excerptMatches * 2 + metadataMatches;
+        signals.push('lexical_context_match');
+      }
+      const entityMatches = terms.filter((term) =>
+        BIBLICAL_ENTITY_TERMS.has(term) && haystack.includes(term),
+      ).length;
+      if (entityMatches > 0) {
+        score += entityMatches * 3;
+        signals.push('entity_match');
+      }
+      const historicalTerms = terms.filter((term) =>
+        HISTORICAL_CONTEXT_TERMS.has(term),
+      );
+      if (historicalTerms.some((term) => haystack.includes(term))) {
+        score += 2;
+        signals.push('historical_context_match');
+      }
+      if (
+        source.sourceCategory === 'primary_candidate' ||
+        source.sourceCategory === 'institutional'
+      ) {
+        score += 2;
+        signals.push('source_category_metadata');
+      }
+      if (source.sourceFormat === 'full_document') {
+        score += 3;
+        signals.push('full_document_completeness');
+      } else if (source.sourceFormat === 'section') {
+        score += 2;
+        signals.push('section_completeness');
+      } else if (source.sourceFormat === 'search_snippet') {
+        signals.push('search_snippet_only');
+      }
+      return {
+        source: {
+          ...source,
+          relevance: { score, signals },
+        },
+        originalIndex,
+        score,
+      };
+    })
+    .sort((a, b) =>
+      b.score - a.score ||
+      a.originalIndex - b.originalIndex,
+    )
+    .map((item) => item.source);
+}
+
+const RANKING_STOP_WORDS = new Set([
+  'about', 'after', 'also', 'among', 'because', 'been', 'being', 'between',
+  'could', 'does', 'from', 'have', 'into', 'more', 'most', 'other', 'should',
+  'that', 'their', 'there', 'these', 'they', 'this', 'those', 'through',
+  'under', 'very', 'what', 'when', 'where', 'which', 'while', 'with', 'would',
+]);
+const BIBLICAL_ENTITY_TERMS = new Set([
+  'abraham', 'antioch', 'babylon', 'david', 'elijah', 'isaac', 'jacob',
+  'jerusalem', 'jesus', 'john', 'mary', 'moses', 'nineveh', 'paul', 'peter',
+  'rome', 'solomon',
+]);
+const HISTORICAL_CONTEXT_TERMS = new Set([
+  'archaeology', 'archaeological', 'chronology', 'empire', 'exile', 'historical',
+  'inscription', 'kingdom', 'manuscript',
+]);
+
+function normalizeReference(reference: string): string {
+  return reference.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function referenceBookChapter(reference: string): string {
+  const match = reference.match(/^(.+?)\s+(\d{1,3})/);
+  return match
+    ? `${match[1]?.toLowerCase().replace(/[^a-z0-9]/g, '')}${match[2]}`
+    : normalizeReference(reference);
+}
 
 type SourceConfig = {
   tavilyApiKey?: string;
@@ -261,14 +381,19 @@ export async function retrieveSources(
       }
     }));
     const sources: RetrievedSource[] = [];
-    const seenUrls = new Set<string>();
+    const seenRecords = new Set<string>();
     const sourceGroups = results.map((result) => result.sources);
     const candidates = mode === 'research'
       ? interleaveSources(sourceGroups)
       : sourceGroups.flat();
-    for (const source of candidates) {
-      if (seenUrls.has(source.url)) continue;
-      seenUrls.add(source.url);
+    const rankedCandidates = rankRelevantSources(
+      candidates,
+      question,
+    );
+    for (const source of rankedCandidates) {
+      const identity = `${source.url}\u0000${source.excerpt.trim().toLowerCase()}`;
+      if (seenRecords.has(identity)) continue;
+      seenRecords.add(identity);
       sources.push({ ...source, id: `S${sources.length + 1}` });
     }
     const hasFailures = results.some((result) => result.failed);

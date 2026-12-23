@@ -126,9 +126,17 @@ export type PersistedCitation = {
 
 export type ResearchEvent = { type: string; data: Record<string, unknown> };
 export type InvestigationItem = {
-  type: 'action' | 'evidence' | 'finding' | 'question' | 'stage' | 'interpretation' | 'contradiction';
+  type: 'action' | 'evidence' | 'finding' | 'question' | 'stage' | 'interpretation' | 'contradiction' | 'synthesis';
   key: string;
   payload: Record<string, unknown>;
+};
+export type InvestigationJob = {
+  id: string;
+  userId: string;
+  sessionId: string;
+  payload: Record<string, unknown>;
+  attemptCount: number;
+  maxAttempts: number;
 };
 export type StoredInvestigation = {
   state: InvestigationState;
@@ -203,6 +211,30 @@ export interface GatewayPersistence {
     items: InvestigationItem[],
     expectedRevision: number,
   ): Promise<number>;
+  enqueueInvestigationJob?: (
+    userId: string,
+    sessionId: string,
+    payload: Record<string, unknown>,
+  ) => Promise<string>;
+  claimInvestigationJob?: (
+    workerId: string,
+    leaseSeconds: number,
+  ) => Promise<InvestigationJob | null>;
+  heartbeatInvestigationJob?: (
+    jobId: string,
+    workerId: string,
+    leaseSeconds: number,
+  ) => Promise<boolean>;
+  completeInvestigationJob?: (
+    jobId: string,
+    workerId: string,
+  ) => Promise<boolean>;
+  failInvestigationJob?: (
+    jobId: string,
+    workerId: string,
+    retryAt: string | null,
+    error: string,
+  ) => Promise<boolean>;
   recordUsage(record: UsageRecord): Promise<void>;
 }
 
@@ -497,6 +529,96 @@ export class SupabasePersistence implements GatewayPersistence {
       state,
       revision: revision as number,
     };
+  }
+
+  async enqueueInvestigationJob(
+    userId: string,
+    sessionId: string,
+    payload: Record<string, unknown>,
+  ): Promise<string> {
+    const { data, error } = await this.client.rpc('enqueue_eden_ai_investigation_job', {
+      p_user_id: userId,
+      p_session_id: sessionId,
+      p_payload: payload,
+    });
+    if (error?.code === '42501') throw new AccessDeniedError();
+    if (error) throw wrapSupabaseError(error, 'rpc', 'research_investigation_jobs', 'Investigation job enqueue failed', 'enqueue_eden_ai_investigation_job');
+    if (typeof data !== 'string') throw new SupabasePersistenceError('Investigation job enqueue returned an invalid job ID', {
+      operation: 'rpc',
+      table: 'research_investigation_jobs',
+    });
+    return data;
+  }
+
+  async claimInvestigationJob(
+    workerId: string,
+    leaseSeconds: number,
+  ): Promise<InvestigationJob | null> {
+    const { data, error } = await this.client.rpc('claim_eden_ai_investigation_job', {
+      p_worker_id: workerId,
+      p_lease_seconds: leaseSeconds,
+    });
+    if (error) throw wrapSupabaseError(error, 'rpc', 'research_investigation_jobs', 'Investigation job claim failed', 'claim_eden_ai_investigation_job');
+    if (!data) return null;
+    const record = data as Record<string, unknown>;
+    if (typeof record.id !== 'string' ||
+        typeof record.user_id !== 'string' ||
+        typeof record.session_id !== 'string' ||
+        !record.payload || typeof record.payload !== 'object' ||
+        typeof record.attempt_count !== 'number' ||
+        typeof record.max_attempts !== 'number') {
+      throw new SupabasePersistenceError('Investigation job claim returned an invalid job', {
+        operation: 'rpc',
+        table: 'research_investigation_jobs',
+      });
+    }
+    return {
+      id: record.id,
+      userId: record.user_id,
+      sessionId: record.session_id,
+      payload: record.payload as Record<string, unknown>,
+      attemptCount: record.attempt_count,
+      maxAttempts: record.max_attempts,
+    };
+  }
+
+  async heartbeatInvestigationJob(
+    jobId: string,
+    workerId: string,
+    leaseSeconds: number,
+  ): Promise<boolean> {
+    const { data, error } = await this.client.rpc('heartbeat_eden_ai_investigation_job', {
+      p_job_id: jobId,
+      p_worker_id: workerId,
+      p_lease_seconds: leaseSeconds,
+    });
+    if (error) throw wrapSupabaseError(error, 'rpc', 'research_investigation_jobs', 'Investigation job heartbeat failed');
+    return data === true;
+  }
+
+  async completeInvestigationJob(jobId: string, workerId: string): Promise<boolean> {
+    const { data, error } = await this.client.rpc('complete_eden_ai_investigation_job', {
+      p_job_id: jobId,
+      p_worker_id: workerId,
+    });
+    if (error) throw wrapSupabaseError(error, 'rpc', 'research_investigation_jobs', 'Investigation job completion failed');
+    return data === true;
+  }
+
+  async failInvestigationJob(
+    jobId: string,
+    workerId: string,
+    retryAt: string | null,
+    errorMessage: string,
+  ): Promise<boolean> {
+    const { data, error } = await this.client.rpc('fail_eden_ai_investigation_job', {
+      p_job_id: jobId,
+      p_worker_id: workerId,
+      p_retry_at: retryAt,
+      p_error: errorMessage,
+    });
+    if (error) throw wrapSupabaseError(error, 'rpc', 'research_investigation_jobs', 'Investigation job failure update failed');
+    return data === true;
   }
 
   async saveInvestigation(

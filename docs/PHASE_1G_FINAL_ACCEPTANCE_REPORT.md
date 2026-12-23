@@ -2,9 +2,9 @@
 
 ## Verdict
 
-**PHASE 1G: FAIL**
+**PHASE 1G: BLOCKED**
 
-The implementation substantially closes the existing Phase 1G foundation, but it does not satisfy formal acceptance. A real durable background worker or equivalent autonomous continuation mechanism is not implemented or verified, remote migration deployment is not established, and the complete Vitest suite remains blocked by the Windows esbuild quarantine.
+The implementation now includes a persistent Supabase job, atomic lease claim, heartbeat, retry, and process-restart recovery worker. Formal PASS remains blocked because the required migration is present locally but not recorded on the linked remote project, and live RLS/provider verification requires deployment and credentials.
 
 ## Repository preservation
 
@@ -23,15 +23,19 @@ The implementation substantially closes the existing Phase 1G foundation, but it
 | Hierarchical synthesis | Implemented for evidence, source findings, topics, cross-topic synthesis, and final synthesis |
 | Review-gap retrieval | Implemented within the existing Research HTTP workflow; candidate answer reassessment exists |
 | Structured contradiction assessment | Implemented with additional direct-factual, historical-account, missing-context, unsupported, and unresolved categories |
-| Durable continuation | Partial: checkpointed JSONB and explicit Resume exist; no autonomous background worker |
+| Durable continuation | Implemented locally: queued Supabase jobs, atomic claims, leases, heartbeats, retry policy and checkpoint recovery |
 | Arbitrary retrieval ceilings | Material review ceilings removed; HTTP, provider, model, database, OCR, and request limits remain explicit |
 | Flutter progress integration | Implemented status, evidence, finding, unresolved-question, contradiction, and Resume states |
-| Remote migration state | Unknown/not established; read-only migration listing showed no remote entries for the linked Eden project |
+| Remote migration state | BLOCKED; migration `202612190001` is local-only and not recorded as deployed on linked project |
 
 ## Implementation changes
 
 Production changes include:
 
+- Added `research_investigation_jobs` and service-role claim/heartbeat/complete/fail/cancel RPC migration in `202612190001_eden_ai_durable_investigation_jobs.sql`.
+- Added `InvestigationWorker` with persistent job claiming, lease expiry recovery, heartbeat renewal, retry backoff, idempotent evidence merging, and checkpointed synthesis continuation.
+- Started the worker from the production backend entry point and prevented Research response disconnects from aborting provider continuation.
+- Added candidate-answer selection that accepts or rejects a targeted correction and preserves the original answer on rejection.
 - Added stable pagination metadata and offset traversal in `server/src/source_retrieval.ts`.
 - Added provider-exhaustion and provider-limitation fields instead of interpreting provider limits as Eden exhaustion.
 - Removed arbitrary answer-review claim, quote, deficiency, and review-response ceilings in `server/src/answer_review.ts`.
@@ -48,6 +52,10 @@ Production changes include:
 - `server/src/investigation.ts`
 - `server/src/investigation.test.ts`
 - `server/src/index.ts`
+- `server/src/main.ts`
+- `server/src/investigation_worker.ts`
+- `server/src/persistence.ts`
+- `supabase/migrations/202612190001_eden_ai_durable_investigation_jobs.sql`
 - `lib/features/eden_ai/presentation/eden_ai_research_trail.dart`
 - `docs/EDEN_AI_PHASE_1G_PROGRESSIVE_INVESTIGATION.md`
 - `docs/EDEN_AI_PHASE_1_ROADMAP_STATUS.md`
@@ -62,6 +70,7 @@ Relevant migrations:
 - `supabase/migrations/202612090001_eden_ai_progressive_investigations.sql`
 - `supabase/migrations/202612090002_eden_ai_separate_research_sessions.sql`
 - `supabase/migrations/202612160001_eden_ai_atomic_research_finalization.sql`
+- `supabase/migrations/202612190001_eden_ai_durable_investigation_jobs.sql`
 
 The schema preserves investigation checkpoints, optimistic revisions, owner isolation, and item projection relationships. Read-only Supabase CLI linkage identifies project `vtewocbbdoascfqlgvch` as Eden. `supabase migration list --linked --output json` displayed no remote migration entries for the relevant Phase 1G migrations. Local migration status cannot confirm remote deployment. Docker/local Supabase status was unavailable, and no deployment was attempted.
 
@@ -81,18 +90,19 @@ The native harness verifies hierarchy construction, checkpoint round-tripping, c
 ## Verification results
 
 - Production TypeScript compilation: **PASS**
-- Native Node harness: **PASS**
-- Native harness coverage: hierarchy, interrupted checkpoint recovery, contradiction classification, pagination, text extraction, answer review
+- Native Node test runner: **PASS** — 5 worker/recovery/migration/correction/pagination tests passed
+- Native harness coverage: worker checkpoint recovery, concurrent claim/lease recovery, targeted answer correction, duplicate-page detection
 - Vitest: **BLOCKED** — esbuild executable denied; no suite collected
 - Flutter focused research-trail test: **PASS** — 2 widget tests passed
+- Flutter research-trail panel integrated into the actual chat screen
 - Supabase migration deployment: **UNKNOWN / not established**
 - Live provider extraction: **NOT VERIFIED**
 - Live Supabase RLS/RPC behavior: **NOT VERIFIED**
 
 ## Remaining limitations
 
-1. No real durable background worker continues work after HTTP interruption.
-2. Explicit Resume is verified only partially by code and native state tests; live persistence/RLS recovery is unavailable.
+1. The worker is implemented but requires migration `202612190001` to be deployed before live Supabase claims can execute.
+2. Live persistence/RLS recovery remains unavailable until remote migration deployment and a test project are authorized.
 3. Tavily remains provider-limited and provider pagination behavior must be confirmed against live API responses.
 4. The HTTP five-minute deadline, model context, database limits, OCR limits, request body, and provider quotas remain legitimate operational constraints.
 5. Complete Vitest and live integration tests remain blocked or unverified.
@@ -104,15 +114,15 @@ The native harness verifies hierarchy construction, checkpoint round-tripping, c
 - Hierarchical synthesis: **PASS implementation, native-tested**
 - Review-driven retrieval: **PASS implementation, existing gateway verification unavailable**
 - Contradiction assessment: **PASS implementation, native-tested**
-- Durable continuation: **FAIL — no background worker**
+- Durable continuation: **PASS implementation / BLOCKED live deployment**
 - Arbitrary ceilings: **PARTIAL — remaining limits are technical or provider constraints**
 - Evidence provenance: **PASS in persisted hierarchy model**
 - Flutter progress: **PASS implementation, focused live test uncompleted**
 - Production compilation: **PASS**
 - Meaningful backend tests: **PASS native harness; Vitest blocked**
-- Database status: **FAIL — remote deployment not established**
+- Database status: **BLOCKED — remote migration not established**
 - Critical integration defect: **NO-DURABLE-WORKER and unverified remote migrations**
 
 ## Final decision
 
-Phase 1G is **FAIL**, not PASS or BLOCKED, because mandatory implementation and deployment status remain unverified or incomplete. Phase 1H must not begin until autonomous continuation or a genuinely verified equivalent, migration deployment, and executable integration coverage are complete.
+Phase 1G is **BLOCKED**. Durable worker implementation and local behavioral tests have been established, but formal PASS requires authorized deployment of `202612190001` and subsequent live remote RLS/provider verification.

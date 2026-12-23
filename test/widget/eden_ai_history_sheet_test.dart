@@ -17,6 +17,29 @@ class _MemoryUserDatabaseService extends UserDatabaseService {
   Future<Database> open() async => database;
 }
 
+class _HistoryLauncherHost extends StatelessWidget {
+  const _HistoryLauncherHost({required this.repository});
+
+  final EdenAiConversationRepository repository;
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => IconButton(
+              tooltip: 'Open chat history',
+              onPressed: () => showEdenAiHistory(
+                context: context,
+                repository: repository,
+                onOpen: (_) {},
+              ),
+              icon: const Icon(Icons.history_rounded),
+            ),
+          ),
+        ),
+      );
+}
+
 void main() {
   late Database database;
   late EdenAiConversationRepository repository;
@@ -52,6 +75,50 @@ void main() {
 
   tearDown(() async {
     await database.close();
+  });
+
+  testWidgets('opens chat history in a right-side panel on narrow screens',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(_HistoryLauncherHost(repository: repository));
+    await tester.tap(find.byTooltip('Open chat history'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final panel = find.byType(EdenAiHistorySheet);
+    expect(panel, findsOneWidget);
+    final panelRect = tester.getRect(panel);
+    expect(panelRect.left, greaterThan(0));
+    expect(panelRect.right, closeTo(360, 0.5));
+    expect(panelRect.width, lessThan(360));
+    await _pumpUntil(
+      tester,
+      () => find.text('Original chat').evaluate().isNotEmpty,
+    );
+
+    await tester.tapAt(const Offset(10, 400));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(panel, findsNothing);
+  });
+
+  testWidgets('retains the bottom sheet presentation on tablet-width screens',
+      (tester) async {
+    tester.view.physicalSize = const Size(800, 1024);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(_HistoryLauncherHost(repository: repository));
+    await tester.tap(find.byTooltip('Open chat history'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.byType(BottomSheet), findsOneWidget);
   });
 
   testWidgets('shows cached chats before the cloud history refresh completes',

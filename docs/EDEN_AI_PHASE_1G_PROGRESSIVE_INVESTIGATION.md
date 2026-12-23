@@ -9,9 +9,17 @@
 - Added pending/running/paused status types while preserving interrupted, blocked, failed, completed, and partial states.
 - The native Node.js harness now exercises production compiled modules for hierarchy, checkpoints, contradiction classification, pagination, text extraction, and answer-review parsing.
 
+### Durable worker implementation
+
+- `research_investigation_jobs` persists queued, running, retry, completed, failed, and cancelled work.
+- Service-role RPCs claim one job atomically with `FOR UPDATE SKIP LOCKED`, acquire a bounded lease, renew it with heartbeats, retry after bounded backoff, and prevent completion by a worker without its lease ownership.
+- `InvestigationWorker` loads the latest owner-checked checkpoint, processes the next pending action, merges evidence by stable identity, renews its lease, rebuilds hierarchy checkpoints, and requeues remaining work.
+- Normal HTTP timeout and client disconnect paths enqueue continuation after interruption; the HTTP request no longer silently abandons Research state.
+- Deployment of migration `202612190001` is required before live worker RPCs are available.
+
 ## Final implementation status
 
-**Phase 1G: FAIL.** Implementation is more complete, but mandatory acceptance is not satisfied: the system still lacks a real durable background worker or equivalent autonomous continuation mechanism, remote migration deployment is not established, and the complete Vitest suite remains blocked by quarantined esbuild.
+**Phase 1G: BLOCKED.** The durable worker and all local implementation gates have been added, but formal acceptance is blocked because migration `202612190001` is not recorded on the linked remote project and live RLS/provider verification remains unauthorized or unavailable.
 
 - Added persisted `synthesis` records to `InvestigationState`, supporting section, group, and final hierarchy nodes linked to evidence and parent summaries.
 - Added synthesis round-trip and interrupted-state tests, although Vitest execution is blocked in this Windows environment.

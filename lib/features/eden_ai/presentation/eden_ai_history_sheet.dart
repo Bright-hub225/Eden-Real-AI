@@ -3,6 +3,74 @@ import 'package:flutter/material.dart';
 import '../data/eden_ai_conversation_repository.dart';
 import 'eden_ai_mode_controls.dart';
 
+Future<void> showEdenAiHistory({
+  required BuildContext context,
+  required EdenAiConversationRepository repository,
+  required ValueChanged<EdenConversation> onOpen,
+}) async {
+  Widget historySheet(BuildContext modalContext) => EdenAiHistorySheet(
+        repository: repository,
+        onOpen: (conversation) {
+          Navigator.pop(modalContext);
+          onOpen(conversation);
+        },
+      );
+
+  if (MediaQuery.sizeOf(context).width >= 600) {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => FractionallySizedBox(
+        heightFactor: 0.92,
+        child: historySheet(sheetContext),
+      ),
+    );
+    return;
+  }
+
+  await showGeneralDialog<void>(
+    context: context,
+    useRootNavigator: false,
+    barrierDismissible: true,
+    barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+    barrierColor: Colors.black54,
+    transitionDuration: const Duration(milliseconds: 250),
+    pageBuilder: (panelContext, _, __) => SafeArea(
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: FractionallySizedBox(
+          widthFactor: 0.88,
+          heightFactor: 1,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Material(
+              color: Theme.of(panelContext).colorScheme.surface,
+              borderRadius: const BorderRadius.horizontal(
+                left: Radius.circular(20),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: historySheet(panelContext),
+            ),
+          ),
+        ),
+      ),
+    ),
+    transitionBuilder: (_, animation, __, child) => SlideTransition(
+      position: Tween<Offset>(
+        begin: const Offset(1, 0),
+        end: Offset.zero,
+      ).animate(
+        CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+        ),
+      ),
+      child: child,
+    ),
+  );
+}
+
 class EdenAiHistorySheet extends StatefulWidget {
   const EdenAiHistorySheet({
     required this.repository,

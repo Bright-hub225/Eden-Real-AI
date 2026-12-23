@@ -140,17 +140,11 @@ void main() {
 
     await tester.drag(find.byType(ListView), const Offset(0, -700));
     await tester.pumpAndSettle();
-    expect(find.text('Chronological'), findsOneWidget);
-    await tester.tap(find.text('Chronological').first);
+    expect(find.text('Chronological'), findsNothing);
+    expect(find.text('Balanced'), findsOneWidget);
+    await tester.tap(find.text('Balanced'));
     await tester.pump();
     expect(find.byIcon(Icons.radio_button_checked_rounded), findsOneWidget);
-    expect(
-      find.text(
-        'Chronological selection is available, but a verified chapter-order '
-        'source is not included yet. No schedule will be invented.',
-      ),
-      findsOneWidget,
-    );
   });
 
   testWidgets('preview shows generated readings and activates configured plan',

@@ -308,9 +308,7 @@ class EdenAiEvidenceEvaluation {
     if (value is! Map) return null;
     final map = value.cast<String, dynamic>();
     int readScore(String key) =>
-        map[key] is num
-            ? (map[key] as num).toInt().clamp(0, 100)
-            : 0;
+        map[key] is num ? (map[key] as num).toInt().clamp(0, 100) : 0;
     return EdenAiEvidenceEvaluation(
       totalScore: readScore('totalScore'),
       relevanceScore: readScore('relevanceScore'),
@@ -417,6 +415,64 @@ class EdenAiEvidenceConflict {
   }
 }
 
+class EdenAiOriginalLanguageEvidence {
+  const EdenAiOriginalLanguageEvidence({
+    this.surfaceForm,
+    this.originalScript,
+    this.transliteration,
+    this.lemma,
+    this.strongIdentifier,
+    this.language,
+    this.morphologyCode,
+    this.strongDefinition,
+    this.englishAlignmentGloss,
+    this.book,
+    this.chapter,
+    this.verse,
+    this.immediateContext,
+    required this.completeness,
+    required this.lookupStatus,
+    this.sourceRecordIds = const [],
+  });
+
+  final String? surfaceForm;
+  final String? originalScript;
+  final String? transliteration;
+  final String? lemma;
+  final String? strongIdentifier;
+  final String? language;
+  final String? morphologyCode;
+  final String? strongDefinition;
+  final String? englishAlignmentGloss;
+  final String? book;
+  final int? chapter;
+  final int? verse;
+  final String? immediateContext;
+  final String completeness;
+  final String lookupStatus;
+  final List<String> sourceRecordIds;
+
+  Map<String, dynamic> toJson() => {
+        if (surfaceForm != null) 'surfaceForm': surfaceForm,
+        if (originalScript != null) 'originalScript': originalScript,
+        if (transliteration != null) 'transliteration': transliteration,
+        if (lemma != null) 'lemma': lemma,
+        if (strongIdentifier != null) 'strongIdentifier': strongIdentifier,
+        if (language != null) 'language': language,
+        if (morphologyCode != null) 'morphologyCode': morphologyCode,
+        if (strongDefinition != null) 'strongDefinition': strongDefinition,
+        if (englishAlignmentGloss != null)
+          'englishAlignmentGloss': englishAlignmentGloss,
+        if (book != null) 'book': book,
+        if (chapter != null) 'chapter': chapter,
+        if (verse != null) 'verse': verse,
+        if (immediateContext != null) 'immediateContext': immediateContext,
+        'completeness': completeness,
+        'lookupStatus': lookupStatus,
+        'sourceRecordIds': sourceRecordIds,
+      };
+}
+
 class EdenAiEvidenceEnvelope {
   const EdenAiEvidenceEnvelope({
     required this.id,
@@ -515,8 +571,7 @@ class EdenAiEvidenceEnvelope {
             ),
           )
         : const <String, Object?>{};
-    final evaluation =
-        EdenAiEvidenceEvaluation.tryParse(map['evaluation']);
+    final evaluation = EdenAiEvidenceEvaluation.tryParse(map['evaluation']);
     final conflicts = map['conflicts'] is List
         ? (map['conflicts'] as List)
             .map(EdenAiEvidenceConflict.tryParse)
@@ -542,7 +597,8 @@ class EdenAiEvidenceEnvelope {
     );
   }
 
-  static EdenAiEvidenceCategory _parseCategory(Object? value) => switch (value) {
+  static EdenAiEvidenceCategory _parseCategory(Object? value) =>
+      switch (value) {
         'scripture' => EdenAiEvidenceCategory.scripture,
         'cross_reference' => EdenAiEvidenceCategory.crossReference,
         'strong' => EdenAiEvidenceCategory.strong,
@@ -632,7 +688,8 @@ class EdenAiContextItem {
       this.subject,
       this.retrievalMethod,
       this.retrievalClassification,
-      this.evidence});
+      this.evidence,
+      this.originalLanguageEvidence});
 
   final EdenAiSourceType sourceType;
   final String label;
@@ -644,6 +701,7 @@ class EdenAiContextItem {
   final String? retrievalMethod;
   final String? retrievalClassification;
   final EdenAiEvidenceEnvelope? evidence;
+  final EdenAiOriginalLanguageEvidence? originalLanguageEvidence;
 }
 
 class EdenAiCitation {
@@ -758,6 +816,9 @@ class EdenAiRequest {
                     'retrievalClassification': item.retrievalClassification,
                   if (item.evidence != null)
                     'evidence': item.evidence!.toJson(),
+                  if (item.originalLanguageEvidence != null)
+                    'originalLanguageEvidence':
+                        item.originalLanguageEvidence!.toJson(),
                 })
             .toList(),
       };

@@ -48,8 +48,14 @@ class _SwitchableAuthenticationRepository implements AuthenticationRepository {
 }
 
 void main() {
-  testWidgets('Eden AI can log out and switch accounts repeatedly',
+  testWidgets(
+      'Eden AI account gate scales for mobile and allows account switching',
       (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
     final repository = _SwitchableAuthenticationRepository(
       const AuthUser(id: 'user-a', email: 'reader-a@example.com'),
     );
@@ -88,6 +94,25 @@ void main() {
 
     await _logOut(tester);
     expect(find.text('Eden AI requires an account'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.text('Eden AI requires an account'))
+          .style
+          ?.fontSize,
+      18,
+    );
+
+    tester.view.physicalSize = const Size(800, 1200);
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<Text>(find.text('Eden AI requires an account'))
+          .style
+          ?.fontSize,
+      20,
+    );
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
 
     await _logIn(tester, container, 'reader-b@example.com');
     expect(find.text('Logged in as reader-b@example.com'), findsOneWidget);

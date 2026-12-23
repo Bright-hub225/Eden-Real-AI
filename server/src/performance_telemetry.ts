@@ -31,6 +31,21 @@ const allowedFields = new Set([
   'providerStage',
   'httpStatus',
   'clientRequestIdAccepted',
+  'semanticAssistanceStatus',
+  'invocationCount',
+  'theologicalApplicable',
+  'theologicalQuestionType',
+  'theologicalPositionCount',
+  'theologicalCheckCount',
+  'attemptedModelCalls',
+  'successfulModelCalls',
+  'failedModelCalls',
+  'timedOutModelCalls',
+  'retriedModelCalls',
+  'stageStatus',
+  'errorCode',
+  'providerModel',
+  'providerHttpStatus',
 ]);
 
 const telemetryContext = new AsyncLocalStorage<RequestPerformanceTelemetry>();

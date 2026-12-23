@@ -1690,6 +1690,71 @@ void main() {
     );
   });
 
+  test(
+      'structured original-language evidence preserves status and missing fields',
+      () {
+    const evidence = EdenAiOriginalLanguageEvidence(
+      strongIdentifier: 'G25',
+      language: 'Greek',
+      lemma: 'ἀγαπάω',
+      transliteration: 'agapaō',
+      morphologyCode: 'V-PAI-1S',
+      strongDefinition: 'to love',
+      englishAlignmentGloss: 'love',
+      book: 'John',
+      chapter: 21,
+      verse: 15,
+      immediateContext: 'Simon, son of Jonah, do you love me?',
+      completeness: 'partial',
+      lookupStatus: 'resolved',
+      sourceRecordIds: ['STRONGS_WORD:G25', 'INTERLINEAR_WORD:G25'],
+    );
+    final json = evidence.toJson();
+
+    expect(json['strongIdentifier'], 'G25');
+    expect(json['language'], 'Greek');
+    expect(json['lemma'], 'ἀγαπάω');
+    expect(json['morphologyCode'], 'V-PAI-1S');
+    expect(json['lookupStatus'], 'resolved');
+    expect(json['completeness'], 'partial');
+  });
+
+  test('missing original-language evidence remains backward compatible', () {
+    const item = EdenAiContextItem(
+      sourceType: EdenAiSourceType.scripture,
+      label: 'John 3:16',
+      content: 'For God so loved the world.',
+    );
+    final json = item.evidence?.toJson();
+
+    expect(json, isNull);
+    expect(item.originalLanguageEvidence, isNull);
+  });
+
+  test('missing and unresolved original-language fields stay unavailable', () {
+    const unresolved = EdenAiOriginalLanguageEvidence(
+      strongIdentifier: 'G999999',
+      completeness: 'missing',
+      lookupStatus: 'unresolved',
+      sourceRecordIds: [],
+    );
+    final json = unresolved.toJson();
+
+    expect(json['strongIdentifier'], 'G999999');
+    expect(json['lookupStatus'], 'unresolved');
+    expect(json['completeness'], 'missing');
+    expect(json.containsKey('lemma'), isFalse);
+    expect(json.containsKey('transliteration'), isFalse);
+    expect(json.containsKey('morphologyCode'), isFalse);
+
+    const failed = EdenAiOriginalLanguageEvidence(
+      completeness: 'unknown',
+      lookupStatus: 'failed',
+      sourceRecordIds: [],
+    );
+    expect(failed.toJson()['lookupStatus'], 'failed');
+  });
+
   test('mode determines depth without a separate depth selection', () {
     const planner = EdenAiModeWorkflowPlanner();
 

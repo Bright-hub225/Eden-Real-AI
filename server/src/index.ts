@@ -105,7 +105,18 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         try {
           stream = await provider(messages, providerConfig, signal);
         } catch (error) {
-          usageCall.finish(false);
+          const timedOut = error instanceof ProviderRequestError &&
+            (error.errorName === 'TimeoutError' ||
+              error.errorName === 'AbortError');
+          usageCall.finish(false, timedOut ? 'timeout' : 'failure');
+          recordRequestStage('provider_model_call_failed', undefined, {
+            providerStage: stage,
+            providerModel: providerConfig.model,
+            stageStatus: timedOut ? 'timed_out' : 'failed',
+            ...(error instanceof ProviderRequestError && error.status
+              ? { providerHttpStatus: error.status }
+              : {}),
+          });
           throw error;
         }
         return (async function* (): AsyncIterable<ProviderStreamEvent> {
@@ -117,7 +128,18 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             }
             completed = true;
           } finally {
-            usageCall.finish(completed);
+            usageCall.finish(completed, completed ? 'success' : 'failure');
+            recordRequestStage(
+              completed
+                ? 'provider_model_call_succeeded'
+                : 'provider_model_call_failed',
+              undefined,
+              {
+                providerStage: stage,
+                providerModel: providerConfig.model,
+                stageStatus: completed ? 'succeeded' : 'failed',
+              },
+            );
           }
         })();
       });
@@ -178,15 +200,61 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         async () => parseEdenRequest(await readJson(request)),
       );
       if (!edenRequest) throw new Error('Request validation did not produce an Eden request');
+      const deterministicPlanningStartedAt = performance.now();
       let workflowPlan = createWorkflowPlan(edenRequest);
+      recordRequestStage(
+        'deterministic_semantic_planning_completed',
+        performance.now() - deterministicPlanningStartedAt,
+        { mode: workflowPlan.mode, complexity: workflowPlan.complexity },
+      );
       let workflowBudget = new ExecutionBudget(workflowPlan);
       workflowTimeout = (gatewayDependencies.scheduleWorkflowTimeout ?? setTimeout)(() => {
         workflowTimedOut = true;
         abort.abort(new Error('Eden AI workflow time budget exceeded'));
+        if (edenRequest?.mode === 'research' &&
+            researchSessionId &&
+            userId &&
+            dependencies.persistence.enqueueInvestigationJob) {
+          void dependencies.persistence.enqueueInvestigationJob(
+            userId,
+            researchSessionId,
+            {
+              objective: edenRequest.question,
+              mode: edenRequest.mode,
+              interruptedBy: 'workflow_timeout',
+              requestedAt: new Date().toISOString(),
+            },
+          ).catch((error) => console.error(JSON.stringify({
+            type: 'investigation_timeout_job_enqueue_failed',
+            error: error instanceof Error ? error.message : 'unknown',
+          })));
+        }
       }, MAX_WORKFLOW_DURATION_MS);
       const requestForWorkflow = edenRequest;
       response.on('close', () => {
-        if (!response.writableEnded) abort.abort();
+        if (!response.writableEnded &&
+            edenRequest?.mode !== 'research') {
+          abort.abort();
+        }
+        if (!response.writableEnded &&
+            edenRequest?.mode === 'research' &&
+            researchSessionId &&
+            userId &&
+            dependencies.persistence.enqueueInvestigationJob) {
+          void dependencies.persistence.enqueueInvestigationJob(
+            userId,
+            researchSessionId,
+            {
+              objective: edenRequest.question,
+              mode: edenRequest.mode,
+              interruptedBy: 'client_disconnect',
+              requestedAt: new Date().toISOString(),
+            },
+          ).catch((error) => console.error(JSON.stringify({
+            type: 'investigation_disconnect_job_enqueue_failed',
+            error: error instanceof Error ? error.message : 'unknown',
+          })));
+        }
       });
       request.on('aborted', () => abort.abort());
       response.writeHead(200, {
@@ -356,6 +424,14 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
 
       const planningEventWrites: Promise<void>[] = [];
       let taskUnderstanding: Awaited<ReturnType<typeof planTaskUnderstanding>>['understanding'] | undefined;
+      let semanticAssistanceStatus: 'not_requested' | 'planned' | 'fallback' = 'not_requested';
+      recordRequestStage('semantic_assistance_decision', undefined, {
+        mode: workflowPlan.mode,
+        semanticAssistanceStatus: workflowPlan.requiresTaskPlanning
+          ? 'invoked'
+          : 'deterministic_only',
+        invocationCount: workflowPlan.requiresTaskPlanning ? 1 : 0,
+      });
       if (workflowPlan.requiresTaskPlanning) {
         failureStage = 'task_understanding';
         planningEventWrites.push(emitResearch(
@@ -378,6 +454,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               apiKey: config.openAiApiKey,
               model: config.openAiModel,
               baseUrl: config.openAiBaseUrl,
+              timeoutMs: 15000,
             },
             abort.signal,
             true,
@@ -385,6 +462,17 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           { mode: workflowPlan.mode, providerStage: 'task_understanding' },
         );
         taskUnderstanding = planning.understanding;
+        semanticAssistanceStatus = planning.status === 'planned'
+          ? 'planned'
+          : planning.status === 'fallback'
+            ? 'fallback'
+            : 'not_requested';
+        recordRequestStage('semantic_assistance_result', undefined, {
+          mode: workflowPlan.mode,
+          status: planning.status,
+          semanticAssistanceStatus,
+          invocationCount: 1,
+        });
         if (workflowPlan.mode === 'research') {
           edenRequest.researchPlanningStatus = planning.status === 'planned'
             ? 'planned'
@@ -413,15 +501,31 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           }));
         }
       }
-      const authoritativeInterpretation =
-        createAuthoritativeRequestUnderstanding(
-          edenRequest,
-          taskUnderstanding ?? workflowPlan,
-        );
-      edenRequest.authoritativeInterpretation = authoritativeInterpretation;
       edenRequest.conversationState =
         edenRequest.conversationState ??
         createAuthoritativeConversationState(edenRequest);
+      const theologicalPlanningStartedAt = performance.now();
+      const requestUnderstanding = createAuthoritativeRequestUnderstanding(
+        edenRequest,
+        taskUnderstanding ?? workflowPlan,
+      );
+      const authoritativeInterpretation = {
+        ...requestUnderstanding,
+        semanticAssistanceStatus,
+      };
+      const theologicalReasoning = authoritativeInterpretation.theologicalReasoning;
+      recordRequestStage(
+        'theological_reasoning_plan_created',
+        performance.now() - theologicalPlanningStartedAt,
+        {
+          mode: workflowPlan.mode,
+          theologicalApplicable: theologicalReasoning?.applicable ?? false,
+          theologicalQuestionType: theologicalReasoning?.questionType ?? 'none',
+          theologicalPositionCount: theologicalReasoning?.namedPositions.length ?? 0,
+          theologicalCheckCount: theologicalReasoning?.interpretiveChecks.length ?? 0,
+        },
+      );
+      edenRequest.authoritativeInterpretation = authoritativeInterpretation;
       if (investigation && investigationStageId) {
         investigation = {
           ...investigation,
@@ -1130,7 +1234,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             candidateAnswer,
             sourceLookup.sources,
           );
-          const candidateAccepted = canAcceptAnswerCandidate(
+          const selectedCandidate = selectAcceptedAnswer(
+            currentAcceptedAnswer,
+            candidateAnswer,
             candidateReview.result,
             candidateViolations,
           );
@@ -1146,12 +1252,12 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               status: candidateReview.result.status,
               claimCount: candidateReview.result.claims.length,
               correctionReview: true,
-              candidateAccepted,
+              candidateAccepted: selectedCandidate.accepted,
             },
             requestId,
           );
-          if (candidateAccepted) {
-            currentAcceptedAnswer = candidateAnswer;
+          if (selectedCandidate.accepted) {
+            currentAcceptedAnswer = selectedCandidate.answer;
             review = candidateReview;
             candidateNotAccepted = false;
           } else {
@@ -1418,7 +1524,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               candidateAnswer,
               sourceLookup.sources,
             );
-            const candidateAccepted = canAcceptAnswerCandidate(
+            const selectedCandidate = selectAcceptedAnswer(
+              currentAcceptedAnswer,
+              candidateAnswer,
               candidateReview.result,
               candidateViolations,
             );
@@ -1434,12 +1542,12 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
                 status: candidateReview.result.status,
                 claimCount: candidateReview.result.claims.length,
                 reviewGapRetrieval: true,
-                candidateAccepted,
+                candidateAccepted: selectedCandidate.accepted,
               },
               requestId,
             );
-            if (candidateAccepted) {
-              currentAcceptedAnswer = candidateAnswer;
+            if (selectedCandidate.accepted) {
+              currentAcceptedAnswer = selectedCandidate.answer;
               review = candidateReview;
               candidateNotAccepted = false;
             } else {
@@ -2050,6 +2158,12 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       requestStatus.value = 'failed';
       recordRequestStage('request_failed', undefined, {
         errorCategory: failureStage,
+        attemptedModelCalls: requestUsage.attemptedModelCalls,
+        successfulModelCalls: requestUsage.successfulModelCalls,
+        failedModelCalls: requestUsage.failedModelCalls,
+        timedOutModelCalls: requestUsage.timedOutModelCalls,
+        retriedModelCalls: requestUsage.retriedModelCalls,
+        stageStatus: 'failed',
       });
       const safeMessage = 'Eden AI generation failed.';
       logProviderFailure(error, requestId, config, failureStage);
@@ -2108,6 +2222,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           success: requestStatus.value === 'completed',
           status: requestStatus.value,
           providerCallCount: requestUsage.providerCallCount,
+          attemptedModelCalls: requestUsage.attemptedModelCalls,
+          successfulModelCalls: requestUsage.successfulModelCalls,
+          failedModelCalls: requestUsage.failedModelCalls,
+          timedOutModelCalls: requestUsage.timedOutModelCalls,
+          retriedModelCalls: requestUsage.retriedModelCalls,
           model: config.openAiModel,
           ...(reviewStatus ? { reviewStatus } : {}),
         },
@@ -2511,6 +2630,11 @@ function investigationItems(state: InvestigationState): InvestigationItem[] {
       key: item.id,
       payload: { ...item },
     })),
+    ...state.synthesis.map((item) => ({
+      type: 'synthesis' as const,
+      key: item.id,
+      payload: { ...item },
+    })),
   ];
 }
 
@@ -2557,6 +2681,11 @@ function usageFailureDiagnostics(error: unknown): {
 class RequestUsageAccumulator {
   private calls = 0;
   private pendingCalls = 0;
+  private attempted = 0;
+  private successful = 0;
+  private failed = 0;
+  private timedOut = 0;
+  private retried = 0;
   private inputTotal = 0;
   private outputTotal = 0;
   private inputComplete = true;
@@ -2564,9 +2693,10 @@ class RequestUsageAccumulator {
 
   beginCall(): {
     add(inputTokens: number | null, outputTokens: number | null): void;
-    finish(completed: boolean): void;
+    finish(completed: boolean, outcome?: 'success' | 'failure' | 'timeout'): void;
   } {
     this.calls += 1;
+    this.attempted += 1;
     this.pendingCalls += 1;
     let finished = false;
     let inputSeen = false;
@@ -2596,10 +2726,13 @@ class RequestUsageAccumulator {
           else outputCallComplete = false;
         }
       },
-      finish: (completed) => {
+      finish: (completed, outcome = completed ? 'success' : 'failure') => {
         if (finished) return;
         finished = true;
         this.pendingCalls -= 1;
+        if (outcome === 'success') this.successful += 1;
+        else if (outcome === 'timeout') this.timedOut += 1;
+        else this.failed += 1;
         if (!completed || !inputSeen || !inputCallComplete) {
           this.inputComplete = false;
         } else if (this.inputComplete) {
@@ -2636,6 +2769,21 @@ class RequestUsageAccumulator {
   get providerCallCount(): number {
     return this.calls;
   }
+  get attemptedModelCalls(): number {
+    return this.attempted;
+  }
+  get successfulModelCalls(): number {
+    return this.successful;
+  }
+  get failedModelCalls(): number {
+    return this.failed;
+  }
+  get timedOutModelCalls(): number {
+    return this.timedOut;
+  }
+  get retriedModelCalls(): number {
+    return this.retried;
+  }
 }
 
 async function checkpointInvestigationInterruption(
@@ -2671,6 +2819,18 @@ async function checkpointInvestigationInterruption(
       checkpoint,
       revision,
     );
+    if (persistence.enqueueInvestigationJob) {
+      await persistence.enqueueInvestigationJob(
+        userId,
+        sessionId,
+        {
+          objective: checkpoint.originalQuestion,
+          mode: checkpoint.mode,
+          interruptedBy: status,
+          requestedAt: updatedAt,
+        },
+      );
+    }
     await persistence.recordResearchEvent(userId, sessionId, {
       type: `investigation_${status}`,
       data: {
@@ -2909,7 +3069,7 @@ function removeUnmatchedSourceMarkers(answer: string, sources: RetrievedSource[]
     sourceIds.has(sourceId) ? marker : '');
 }
 
-function findCandidateAcceptanceViolations(
+export function findCandidateAcceptanceViolations(
   request: EdenRequest,
   candidateAnswer: string,
   sources: RetrievedSource[],
@@ -2925,7 +3085,7 @@ function findCandidateAcceptanceViolations(
   ];
 }
 
-function canAcceptAnswerCandidate(
+export function canAcceptAnswerCandidate(
   review: AnswerReview,
   violations: string[],
 ): boolean {
@@ -2936,6 +3096,18 @@ function canAcceptAnswerCandidate(
     !review.claims.some((claim) =>
       claim.status === 'unsupported' || claim.status === 'contradicted') &&
     violations.length === 0;
+}
+
+export function selectAcceptedAnswer(
+  originalAnswer: string,
+  candidateAnswer: string,
+  review: AnswerReview,
+  violations: string[],
+): { answer: string; accepted: boolean } {
+  if (!canAcceptAnswerCandidate(review, violations)) {
+    return { answer: originalAnswer, accepted: false };
+  }
+  return { answer: candidateAnswer, accepted: true };
 }
 
 function appendReviewDisclosure(

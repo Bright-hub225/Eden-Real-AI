@@ -28,7 +28,6 @@ class _AccountMenuHostState extends State<_AccountMenuHost> {
             actions: [
               EdenAiAccountMenu(
                 email: 'long.reader.account.name@example.com',
-                translation: 'KJV',
                 isIncognito: widget.isIncognito,
                 incognitoDarkBackground: widget.incognitoDarkBackground,
                 onSelected: (value) => setState(() => _selected = value),
@@ -54,16 +53,23 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Signed in as'), findsOneWidget);
-      expect(find.text('long.reader.account.name'), findsOneWidget);
-      expect(find.text('@example.com'), findsOneWidget);
+      const email = 'long.reader.account.name@example.com';
+      final emailFinder = find.text(email);
+      expect(emailFinder, findsOneWidget);
+      final emailLabel = tester.widget<Text>(emailFinder);
+      expect(emailLabel.maxLines, 1);
+      expect(emailLabel.softWrap, isFalse);
+      expect(emailLabel.overflow, TextOverflow.ellipsis);
       expect(find.text('Incognito mode'), findsOneWidget);
-      expect(find.text('Bible translation'), findsOneWidget);
-      expect(find.text('KJV'), findsOneWidget);
-      expect(find.text('Study context'), findsOneWidget);
+      expect(find.text('Bible translation'), findsNothing);
+      expect(find.text('Study context'), findsNothing);
       expect(find.text('Log out'), findsOneWidget);
 
       final accountItem = find.byType(PopupMenuItem<String>).first;
       final menuRect = tester.getRect(accountItem);
+      final emailRect = tester.getRect(emailFinder);
+      expect(emailRect.width, lessThan(menuRect.width));
+      expect(emailRect.height, lessThan(24));
       expect(menuRect.width, lessThan(280));
       expect(menuRect.width, greaterThan(112));
       expect(menuRect.left, greaterThanOrEqualTo(8));
@@ -126,8 +132,6 @@ void main() {
 
     for (final option in {
       'Incognito mode': 'incognito',
-      'Bible translation': 'translation',
-      'Study context': 'study_context',
       'Log out': 'log_out',
     }.entries) {
       await tester.tap(find.byTooltip('Eden AI options'));

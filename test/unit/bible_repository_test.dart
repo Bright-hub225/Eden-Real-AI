@@ -730,6 +730,70 @@ void main() {
     );
   });
 
+  test('Similar Greek glosses retain distinct lemmas and Strong identities',
+      () async {
+    final repository = BibleResearchRepository(
+      databaseService,
+      BibleSearchRepository(databaseService),
+    );
+
+    final loveVerb = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G25',
+    );
+    final loveNoun = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G26',
+    );
+
+    expect(loveVerb.strongIdentifier, 'G25');
+    expect(loveVerb.lemma, 'ἀγαπάω');
+    expect(loveNoun.strongIdentifier, 'G26');
+    expect(loveNoun.lemma, 'ἀγάπη');
+    expect(loveVerb.lemma, isNot(loveNoun.lemma));
+  });
+
+  test('Original-language evidence resolves Greek and reports unresolved IDs',
+      () async {
+    final repository = BibleResearchRepository(
+      databaseService,
+      BibleSearchRepository(databaseService),
+    );
+
+    final greek = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G25',
+      book: 'John',
+      chapter: 21,
+      verse: 15,
+    );
+    expect(greek.lookupStatus, BibleOriginalLanguageLookupStatus.resolved);
+    expect(greek.strongIdentifier, 'G25');
+    expect(greek.language, 'Greek');
+    expect(greek.lemma, isNotNull);
+    expect(greek.book, 'John');
+    expect(greek.chapter, 21);
+    expect(greek.verse, 15);
+    expect(greek.immediateContext, isNotNull);
+    expect(greek.surfaceForm, isNotNull);
+    expect(greek.sourceRecordIds, contains('STRONGS_WORD:G25'));
+
+    final hebrew = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'H7225',
+      book: 'Genesis',
+      chapter: 1,
+      verse: 1,
+    );
+    expect(hebrew.lookupStatus, BibleOriginalLanguageLookupStatus.resolved);
+    expect(hebrew.strongIdentifier, 'H7225');
+    expect(hebrew.language, 'Hebrew');
+    expect(hebrew.lemma, 'רֵאשִׁית');
+
+    final unresolved = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G999999',
+    );
+    expect(
+        unresolved.lookupStatus, BibleOriginalLanguageLookupStatus.unresolved);
+    expect(unresolved.strongIdentifier, 'G999999');
+  });
+
   test('Strong occurrence summaries count records in the packaged database',
       () async {
     final repository = BibleResearchRepository(

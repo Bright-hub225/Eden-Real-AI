@@ -771,8 +771,9 @@ void main() {
             'For God so loved the world that he gave his one and only Son.'));
   });
 
-  testWidgets('long-press Ask Eden AI label keeps the verse research operation',
+  testWidgets('long-press Ask Eden AI opens direct theme analysis',
       (tester) async {
+    Map<String, String>? aiQueryParameters;
     final router = GoRouter(
       initialLocation: '/reader',
       routes: [
@@ -781,21 +782,19 @@ void main() {
           builder: (_, __) => const BibleReaderScreen(
             initialBook: 'John',
             initialChapter: 3,
+            initialTranslation: 'KJV',
           ),
         ),
         GoRoute(
           path: '/bible/explorer',
-          builder: (_, state) => Scaffold(
-            body: Text(
-              'Research ${state.uri.queryParameters['book']} '
-              '${state.uri.queryParameters['chapter']}:'
-              '${state.uri.queryParameters['verse']}',
-            ),
-          ),
+          builder: (_, __) => const Scaffold(body: Text('Scripture Explorer')),
         ),
         GoRoute(
           path: '/eden-ai',
-          builder: (_, __) => const Scaffold(body: Text('Eden AI chat')),
+          builder: (_, state) {
+            aiQueryParameters = state.uri.queryParameters;
+            return const Scaffold(body: Text('Eden AI chat'));
+          },
         ),
       ],
     );
@@ -828,8 +827,18 @@ void main() {
     await tester.tap(find.text('Ask Eden AI'));
     await tester.pumpAndSettle();
 
-    expect(find.text('Research John 3:16'), findsOneWidget);
-    expect(find.text('Eden AI chat'), findsNothing);
+    expect(find.text('Eden AI chat'), findsOneWidget);
+    expect(find.text('Scripture Explorer'), findsNothing);
+    expect(aiQueryParameters?['context'], 'John 3:16');
+    expect(
+      aiQueryParameters?['passageContext'],
+      'John 3:16 [selected verse]: For God so loved the world, that he gave '
+      'his only begotten Son, that whosoever believeth in him should not '
+      'perish, but have everlasting life.\n'
+      'John 3:17: For God sent not his Son into the world to condemn the world.',
+    );
+    expect(aiQueryParameters?['passageTranslation'], 'KJV');
+    expect(aiQueryParameters?['autoThemeAnalysis'], 'true');
   });
 
   testWidgets('saving a verse note closes the dialogs and persists its text',
@@ -1548,6 +1557,10 @@ void main() {
     expect(find.text('Search Scripture'), findsNothing);
     expect(find.text('Research Scripture'), findsNothing);
     expect(find.textContaining('Long-press any verse'), findsNothing);
+    expect(find.text('Morphology'), findsNothing);
+    expect(find.text('Cross references'), findsNothing);
+    expect(find.text('Hebrew lexicon'), findsOneWidget);
+    expect(find.text('Greek lexicon'), findsOneWidget);
     final strongsCategory = find.text('Strong numbers');
     await tester.ensureVisible(strongsCategory);
     await tester.tap(strongsCategory);

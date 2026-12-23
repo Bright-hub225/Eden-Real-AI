@@ -13,9 +13,8 @@ class EdenAiEvidenceNormalizer {
     final category = _category(item);
     final completeness = _completeness(item, category);
     final verification = _verification(item, category);
-    final sourceIdentity = item.source.trim().isEmpty
-        ? 'unknown_source'
-        : item.source.trim();
+    final sourceIdentity =
+        item.source.trim().isEmpty ? 'unknown_source' : item.source.trim();
     final identitySeed = [
       category.name,
       sourceIdentity,
@@ -36,8 +35,7 @@ class EdenAiEvidenceNormalizer {
         category == EdenAiEvidenceCategory.scripture) {
       limitations.add('translation_metadata_missing');
     }
-    if (item.source.contains('license') ||
-        item.source.contains('unknown')) {
+    if (item.source.contains('license') || item.source.contains('unknown')) {
       limitations.add('source_provenance_limited');
     }
 
@@ -46,14 +44,11 @@ class EdenAiEvidenceNormalizer {
       category: category,
       sourceIdentity: sourceIdentity,
       sourceName: item.source.trim().isEmpty ? 'Unknown source' : item.source,
-      retrievalMethod: item.retrievalMethod ??
-          _defaultMethod(item, category),
+      retrievalMethod: item.retrievalMethod ?? _defaultMethod(item, category),
       retrievalStatus: 'retrieved',
       verification: verification,
       completeness: completeness,
-      relatedEntities: item.subject == null
-          ? const []
-          : [item.subject!],
+      relatedEntities: item.subject == null ? const [] : [item.subject!],
       relatedPassages: relatedPassages,
       limitations: limitations,
       sourceSpecific: {
@@ -75,6 +70,7 @@ class EdenAiEvidenceNormalizer {
       retrievalMethod: item.retrievalMethod,
       retrievalClassification: item.retrievalClassification,
       evidence: envelope,
+      originalLanguageEvidence: item.originalLanguageEvidence,
     );
   }
 
@@ -94,8 +90,7 @@ class EdenAiEvidenceNormalizer {
         item.source.toLowerCase().contains('tavily')) {
       return EdenAiEvidenceCategory.externalSource;
     }
-    final classification =
-        item.retrievalClassification?.toLowerCase() ?? '';
+    final classification = item.retrievalClassification?.toLowerCase() ?? '';
     final method = item.retrievalMethod?.toLowerCase() ?? '';
     final label = item.label.toLowerCase();
     if (classification.contains('cross') || label.contains('cross-reference')) {
@@ -143,8 +138,7 @@ class EdenAiEvidenceNormalizer {
         item.source.toLowerCase().contains('tavily')) {
       return EdenAiEvidenceCompleteness.searchSnippet;
     }
-    if (item.retrievalClassification?.toLowerCase() ==
-        'search_snippet') {
+    if (item.retrievalClassification?.toLowerCase() == 'search_snippet') {
       return EdenAiEvidenceCompleteness.searchSnippet;
     }
     if (category == EdenAiEvidenceCategory.scripture ||

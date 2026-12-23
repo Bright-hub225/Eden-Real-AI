@@ -982,20 +982,52 @@ class _ReaderContentState extends ConsumerState<_ReaderContent>
         ListTile(
             leading: const EdenBrandIcon(),
             title: const Text('Ask Eden AI'),
-            onTap: () {
+            onTap: () async {
               Navigator.pop(sheetContext);
-              context.push(
-                Uri(
-                  path: '/bible/explorer',
-                  queryParameters: {
-                    'book': verse.book,
-                    'chapter': '${verse.chapter}',
-                    'verse': '${verse.verse}',
-                    if (widget.translation != null)
-                      'translation': widget.translation!,
-                  },
-                ).toString(),
-              );
+              try {
+                final chapterVerses = await widget.chapterFuture;
+                if (!mounted || !context.mounted) return;
+                final contextVerses = chapterVerses
+                    .where((item) =>
+                        item.verse >= verse.verse - 6 &&
+                        item.verse <= verse.verse + 6)
+                    .toList(growable: false);
+                final passageContext = contextVerses
+                    .map((item) =>
+                        '${verse.book} ${verse.chapter}:${item.verse}'
+                        '${item.verse == verse.verse ? ' [selected verse]' : ''}: '
+                        '${item.text}')
+                    .join('\n');
+                context.push(
+                  Uri(
+                    path: '/eden-ai',
+                    queryParameters: {
+                      'context':
+                          '${verse.book} ${verse.chapter}:${verse.verse}',
+                      'passageContext': passageContext,
+                      if (widget.translation != null)
+                        'passageTranslation': widget.translation!,
+                      'autoThemeAnalysis': 'true',
+                    },
+                  ).toString(),
+                );
+              } catch (error, stackTrace) {
+                developer.log(
+                  'Could not prepare verse context for Eden AI.',
+                  name: 'eden.bible.reader',
+                  error: error,
+                  stackTrace: stackTrace,
+                );
+                if (mounted && context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Could not prepare this verse for Eden AI. Please try again.',
+                      ),
+                    ),
+                  );
+                }
+              }
             }),
         ListTile(
             leading: const Icon(Icons.bookmark_add_outlined),
@@ -1481,7 +1513,11 @@ class _StudyToolsPanel extends ConsumerWidget {
             spacing: 6,
             runSpacing: 0,
             children: [
-              for (final category in bibleResearchCategories)
+              for (final category in bibleResearchCategories.where(
+                (category) =>
+                    category.id != 'morphology' &&
+                    category.id != 'cross_references',
+              ))
                 ActionChip(
                   label: Text(category.title),
                   onPressed: () => context.push(

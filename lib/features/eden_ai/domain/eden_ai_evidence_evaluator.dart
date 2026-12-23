@@ -59,8 +59,7 @@ class EdenAiEvidenceEvaluator {
       return _RankedEvidence(indexedItem, evaluation);
     }).toList();
     ranked.sort((a, b) {
-      final score = b.evaluation.totalScore
-          .compareTo(a.evaluation.totalScore);
+      final score = b.evaluation.totalScore.compareTo(a.evaluation.totalScore);
       return score != 0 ? score : a.indexed.index.compareTo(b.indexed.index);
     });
 
@@ -82,8 +81,8 @@ class EdenAiEvidenceEvaluator {
       }
       final keptId = representative.indexed.item.evidence?.id ??
           'EV1-${representative.indexed.index}';
-      final duplicateId = item.evidence?.id ??
-          'EV1-${rankedItem.indexed.index}';
+      final duplicateId =
+          item.evidence?.id ?? 'EV1-${rankedItem.indexed.index}';
       duplicates.add(EdenAiEvidenceDuplicatePair(
         keptEvidenceId: keptId,
         duplicateEvidenceId: duplicateId,
@@ -91,8 +90,7 @@ class EdenAiEvidenceEvaluator {
       ));
     }
 
-    kept.sort((a, b) =>
-        a.indexed.index.compareTo(b.indexed.index));
+    kept.sort((a, b) => a.indexed.index.compareTo(b.indexed.index));
 
     final conflictItems = [
       ...protectedItems,
@@ -165,31 +163,28 @@ class EdenAiEvidenceEvaluator {
     final relatedPassages = envelope?.relatedPassages ?? const [];
     if (relatedPassages.isNotEmpty) {
       final passageText = relatedPassages.join(' ').toLowerCase();
-      if (_terms(question).any((term) =>
-          passageText.contains(term) ||
-          content.contains(term))) {
+      if (_terms(question).any(
+          (term) => passageText.contains(term) || content.contains(term))) {
         relevance += 18;
       }
     }
     relevance = relevance.clamp(0, 65).toInt();
 
     var provenance = 0;
-    final source = envelope?.sourceIdentity.toLowerCase() ??
-        item.source.toLowerCase();
+    final source =
+        envelope?.sourceIdentity.toLowerCase() ?? item.source.toLowerCase();
     if (source.contains('local bible') ||
         source.contains('local_bible') ||
         source.contains('database')) {
       provenance += 18;
-    } else if (source.contains('tavily') ||
-        source.startsWith('http')) {
+    } else if (source.contains('tavily') || source.startsWith('http')) {
       provenance += 10;
     } else if (item.sourceType == EdenAiSourceType.note ||
         item.sourceType == EdenAiSourceType.bookmark ||
         item.sourceType == EdenAiSourceType.highlight ||
         item.sourceType == EdenAiSourceType.ai) {
       provenance += 4;
-    } else if (source != 'unknown_source' &&
-        source != 'unknown source') {
+    } else if (source != 'unknown_source' && source != 'unknown source') {
       provenance += 8;
     }
 
@@ -309,8 +304,7 @@ class EdenAiEvidenceEvaluator {
         source.contains('derived_eden')) {
       reasons.add('derived_cross_reference_not_editorial');
     }
-    if (envelope?.completeness ==
-            EdenAiEvidenceCompleteness.searchSnippet) {
+    if (envelope?.completeness == EdenAiEvidenceCompleteness.searchSnippet) {
       reasons.add('search_snippet_not_full_publication');
     }
 
@@ -540,6 +534,7 @@ class EdenAiEvidenceEvaluator {
         retrievalMethod: item.retrievalMethod,
         retrievalClassification: item.retrievalClassification,
         evidence: envelope,
+        originalLanguageEvidence: item.originalLanguageEvidence,
       );
 
   Set<String> _terms(String text) => text
