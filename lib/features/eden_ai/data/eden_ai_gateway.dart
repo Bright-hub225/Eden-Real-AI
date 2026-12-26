@@ -1,6 +1,16 @@
 import '../domain/eden_ai_models.dart';
 import '../domain/eden_ai_sources.dart';
 
+enum EdenAiPersistenceStatus {
+  notReported,
+  saved,
+  notSaved,
+  unknown,
+  notRequired,
+}
+
+enum EdenAiTerminalOutcome { failed, incomplete, cancelled }
+
 abstract interface class EdenAiGateway {
   Stream<EdenAiStreamEvent> streamRequest(EdenAiRequest request);
 
@@ -26,6 +36,18 @@ class EdenAiConversationCreated extends EdenAiStreamEvent {
 
 class EdenAiTextDelta extends EdenAiStreamEvent {
   const EdenAiTextDelta(this.text);
+
+  final String text;
+}
+
+class EdenAiProvisionalTextDelta extends EdenAiStreamEvent {
+  const EdenAiProvisionalTextDelta(this.text);
+
+  final String text;
+}
+
+class EdenAiFinalAnswer extends EdenAiStreamEvent {
+  const EdenAiFinalAnswer(this.text);
 
   final String text;
 }
@@ -63,14 +85,23 @@ class EdenAiSourcesAvailable extends EdenAiStreamEvent {
 }
 
 class EdenAiCompleted extends EdenAiStreamEvent {
-  const EdenAiCompleted();
+  const EdenAiCompleted({
+    this.persistenceStatus = EdenAiPersistenceStatus.notReported,
+  });
+
+  final EdenAiPersistenceStatus persistenceStatus;
 }
 
 class EdenAiError extends EdenAiStreamEvent {
-  const EdenAiError(this.message, {this.stage});
+  const EdenAiError(
+    this.message, {
+    this.stage,
+    this.outcome = EdenAiTerminalOutcome.failed,
+  });
 
   final String message;
   final String? stage;
+  final EdenAiTerminalOutcome outcome;
 }
 
 class UnconfiguredEdenAiGateway implements EdenAiGateway {

@@ -347,15 +347,20 @@ void main() {
   });
 
   test('Phase 1D resolves an ordinal Bible verse reference', () {
+    const history = [
+      EdenAiMessage(
+        text: 'Explain Acts 13:10 and Acts 13:16.',
+        fromUser: true,
+      ),
+    ];
+    final previous = deriveEdenConversationState(
+      question: history.single.text,
+      history: history,
+    );
     final state = deriveEdenConversationState(
       question: 'What does the second verse mean?',
-      history: const [
-        EdenAiMessage(
-          text: 'Explain Acts 13:10 and Acts 13:16.',
-          fromUser: true,
-        ),
-        EdenAiMessage(text: 'Both verses are in context.', fromUser: false),
-      ],
+      history: history,
+      previous: previous,
     );
 
     expect(state.resolution?.status,
@@ -411,6 +416,118 @@ void main() {
     expect(population.resolution?.status,
         EdenReferenceResolutionStatus.resolved);
     expect(population.resolution?.selectedEntity, 'Japan');
+  });
+
+  test('new self-contained topic drops unrelated active evidence state', () {
+    const previous = EdenConversationState(
+      activeSubject: 'Genesis 6:1',
+      activeEntities: ['Genesis 6:1', 'Moses'],
+      activePassages: ['Genesis 6:1'],
+      recentSubjects: ['Genesis 6:1'],
+      relatedSubjects: ['Moses'],
+      openQuestions: ['Old topic question'],
+      relevantConstraints: ['brief'],
+      establishedClaims: [
+        EdenEstablishedClaim(
+          text: 'An earlier assistant claim.',
+          origin: 'assistant',
+        ),
+      ],
+      evidenceReferences: ['Genesis 6:1'],
+    );
+
+    final state = deriveEdenConversationState(
+      question: 'Explain John 3:16.',
+      history: const [
+        EdenAiMessage(text: 'Explain Genesis 6:1.', fromUser: true),
+      ],
+      previous: previous,
+    );
+
+    expect(state.activeSubject, 'John 3:16');
+    expect(state.activePassages, ['John 3:16']);
+    expect(state.activeEntities, ['John 3:16']);
+    expect(state.relatedSubjects, isEmpty);
+    expect(state.openQuestions, isEmpty);
+    expect(state.relevantConstraints, isEmpty);
+    expect(state.establishedClaims, isEmpty);
+    expect(state.evidenceReferences, isEmpty);
+    expect(state.recentSubjects.take(2), ['John 3:16', 'Genesis 6:1']);
+
+    final returned = deriveEdenConversationState(
+      question: 'Return to the previous topic.',
+      history: const [
+        EdenAiMessage(text: 'Explain Genesis 6:1.', fromUser: true),
+      ],
+      previous: state,
+    );
+    expect(returned.activeSubject, 'Genesis 6:1');
+    expect(returned.topicLifecycle, 'returning');
+
+    final newPassage = deriveEdenConversationState(
+      question: 'Explain Romans 8:1 in the previous chapter context.',
+      history: const [
+        EdenAiMessage(text: 'Explain Genesis 6:1.', fromUser: true),
+      ],
+      previous: state,
+    );
+    expect(newPassage.activeSubject, 'Romans 8:1');
+    expect(newPassage.activePassages, ['Romans 8:1']);
+  });
+
+  test('standalone general question does not retain earlier Bible evidence', () {
+    const previous = EdenConversationState(
+      activeSubject: 'Genesis 6:1',
+      activeEntities: ['Genesis 6:1'],
+      activePassages: ['Genesis 6:1'],
+      establishedClaims: [
+        EdenEstablishedClaim(
+          text: 'An earlier biblical answer.',
+          origin: 'assistant',
+        ),
+      ],
+      evidenceReferences: ['Genesis 6:1'],
+    );
+
+    final state = deriveEdenConversationState(
+      question: 'How does photosynthesis work?',
+      history: const [
+        EdenAiMessage(text: 'Explain Genesis 6:1.', fromUser: true),
+      ],
+      previous: previous,
+    );
+
+    expect(state.activePassages, isEmpty);
+    expect(state.activeEntities, isEmpty);
+    expect(state.establishedClaims, isEmpty);
+    expect(state.evidenceReferences, isEmpty);
+  });
+
+  test('resolved follow-up retains its prior subject and evidence state', () {
+    const previous = EdenConversationState(
+      activeSubject: 'parousia',
+      activeEntities: ['parousia'],
+      establishedClaims: [
+        EdenEstablishedClaim(
+          text: 'Prior discussion of parousia.',
+          origin: 'assistant',
+        ),
+      ],
+      evidenceReferences: ['Greek lexicon record'],
+    );
+
+    final state = deriveEdenConversationState(
+      question: 'Where else is it used?',
+      history: const [
+        EdenAiMessage(text: 'Explain parousia.', fromUser: true),
+      ],
+      previous: previous,
+    );
+
+    expect(state.activeSubject, 'parousia');
+    expect(state.resolution?.selectedEntity, 'parousia');
+    expect(state.establishedClaims, hasLength(1));
+    expect(state.evidenceReferences, ['Greek lexicon record']);
   });
 
   test('Phase 1D rejects unresolved pronouns and serializes bounded state', () {

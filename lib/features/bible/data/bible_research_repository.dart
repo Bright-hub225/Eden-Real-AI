@@ -433,7 +433,7 @@ class BibleResearchRepository
   final Map<String, Future<Map<int, BibleInterlinearVerse>>>
       _interlinearChapterCache = {};
   final Map<String, Future<BibleOriginalLanguageEvidence>>
-      _originalLanguageEvidenceCache = {};
+      _originalLanguageEvidenceLoads = {};
   Map<String, Map<String, Object?>>? _compactStrongLexicon;
 
   @override
@@ -1343,19 +1343,40 @@ class BibleResearchRepository
   }) {
     final key =
         '${strongIdentifier?.trim() ?? ''}|${word?.trim() ?? ''}|${book?.trim() ?? ''}|${chapter ?? ''}|${verse ?? ''}';
-    final cached = _originalLanguageEvidenceCache[key];
-    if (cached != null) return cached;
-    final load = _loadOriginalLanguageEvidence(
+    final inFlight = _originalLanguageEvidenceLoads[key];
+    if (inFlight != null) return inFlight;
+    late final Future<BibleOriginalLanguageEvidence> load;
+    void removeLoad() {
+      if (identical(_originalLanguageEvidenceLoads[key], load)) {
+        _originalLanguageEvidenceLoads.remove(key);
+      }
+    }
+
+    load = _loadOriginalLanguageEvidence(
       strongIdentifier: strongIdentifier,
       word: word,
       book: book,
       chapter: chapter,
       verse: verse,
+    ).then(
+      (evidence) {
+        if (evidence.lookupStatus !=
+                BibleOriginalLanguageLookupStatus.resolved ||
+            evidence.completeness !=
+                BibleOriginalLanguageCompleteness.complete) {
+          removeLoad();
+        }
+        return evidence;
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        removeLoad();
+        Error.throwWithStackTrace(error, stackTrace);
+      },
     );
-    _originalLanguageEvidenceCache[key] = load;
-    while (_originalLanguageEvidenceCache.length > 64) {
-      _originalLanguageEvidenceCache.remove(
-        _originalLanguageEvidenceCache.keys.first,
+    _originalLanguageEvidenceLoads[key] = load;
+    while (_originalLanguageEvidenceLoads.length > 64) {
+      _originalLanguageEvidenceLoads.remove(
+        _originalLanguageEvidenceLoads.keys.first,
       );
     }
     return load;
@@ -1419,8 +1440,14 @@ class BibleResearchRepository
       String? interlinearSurfaceForm;
       int? interlinearRecordId;
       String? interlinearImmediateContext;
-      final reference =
-          item.references.isNotEmpty ? item.references.first : null;
+      final reference = book != null && chapter != null && verse != null
+          ? item.references
+              .where((candidate) =>
+                  candidate.book == book &&
+                  candidate.chapter == chapter &&
+                  candidate.verse == verse)
+              .firstOrNull
+          : item.references.firstOrNull;
       if (book != null && chapter != null && verse != null) {
         final kjvRows = await database.rawQuery(
           'SELECT kjv_verse_id, verse_text FROM kjv_verse '
@@ -1510,8 +1537,6 @@ class BibleResearchRepository
             'STRONGS_WORD:$normalizedIdentifier',
           if (interlinearRecordId != null)
             'INTERLINEAR_WORD:$interlinearRecordId',
-          if (interlinearRecordId == null)
-            'INTERLINEAR_WORD:${normalizedIdentifier ?? query}',
         ],
       );
     } on Exception {

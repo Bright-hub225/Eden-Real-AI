@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   exportJWK,
   generateKeyPair,
@@ -13,7 +13,7 @@ import {
 
 describe('Supabase JWT authentication', () => {
   afterEach(() => {
-    // Nothing to clean up.
+    vi.restoreAllMocks();
   });
 
   it('rejects missing and invalid bearer tokens', async () => {
@@ -28,6 +28,25 @@ describe('Supabase JWT authentication', () => {
     await expect(
       verifySupabaseToken('Bearer invalid', config),
     ).rejects.toBeInstanceOf(AuthenticationError);
+  });
+
+  it('logs only a safe error category when bearer-token verification fails', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const token = 'Bearer test-token-not-for-logs';
+
+    await expect(
+      verifySupabaseToken(token, {
+        supabaseUrl: 'https://example.supabase.co',
+      }),
+    ).rejects.toBeInstanceOf(AuthenticationError);
+
+    const logEntry = JSON.parse(String(log.mock.calls[0]?.[0])) as {
+      type?: string;
+      errorName?: string;
+    };
+    expect(logEntry.type).toBe('supabase_jwt_verification_failed');
+    expect(logEntry.errorName).toEqual(expect.any(String));
+    expect(log.mock.calls.flat().join(' ')).not.toContain(token);
   });
 
   it('accepts a valid ES256 JWT', async () => {

@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createGatewayServer, isLowRiskSimpleAsk } from './index.js';
+import {
+  createGatewayServer,
+  isLowRiskSimpleAsk,
+  isLowRiskSimpleFollowUpAsk,
+} from './index.js';
 import type { GatewayConfig } from './config.js';
 import {
   InvestigationRevisionConflictError,
@@ -7,8 +11,13 @@ import {
   type GatewayPersistence,
   type UsageRecord,
 } from './persistence.js';
-import { parseOpenAiStream, type ProviderStreamEvent } from './provider.js';
+import {
+  parseOpenAiStream,
+  ProviderIncompleteResponseError,
+  type ProviderStreamEvent,
+} from './provider.js';
 import { EDEN_MODE_CONTRACTS, parseEdenRequest } from './request.js';
+import { createWorkflowPlan } from './orchestration.js';
 import {
   beginInvestigationStage,
   createInvestigation,
@@ -63,6 +72,34 @@ describe('Eden gateway mode streaming', () => {
     }
   });
 
+  it('qualifies only resolved, low-risk conversational Ask follow-ups for local review', () => {
+    const request = parseEdenRequest({
+      mode: 'ask',
+      question: 'How does that work?',
+      previousMessages: [
+        { role: 'user', content: 'What causes rain?' },
+        { role: 'assistant', content: 'Rain forms when water vapor cools and condenses.' },
+      ],
+    });
+
+    expect(isLowRiskSimpleFollowUpAsk(
+      request,
+      createWorkflowPlan(request),
+    )).toBe(true);
+
+    const bibleFollowUp = parseEdenRequest({
+      mode: 'ask',
+      question: 'How does that work?',
+      previousMessages: [
+        { role: 'user', content: 'What does John 3:16 mean?' },
+      ],
+    });
+    expect(isLowRiskSimpleFollowUpAsk(
+      bibleFollowUp,
+      createWorkflowPlan(bibleFollowUp),
+    )).toBe(false);
+  });
+
   afterEach(async () => {
     if (server) {
       await new Promise<void>((resolve, reject) => server?.close((error) => error ? reject(error) : resolve()));
@@ -72,33 +109,48 @@ describe('Eden gateway mode streaming', () => {
     vi.unstubAllGlobals();
   });
 
-  it('persists and completes a defensible conversation-scoped investigation', async () => {
-    const savedStates: Array<{ status: string; stageCount: number }> = [];
-    let completedSession: string | null = null;
-    let finalizedState: InvestigationState | undefined;
+  it('skips investigation persistence for an ordinary first-turn Ask', async () => {
+    let researchSetupCalls = 0;
+    let investigationLoadCalls = 0;
+    let investigationSaveCalls = 0;
+    let finalizationCalls = 0;
+    let providerCalls = 0;
+    const savedRoles: string[] = [];
     const persistence: GatewayPersistence = {
       ...createPersistence(),
-      startResearch: async () => 'session-1',
-      loadInvestigation: async () => null,
-      saveInvestigation: async (_userId, _sessionId, state, _items, revision) => {
-        savedStates.push({
-          status: state.status,
-          stageCount: state.stages.length,
-        });
+      startResearch: async () => {
+        researchSetupCalls++;
+        return 'session-1';
+      },
+      loadInvestigation: async () => {
+        investigationLoadCalls++;
+        return null;
+      },
+      saveInvestigation: async (_userId, _sessionId, _state, _items, revision) => {
+        investigationSaveCalls++;
         return revision + 1;
       },
-      finalizeResearch: async (_userId, sessionId, state, _items, revision) => {
-        completedSession = sessionId;
-        finalizedState = state;
+      finalizeResearch: async (_userId, _sessionId, _state, _items, revision) => {
+        finalizationCalls++;
         return revision + 1;
+      },
+      saveMessage: async (_userId, _conversationId, role) => {
+        savedRoles.push(role);
+        return `message-${savedRoles.length}`;
       },
     };
     server = createGatewayServer(config, {
       persistence,
       authenticate: async () => ({ id: 'user-1', claims: {} }),
-      provider: async (messages) => isReviewCall(messages)
-        ? successfulReviewEvents()
-        : providerEvents('ask', 'The sky appears blue because shorter blue wavelengths scatter more strongly.'),
+      provider: async (messages) => {
+        providerCalls++;
+        return isReviewCall(messages)
+          ? successfulReviewEvents()
+          : providerEvents(
+            'answer',
+            'The sky appears blue because shorter blue wavelengths scatter more strongly.',
+          );
+      },
     });
 
     await listen(server);
@@ -114,31 +166,209 @@ describe('Eden gateway mode streaming', () => {
       .map((line) => JSON.parse(line) as Record<string, unknown>);
 
     expect(response.status).toBe(200);
-    expect(savedStates.length).toBeGreaterThan(1);
-    expect(savedStates.every((checkpoint) => checkpoint.stageCount === 1)).toBe(true);
-    expect(savedStates.every((checkpoint) => checkpoint.status !== 'completed')).toBe(true);
-    expect(completedSession).toBe('session-1');
-    expect(finalizedState?.status).toBe('completed');
-    expect(events).toContainEqual(expect.objectContaining({
-      type: 'research_step',
-      step: 'investigation_checkpoint_saved',
-    }));
-    const tokenIndex = events.findIndex((event) => event.type === 'token');
-    const generationCompletedIndex = events.findIndex((event) =>
+    expect(providerCalls).toBe(1);
+    expect(researchSetupCalls).toBe(0);
+    expect(investigationLoadCalls).toBe(0);
+    expect(investigationSaveCalls).toBe(0);
+    expect(finalizationCalls).toBe(0);
+    expect(savedRoles).toEqual(['user', 'assistant']);
+    expect(events.some((event) =>
       event.type === 'research_step' &&
-      event.step === 'generation_completed',
-    );
-    const completedCheckpointIndex = events.findIndex((event) =>
-      event.type === 'research_step' &&
-      event.step === 'investigation_checkpoint_saved' &&
-      (event.data as Record<string, unknown>).status === 'completed',
-    );
-    expect(events[generationCompletedIndex]?.data).toMatchObject({
-      investigationStatus: 'completed',
+      event.step === 'investigation_checkpoint_saved',
+    )).toBe(false);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('returns an explicit 429 when the configured process-wide request cap is reached', async () => {
+    let releaseGeneration: () => void = () => undefined;
+    let markProviderStarted: () => void = () => undefined;
+    const providerStarted = new Promise<void>((resolve) => {
+      markProviderStarted = resolve;
     });
-    expect(tokenIndex).toBeGreaterThanOrEqual(0);
-    expect(completedCheckpointIndex).toBeGreaterThan(tokenIndex);
-    expect(generationCompletedIndex).toBeGreaterThan(tokenIndex);
+    const generationGate = new Promise<void>((resolve) => {
+      releaseGeneration = resolve;
+    });
+    let providerCalls = 0;
+    server = createGatewayServer({
+      ...config,
+      maxConcurrentRequests: 1,
+    }, {
+      persistence: createPersistence(),
+      authenticate: async (authorization) => ({
+        id: authorization?.endsWith('second') ? 'user-2' : 'user-1',
+        claims: {},
+      }),
+      provider: async () => {
+        providerCalls += 1;
+        markProviderStarted();
+        return (async function* (): AsyncIterable<ProviderStreamEvent> {
+          await generationGate;
+          yield { type: 'token', text: 'The answer is ready.' };
+        })();
+      },
+    });
+
+    await listen(server);
+    const firstResponse = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer first',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'Why does the sky appear blue?',
+        }),
+      },
+    );
+    await providerStarted;
+    const rejectedResponse = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer second',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'Why does the sky appear blue?',
+        }),
+      },
+    );
+
+    expect(rejectedResponse.status).toBe(429);
+    expect(await rejectedResponse.json()).toMatchObject({
+      error: 'Eden AI request limit reached. Please try again shortly.',
+    });
+    expect(providerCalls).toBe(1);
+
+    releaseGeneration();
+    const firstBody = await firstResponse.text();
+    expect(firstBody).toContain('"type":"completed"');
+  });
+
+  it('keeps conversation history while avoiding independent review for a simple follow-up', async () => {
+    let researchSetupCalls = 0;
+    let providerCalls = 0;
+    let generationMessages: Array<{ role: string; content: string }> = [];
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => {
+          researchSetupCalls++;
+          return 'session-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        providerCalls++;
+        generationMessages = messages;
+        return providerEvents(
+          'answer',
+          'Water vapor cools, condenses into droplets, and falls as rain.',
+        );
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        conversationId: 'conversation-1',
+        question: 'How does that work?',
+        previousMessages: [
+          { role: 'user', content: 'What causes rain?' },
+          { role: 'assistant', content: 'Rain forms when water vapor cools and condenses.' },
+        ],
+      }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(response.status).toBe(200);
+    expect(providerCalls).toBe(1);
+    expect(researchSetupCalls).toBe(0);
+    expect(generationMessages.slice(-3)).toEqual([
+      { role: 'user', content: 'What causes rain?' },
+      { role: 'assistant', content: 'Rain forms when water vapor cools and condenses.' },
+      { role: 'user', content: 'How does that work?' },
+    ]);
+    expect(generationMessages[0]?.content).toContain('Resolved task:');
+    expect(generationMessages[0]?.content.toLowerCase()).toContain('what causes rain');
+    expect(events.some((event) => event.type === 'draft_token')).toBe(false);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('retains investigation, planning, and review for a complex Ask', async () => {
+    let researchSetupCalls = 0;
+    let investigationSaveCalls = 0;
+    const providerStages: string[] = [];
+    const taskPlan = JSON.stringify({
+      taskCategory: 'comparative_analysis',
+      objective: 'Compare the requested interpretations',
+      subject: 'Forgiveness and personal responsibility',
+      deliverable: 'comparison',
+      audience: 'general',
+      style: 'neutral',
+      requiredEvidence: [],
+      requiresCurrentInformation: false,
+      subQuestions: ['How do the concepts relate to mercy?'],
+      searchQueries: [],
+      confidence: 0.9,
+      complexity: 3,
+    });
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => {
+          researchSetupCalls++;
+          return 'session-1';
+        },
+        saveInvestigation: async (_userId, _sessionId, _state, _items, revision) => {
+          investigationSaveCalls++;
+          return revision + 1;
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        if (isReviewCall(messages)) {
+          providerStages.push('review');
+          return successfulReviewEvents();
+        }
+        if (messages[0]?.content.includes('Classify the request and make a concise execution plan')) {
+          providerStages.push('planning');
+          return providerEvents('planning', taskPlan);
+        }
+        providerStages.push('generation');
+        return providerEvents('answer', 'Forgiveness and responsibility can coexist with mercy.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'In detail, compare two interpretations of forgiveness and personal responsibility. Explain how they relate to mercy, identify an important tension, and give a concrete example.',
+      }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(response.status).toBe(200);
+    expect(researchSetupCalls).toBe(1);
+    expect(investigationSaveCalls).toBeGreaterThan(0);
+    expect(providerStages).toEqual(['planning', 'generation', 'review']);
+    expect(events.some((event) =>
+      event.type === 'research_step' && event.step === 'answer_review_completed',
+    )).toBe(true);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
   it('resumes the saved investigation objective instead of the continuation prompt', async () => {
@@ -435,7 +665,14 @@ describe('Eden gateway mode streaming', () => {
   it.each(modes)('%s emits provider tokens through the common gateway pipeline', async (mode) => {
     const contract = EDEN_MODE_CONTRACTS[mode];
     const capturedMessages: Array<{ role: string; content: string }> = [];
-    const persistence = createPersistence();
+    const researchSetupModes: string[] = [];
+    const persistence: GatewayPersistence = {
+      ...createPersistence(),
+      startResearch: async (_userId, request) => {
+        researchSetupModes.push(request.mode);
+        return null;
+      },
+    };
     server = createGatewayServer(config, {
       persistence,
       authenticate: async () => ({ id: 'user-1', claims: {} }),
@@ -485,11 +722,20 @@ describe('Eden gateway mode streaming', () => {
     expect(firstTokenIndex).toBeLessThan(generationCompletedIndex);
     expect(eventTypes.at(-2)).toBe('research_step');
     expect(events.at(-1)).toEqual({ type: 'completed' });
+    expect(researchSetupModes).toEqual(mode === 'ask' ? [] : [mode]);
     expect(capturedMessages).toHaveLength(2);
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'source_markers_not_used',
     });
+    const draftTokenEvents = events.filter((event) => event.type === 'draft_token');
+    const shouldStreamDraft = mode !== 'ask';
+    expect(draftTokenEvents.length > 0).toBe(shouldStreamDraft);
+    if (shouldStreamDraft) {
+      expect(draftTokenEvents.map((event) => event.text).join(''))
+        .toBe(`response for ${mode}`);
+      expect(eventTypes.indexOf('draft_token')).toBeLessThan(reviewCompletedIndex);
+    }
     expect(events.filter((event) => event.type === 'token').map((event) => event.text).join('')).toBe(`response for ${mode}`);
     expect(capturedMessages[0]?.content).toContain(`Selected mode: ${mode}`);
     expect(capturedMessages[0]?.content).toContain(`Purpose: ${contract.purpose}`);
@@ -739,10 +985,15 @@ describe('Eden gateway mode streaming', () => {
     });
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
     const tokenIndex = events.findIndex((event) => event.type === 'token');
+    const draftTokenEvents = events.filter((event) => event.type === 'draft_token');
     const reviewCompleteIndices = events.flatMap((event, index) =>
       event.type === 'research_step' && event.step === 'answer_review_completed' ? [index] : []);
 
     expect(calls).toEqual(['generation', 'review', 'correction', 'review']);
+    expect(draftTokenEvents.map((event) => event.text).join(''))
+      .toBe('An incomplete answer.');
+    expect(events.findIndex((event) => event.type === 'draft_token'))
+      .toBeLessThan(reviewCompleteIndices[0]!);
     expect(events.filter((event) => event.type === 'token')).toEqual([
       { type: 'token', text: 'A corrected, balanced answer.' },
     ]);
@@ -1135,7 +1386,7 @@ describe('Eden gateway mode streaming', () => {
     },
   );
 
-  it('does not emit a successful answer when backend persistence fails', async () => {
+  it('delivers a validated answer when backend persistence fails', async () => {
     server = createGatewayServer(config, {
       persistence: {
         ...createPersistence(),
@@ -1147,7 +1398,7 @@ describe('Eden gateway mode streaming', () => {
       authenticate: async () => ({ id: 'user-1', claims: {} }),
       provider: async (messages) => isReviewCall(messages)
         ? successfulReviewEvents()
-        : providerEvents('answer', 'Persist only after successful finalization.'),
+        : providerEvents('answer', 'Deliver before persistence completes.'),
     });
 
     await listen(server);
@@ -1159,15 +1410,42 @@ describe('Eden gateway mode streaming', () => {
     const events = (await response.text()).trim().split('\n')
       .map((line) => JSON.parse(line) as Record<string, unknown>);
 
-    expect(events.some((event) => event.type === 'token')).toBe(false);
-    expect(events.some((event) => event.type === 'completed')).toBe(false);
-    expect(events.some((event) =>
-      event.type === 'research_step' && event.step === 'generation_completed',
-    )).toBe(false);
+    expect(events.filter((event) => event.type === 'token')
+      .map((event) => event.text).join(''))
+      .toBe('Deliver before persistence completes.');
+    expect(events.some((event) => event.type === 'completed')).toBe(true);
     expect(events.at(-1)).toMatchObject({
-      type: 'error',
-      stage: 'response_persistence',
+      type: 'completed',
+      persistenceStatus: 'unknown',
     });
+  });
+
+  it('replaces live simple-Ask text when local formatting changes the final answer', async () => {
+    server = createGatewayServer(config, {
+      persistence: createPersistence(),
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : isCorrectionCall(messages)
+          ? providerEvents('correction', 'The answer is 42.')
+          : providerEvents('answer', '## Answer\nThe answer is 42.'),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'ask', question: 'Answer directly.' }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(events.some((event) => event.type === 'final_answer')).toBe(true);
+    expect(events.find((event) => event.type === 'final_answer')).toEqual({
+      type: 'final_answer',
+      text: 'The answer is 42.',
+    });
+    expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
   it.each(['unsupported', 'contradicted'] as const)(
@@ -1318,7 +1596,7 @@ describe('Eden gateway mode streaming', () => {
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
-  it('does not emit success after citation persistence fails following the assistant save', async () => {
+  it('keeps a saved answer successful when citation persistence fails', async () => {
     let storedAnswer = '';
     let assistantSaveCount = 0;
     server = createGatewayServer(config, {
@@ -1361,18 +1639,15 @@ describe('Eden gateway mode streaming', () => {
     expect(assistantSaveCount).toBe(1);
     expect(persistedVisibleAnswer(storedAnswer))
       .toBe('Answer supported by the supplied passage.');
-    expect(events.some((event) => event.type === 'token')).toBe(false);
-    expect(events.some((event) => event.type === 'completed')).toBe(false);
-    expect(events.some((event) =>
-      event.type === 'research_step' && event.step === 'generation_completed',
-    )).toBe(false);
+    expect(events.some((event) => event.type === 'token')).toBe(true);
+    expect(events.some((event) => event.type === 'completed')).toBe(true);
     expect(events.at(-1)).toMatchObject({
-      type: 'error',
-      stage: 'response_persistence',
+      type: 'completed',
+      researchPersistenceStatus: 'failed',
     });
   });
 
-  it('does not emit completion before atomic finalization succeeds', async () => {
+  it('completes the answer when Research finalization fails', async () => {
     let assistantSaved = false;
     let finalizationCalls = 0;
     server = createGatewayServer(config, {
@@ -1408,14 +1683,14 @@ describe('Eden gateway mode streaming', () => {
 
     expect(assistantSaved).toBe(true);
     expect(finalizationCalls).toBe(1);
-    expect(events.some((event) => event.type === 'token')).toBe(false);
-    expect(events.some((event) => event.type === 'completed')).toBe(false);
+    expect(events.some((event) => event.type === 'token')).toBe(true);
     expect(events.some((event) =>
-      event.type === 'research_step' && event.step === 'generation_completed',
-    )).toBe(false);
+      event.type === 'research_step' &&
+      event.step === 'investigation_persistence_failed',
+    )).toBe(true);
     expect(events.at(-1)).toMatchObject({
-      type: 'error',
-      stage: 'response_persistence',
+      type: 'completed',
+      researchPersistenceStatus: 'failed',
     });
   });
 
@@ -1508,7 +1783,7 @@ describe('Eden gateway mode streaming', () => {
   });
 
   it.each(['assistant', 'citation', 'rpc', 'stale-revision'] as const)(
-    'does not report Research completion when %s persistence fails',
+    'delivers the answer without reporting Research completion when %s persistence fails',
     async (failurePoint) => {
       let storedAnswer = '';
       let assistantSaveAttempts = 0;
@@ -1593,19 +1868,21 @@ describe('Eden gateway mode streaming', () => {
       expect(persistedSessionStatus).toBe('active');
       expect(savedCheckpointStatuses).not.toContain('completed');
       expect(completedCheckpointEvents).toHaveLength(0);
-      expect(events.some((event) => event.type === 'token')).toBe(false);
-      expect(events.some((event) => event.type === 'completed')).toBe(false);
+      expect(events.some((event) => event.type === 'token')).toBe(true);
+      expect(events.some((event) => event.type === 'completed')).toBe(true);
       expect(events.some((event) =>
         event.type === 'research_step' && event.step === 'generation_completed',
-      )).toBe(false);
+      )).toBe(true);
       if (failurePoint === 'citation' || failurePoint === 'rpc' || failurePoint === 'stale-revision') {
         expect(persistedVisibleAnswer(storedAnswer)).toBe(
           'The passage establishes this limited historical detail.',
         );
       }
       expect(events.at(-1)).toMatchObject({
-        type: 'error',
-        stage: 'response_persistence',
+        type: 'completed',
+        ...(failurePoint === 'assistant'
+          ? { persistenceStatus: 'unknown' }
+          : { researchPersistenceStatus: 'failed' }),
       });
     },
   );
@@ -2671,7 +2948,11 @@ describe('Eden gateway mode streaming', () => {
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
     expect(response.status).toBe(200);
-    expect(events.at(-1)).toEqual({ type: 'error', message: 'Eden AI generation failed.' });
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      outcome: 'failed',
+      stage: 'provider_generation',
+    });
     expect(events.some((event) => event.type === 'completed')).toBe(false);
     expect(events.some((event) => event.type === 'research_step' && event.step === 'generation_completed')).toBe(false);
   });
@@ -2693,9 +2974,86 @@ describe('Eden gateway mode streaming', () => {
 
     expect(response.status).toBe(200);
     expect(events.filter((event) => event.type === 'token')).toEqual([]);
-    expect(events.at(-1)).toEqual({ type: 'error', message: 'Eden AI generation failed.' });
+    expect(events.at(-1)).toMatchObject({
+      type: 'error',
+      outcome: 'failed',
+      stage: 'provider_generation',
+    });
     expect(events.some((event) => event.type === 'completed')).toBe(false);
     expect(events.some((event) => event.type === 'research_step' && event.step === 'generation_completed')).toBe(false);
+  });
+
+  it('reports provider truncation as one incomplete terminal event', async () => {
+    server = createGatewayServer(config, {
+      persistence: createPersistence(),
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async () => (async function* () {
+        yield { type: 'token', text: 'Partial answer.' } as const;
+        throw new ProviderIncompleteResponseError(
+          config.openAiBaseUrl,
+          config.openAiModel,
+          true,
+          'length',
+        );
+      })(),
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Why is the answer incomplete?',
+        incognito: true,
+      }),
+    });
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const terminalEvents = events.filter((event) =>
+      event.type === 'completed' || event.type === 'error',
+    );
+
+    expect(events.some((event) =>
+      event.type === 'token' && event.text === 'Partial answer.',
+    )).toBe(true);
+    expect(terminalEvents).toEqual([expect.objectContaining({
+      type: 'error',
+      outcome: 'incomplete',
+      stage: 'provider_generation',
+    })]);
+  });
+
+  it('redacts provider credentials from logs and terminal errors', async () => {
+    const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    server = createGatewayServer(config, {
+      persistence: createPersistence(),
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async () => {
+        throw new Error(
+          'provider rejected api_key=secret-value Bearer hidden-token',
+        );
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Answer directly.',
+        incognito: true,
+      }),
+    });
+    const responseBody = await response.text();
+    const logs = errorLog.mock.calls.map(([message]) => String(message)).join('\n');
+
+    expect(responseBody).toContain('"outcome":"failed"');
+    expect(responseBody).not.toContain('secret-value');
+    expect(responseBody).not.toContain('hidden-token');
+    expect(logs).not.toContain('secret-value');
+    expect(logs).not.toContain('hidden-token');
   });
 
   it('does not turn client-claimed verified context into citations', async () => {

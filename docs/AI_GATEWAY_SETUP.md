@@ -18,6 +18,9 @@ The server requires these runtime environment variables:
 - `OPENAI_BASE_URL`
 - `OPENAI_REVIEW_MODEL` (optional; defaults to `OPENAI_MODEL`)
 - `OPENAI_REVIEW_TIMEOUT_MS` (optional; defaults to 30000 ms)
+- `EDEN_MAX_CONCURRENT_REQUESTS` (optional process-wide admission cap; unset by default)
+- `EDEN_MAX_CONCURRENT_REQUESTS_PER_USER` (optional; defaults to 2)
+- `EDEN_REQUESTS_PER_MINUTE_PER_USER` (optional; defaults to 20)
 - `EDEN_ALLOWED_ORIGIN`
 - `TAVILY_API_KEY` (optional; required for live external-source retrieval)
 - `TAVILY_BASE_URL` (optional; defaults to `https://api.tavily.com`)
@@ -26,7 +29,7 @@ Set these in the backend's secret/configuration manager. Do not put provider key
 
 For the current Nemotron deployment, set `OPENAI_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b`, `OPENAI_BASE_URL=https://integrate.api.nvidia.com/v1`, and place the NVIDIA API key in the server-only `OPENAI_API_KEY` variable. If this NVIDIA model is configured with a `:free` suffix, the gateway removes the suffix only for the NVIDIA Nemotron 550B model; other OpenAI-compatible providers retain their configured model IDs. NVIDIA requests omit `stream_options`, which is not part of that endpoint's strict request schema. The gateway uses an OpenAI-compatible chat-completions API; it does not give the model web-search capability. External source retrieval is a separate Tavily integration described below.
 
-The server verifies the Supabase JWT, enforces per-user rate and concurrency limits, validates request and context sizes, calls the configured OpenAI-compatible provider, and streams newline-delimited JSON events. The protocol recognizes `started`, `conversation`, `sources`, `token`, `research_step`, `citation`, `completed`, and `error`.
+The server verifies the Supabase JWT, enforces configurable per-user rate and concurrency limits, validates request and context sizes, calls the configured OpenAI-compatible provider, and streams newline-delimited JSON events. `EDEN_MAX_CONCURRENT_REQUESTS` optionally caps active requests per gateway process; excess requests receive an explicit HTTP 429 response and are not queued. The per-user and optional process-wide limits are in-memory and apply separately to each process/replica, not as a distributed quota. Leave the process-wide limit unset until provider and database capacity have been measured, then configure it consistently with the deployment's instance sizing. The protocol includes `started`, `conversation`, `sources`, provisional `draft_token`, final `token`/`final_answer`, `research_step`, `citation`, `heartbeat`, and one terminal `completed` or `error` event.
 
 The gateway package requires Node.js 20.16 or later. File attachments are limited to three files, 8 MiB each and 10 MiB total; the JSON request body limit is 15 MiB. Configure the hosting ingress/proxy to accept at least that request size and to allow the gateway's streamed response. The server validates allowed extensions, MIME types, byte signatures, UTF-8 text, DOCX archive size, and image dimensions. Uploaded bytes are held in memory for extraction and are not written to conversation storage or permanent disk. Extracted text is capped before being sent to the configured provider.
 
@@ -40,7 +43,7 @@ Live web retrieval is performed server-side through Tavily Search when `TAVILY_A
 
 Tavily search results are discovery leads, not independently verified sources. Search ranking and snippets may be incomplete or inaccurate. Eden AI prompts the model to prefer primary, academic, and institutional materials and cite retrieved items by their displayed `[S#]` labels, but neither search nor generated citations guarantee source quality or claim-level verification. Users preparing teaching or preaching should open and verify cited sources themselves. A Tavily key and service account are required for live retrieval; without them, external citations are not retrieved.
 
-The gateway reports completion only after the provider stream ends with its `[DONE]` marker. A stream that closes early is returned as an error rather than a successful partial answer.
+The gateway accepts a provider answer only after its stream ends with `[DONE]` and has no non-`stop` `finish_reason`; length-limited, filtered, tool-call, or prematurely closed streams are reported as incomplete. Each connected NDJSON request ends with one terminal `completed` or `error` event. `completed` means the validated answer is complete; if answer persistence could not be confirmed, the event carries a `persistenceStatus` and the Flutter client keeps the answer while showing a save warning. A clean connection close without a terminal event is treated as incomplete, never as success.
 
 The Flutter client only marks a model-extracted Scripture reference verified after the reference resolves against the local Bible database and every supplied verse exactly matches the retrieved text and translation. This confirms reference and text provenance, not that the passage entails the model's claim. External source links are displayed separately from verified Bible-reference chips.
 

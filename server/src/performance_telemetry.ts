@@ -46,6 +46,7 @@ const allowedFields = new Set([
   'errorCode',
   'providerModel',
   'providerHttpStatus',
+  'activeRequestCount',
 ]);
 
 const telemetryContext = new AsyncLocalStorage<RequestPerformanceTelemetry>();

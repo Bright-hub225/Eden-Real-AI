@@ -24,7 +24,6 @@ import '../domain/eden_ai_models.dart';
 import 'eden_ai_account_menu.dart';
 import 'eden_ai_markdown.dart';
 import 'eden_ai_controller.dart';
-import 'eden_ai_research_trail.dart';
 import 'eden_ai_diagram_view.dart';
 import 'eden_ai_export_dialogs.dart';
 import 'eden_ai_history_sheet.dart';
@@ -123,10 +122,6 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
                 content: Text(next.errorMessage!),
                 behavior: SnackBarBehavior.floating,
                 duration: const Duration(seconds: 3),
-                action: SnackBarAction(
-                  label: 'Retry',
-                  onPressed: () => unawaited(_retry()),
-                ),
               ),
             );
         }
@@ -237,7 +232,6 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
                   onCopy: _copyMessage,
                   onCreateDocument: _createDocument,
                   onOpenDiagram: _openDiagram,
-                  onResumeInvestigation: controller.resumeInvestigation,
                   onStartNewWithMemory: (message) {
                     if (controller.startNewChatWithMemory(message.id)) {
                       _inputController.clear();
@@ -880,7 +874,6 @@ class _ConversationList extends StatelessWidget {
       required this.onCopy,
       required this.onCreateDocument,
       required this.onOpenDiagram,
-      required this.onResumeInvestigation,
       required this.onStartNewWithMemory});
 
   final EdenAiChatState state;
@@ -900,21 +893,11 @@ class _ConversationList extends StatelessWidget {
   final ValueChanged<EdenAiChatMessage> onCopy;
   final ValueChanged<EdenAiChatMessage> onCreateDocument;
   final ValueChanged<EdenAiChatMessage> onOpenDiagram;
-  final VoidCallback onResumeInvestigation;
   final ValueChanged<EdenAiChatMessage> onStartNewWithMemory;
 
   @override
   Widget build(BuildContext context) {
-    final canResumeInvestigation =
-        !state.isLoading && (state.investigationProgress?.canResume ?? false);
-    final showInvestigationProgress = state.investigationProgress != null &&
-        (state.researchTrail.isNotEmpty ||
-            state.investigationProgress!.evidenceCount > 0 ||
-            state.investigationProgress!.findingCount > 0 ||
-            state.investigationProgress!.unresolvedQuestions.isNotEmpty);
-    if (state.messages.isEmpty &&
-        !canResumeInvestigation &&
-        !showInvestigationProgress) {
+    if (state.messages.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(28),
@@ -925,37 +908,38 @@ class _ConversationList extends StatelessWidget {
         ),
       );
     }
+    final activeAssistant = state.messages.lastWhere(
+      (message) => !message.fromUser,
+      orElse: () => state.messages.last,
+    );
+    final activeMode = activeAssistant.requestMode ?? state.mode;
+    final showProgress = state.isLoading && activeMode != EdenAiMode.ask;
     return ListView.builder(
         controller: scrollController,
         padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-        itemCount: state.messages.length +
-            (showInvestigationProgress
-                ? 1
-                : canResumeInvestigation
-                    ? 1
-                    : 0),
+        itemCount: state.messages.length + (showProgress ? 1 : 0),
         itemBuilder: (context, index) {
-          if (index >= state.messages.length) {
-            if (showInvestigationProgress) {
-              final progress = state.investigationProgress!;
-              return EdenAiResearchTrailPanel(
-                steps: state.researchTrail,
-                isLoading: state.isLoading,
-                investigationStatus: progress.status,
-                evidenceCount: progress.evidenceCount,
-                findingCount: progress.findingCount,
-                unresolvedQuestionCount: progress.unresolvedQuestions.length,
-                contradictionCount: progress.contradictionCount,
-                canResume: canResumeInvestigation,
-                onResume: onResumeInvestigation,
-              );
-            }
-            return Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: onResumeInvestigation,
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: const Text('Resume investigation'),
+          if (index == state.messages.length) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+              child: Row(
+                children: [
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      _studyResearchProgressLabel(state),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ),
+                ],
               ),
             );
           }
@@ -983,7 +967,8 @@ class _ConversationList extends StatelessWidget {
                   index + 1 < state.messages.length &&
                   !state.messages[index + 1].fromUser &&
                   state.messages[index + 1].status ==
-                      EdenAiMessageStatus.complete,
+                      EdenAiMessageStatus.complete &&
+                  state.messages[index + 1].persistenceWarning == null,
               editController: editController,
               editFocusNode: editFocusNode,
               onEdit: () => onEdit(message),
@@ -997,11 +982,40 @@ class _ConversationList extends StatelessWidget {
               onOpenDiagram: () => onOpenDiagram(message),
               diagramSpec: diagramSpec,
               onStartNewWithMemory: () => onStartNewWithMemory(message),
-              onRetry: message.status == EdenAiMessageStatus.failed
+              onRetry: message.status == EdenAiMessageStatus.failed ||
+                      message.status == EdenAiMessageStatus.incomplete
                   ? onRetry
                   : null);
         });
   }
+}
+
+String _studyResearchProgressLabel(EdenAiChatState state) {
+  final step =
+      state.researchTrail.isEmpty ? '' : state.researchTrail.last.toLowerCase();
+  if (step.startsWith('task_planning')) {
+    return 'Understanding your question...';
+  }
+  if (step.startsWith('research_action') ||
+      step.startsWith('review_gap_retrieval') ||
+      step.startsWith('external_source')) {
+    return 'Gathering relevant material...';
+  }
+  if (step.startsWith('generation_started')) {
+    return 'Drafting an answer...';
+  }
+  if (step.startsWith('answer_review')) {
+    return 'Checking the answer before finalizing...';
+  }
+  if (step.startsWith('answer_correction')) {
+    return 'Improving the draft...';
+  }
+  if (state.isPreparingContext ||
+      step.startsWith('request_started') ||
+      step.startsWith('context_processed')) {
+    return 'Preparing relevant context...';
+  }
+  return 'Working on your answer...';
 }
 
 class _MessageBubble extends StatefulWidget {
@@ -1154,6 +1168,23 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                 : null,
                           )),
                   SizedBox(height: labelSpacing),
+                  if (!message.fromUser && message.isProvisional)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: Text(
+                        switch (message.status) {
+                          EdenAiMessageStatus.failed ||
+                          EdenAiMessageStatus.incomplete =>
+                            'Draft only - validation did not complete.',
+                          EdenAiMessageStatus.cancelled =>
+                            'Draft only - generation was cancelled.',
+                          _ => 'Draft - checking accuracy before finalizing.',
+                        },
+                        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
+                      ),
+                    ),
                   if (message.text.isEmpty &&
                       message.status == EdenAiMessageStatus.streaming)
                     const LinearProgressIndicator()
@@ -1194,6 +1225,16 @@ class _MessageBubbleState extends State<_MessageBubble> {
                   else
                     SelectableText.rich(
                         edenAiMarkdownText(message.text, contentStyle)),
+                  if (!message.fromUser && message.persistenceWarning != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        message.persistenceWarning!,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                              color: colorScheme.error,
+                            ),
+                      ),
+                    ),
                   if (message.fromUser && isEditing)
                     Align(
                       alignment: Alignment.centerRight,
@@ -1402,13 +1443,24 @@ class _MessageBubbleState extends State<_MessageBubble> {
                         ),
                       ],
                     ),
-                  if (message.status == EdenAiMessageStatus.failed)
+                  if (message.status == EdenAiMessageStatus.failed ||
+                      message.status == EdenAiMessageStatus.incomplete ||
+                      message.status == EdenAiMessageStatus.cancelled)
                     Row(children: [
-                      const Expanded(child: Text('This response failed.')),
-                      TextButton.icon(
-                          onPressed: onRetry,
-                          icon: const Icon(Icons.refresh_rounded),
-                          label: const Text('Retry'))
+                      Expanded(
+                        child: Text(switch (message.status) {
+                          EdenAiMessageStatus.incomplete =>
+                            'This response did not complete.',
+                          EdenAiMessageStatus.cancelled =>
+                            'This response was cancelled.',
+                          _ => 'This response failed.',
+                        }),
+                      ),
+                      if (onRetry != null)
+                        TextButton.icon(
+                            onPressed: onRetry,
+                            icon: const Icon(Icons.refresh_rounded),
+                            label: const Text('Retry'))
                     ]),
                 ])));
     return Align(

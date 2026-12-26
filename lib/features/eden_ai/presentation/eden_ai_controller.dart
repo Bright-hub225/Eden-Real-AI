@@ -21,7 +21,7 @@ import '../domain/eden_ai_sources.dart';
 import '../domain/eden_ai_study_context.dart';
 import '../../study/data/user_study_repository.dart';
 
-enum EdenAiMessageStatus { complete, streaming, failed }
+enum EdenAiMessageStatus { complete, streaming, failed, incomplete, cancelled }
 
 class _GenerationCancellation {
   bool cancelled = false;
@@ -42,8 +42,10 @@ class EdenAiChatMessage {
       this.diagramRequest = false,
       this.supportingContext = const [],
       this.isReplacement = false,
+      this.isProvisional = false,
       this.status = EdenAiMessageStatus.complete,
       this.citations = const [],
+      this.persistenceWarning,
       this.performanceTrace});
 
   final String id;
@@ -57,8 +59,10 @@ class EdenAiChatMessage {
   final bool diagramRequest;
   final List<EdenAiContextItem> supportingContext;
   final bool isReplacement;
+  final bool isProvisional;
   final EdenAiMessageStatus status;
   final List<EdenAiCitation> citations;
+  final String? persistenceWarning;
   final EdenAiPerformanceTrace? performanceTrace;
 
   EdenAiChatMessage copyWith(
@@ -71,7 +75,10 @@ class EdenAiChatMessage {
           EdenAiSourceBundle? sourceBundle,
           bool clearSourceBundle = false,
           bool? isReplacement,
+          bool? isProvisional,
           bool? diagramRequest,
+          String? persistenceWarning,
+          bool clearPersistenceWarning = false,
           EdenAiPerformanceTrace? performanceTrace}) =>
       EdenAiChatMessage(
         id: id,
@@ -87,8 +94,12 @@ class EdenAiChatMessage {
         diagramRequest: diagramRequest ?? this.diagramRequest,
         supportingContext: supportingContext ?? this.supportingContext,
         isReplacement: isReplacement ?? this.isReplacement,
+        isProvisional: isProvisional ?? this.isProvisional,
         status: status ?? this.status,
         citations: citations ?? this.citations,
+        persistenceWarning: clearPersistenceWarning
+            ? null
+            : persistenceWarning ?? this.persistenceWarning,
         performanceTrace: performanceTrace ?? this.performanceTrace,
       );
 }
@@ -354,7 +365,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
         final history = deriveEdenConversationState(
           question: '',
           history: loadedMessages
-              .where((message) => message.status == EdenAiMessageStatus.complete)
+              .where(
+                  (message) => message.status == EdenAiMessageStatus.complete)
               .map((message) =>
                   EdenAiMessage(text: message.text, fromUser: message.fromUser))
               .toList(growable: false),
@@ -563,7 +575,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
         !message.fromUser && message.status == EdenAiMessageStatus.streaming);
     if (streamingIndex >= 0) {
       messages[streamingIndex] = messages[streamingIndex].copyWith(
-        status: EdenAiMessageStatus.failed,
+        status: EdenAiMessageStatus.cancelled,
         clearSequenceNumber: !messages[streamingIndex].isReplacement,
       );
     }
@@ -591,7 +603,9 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
   Future<void> retryLast() async {
     if (state.isLoading) return;
     final failedIndex = state.messages.lastIndexWhere((message) =>
-        message.status == EdenAiMessageStatus.failed && !message.fromUser);
+        (message.status == EdenAiMessageStatus.failed ||
+            message.status == EdenAiMessageStatus.incomplete) &&
+        !message.fromUser);
     if (failedIndex < 1 || !state.messages[failedIndex - 1].fromUser) return;
     final failedUserMessage = state.messages[failedIndex - 1];
     final prompt = failedUserMessage.text;
@@ -748,6 +762,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
           status: EdenAiMessageStatus.streaming,
           citations: const [],
           isReplacement: replaceUserMessageId != null,
+          isProvisional: false,
+          clearPersistenceWarning: true,
           performanceTrace: trace,
         ) ??
         EdenAiChatMessage(
@@ -837,22 +853,24 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
         if (_initialContextPending || includePreviousContext) ...state.context,
         ...studyContext,
       ];
-      final result = await _contextBuilder.build(EdenAiRequest(
-        mode: selectedMode,
-        researchOption: selectedResearchOption,
-        depth: selectedDepth,
-        userMessage: question,
-        conversationId: state.conversationId,
-        resumeInvestigationId: resumeInvestigationId,
-        context: requestContext,
-        previousMessages: previousMessages,
-        incognito: state.isIncognito,
-        replaceSequenceNumber: replaceSequenceNumber,
-        translation: diagramRequest ? 'KJV' : state.translation,
-        attachments: attachments,
-        diagramRequest: diagramRequest,
-        requestId: trace.requestId,
-      ), trace: trace);
+      final result = await _contextBuilder.build(
+          EdenAiRequest(
+            mode: selectedMode,
+            researchOption: selectedResearchOption,
+            depth: selectedDepth,
+            userMessage: question,
+            conversationId: state.conversationId,
+            resumeInvestigationId: resumeInvestigationId,
+            context: requestContext,
+            previousMessages: previousMessages,
+            incognito: state.isIncognito,
+            replaceSequenceNumber: replaceSequenceNumber,
+            translation: diagramRequest ? 'KJV' : state.translation,
+            attachments: attachments,
+            diagramRequest: diagramRequest,
+            requestId: trace.requestId,
+          ),
+          trace: trace);
       if (generation.cancelled) return;
       contextPreparationMs = requestTimer.elapsedMilliseconds;
       developer.log(
@@ -867,8 +885,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
       );
       trace.record('gateway_stream_subscription_started',
           fields: <String, Object?>{
-        'mode': selectedMode.apiValue,
-      });
+            'mode': selectedMode.apiValue,
+          });
       generation.cancelStream = iterator.cancel;
       EdenAiSourceBundle? sourceBundle;
       try {
@@ -884,6 +902,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
                   EdenAiResearchStep() => 'research_step',
                   EdenAiSourcesAvailable() => 'sources',
                   EdenAiTextDelta() => 'token',
+                  EdenAiProvisionalTextDelta() => 'draft_token',
+                  EdenAiFinalAnswer() => 'final_answer',
                   EdenAiCompleted() => 'completed',
                   EdenAiError() => 'error',
                   _ => 'other',
@@ -897,9 +917,9 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
             state = state.copyWith(conversationId: event.conversationId);
             if (wasNewConversation) {
               await trace.measure(
-                'conversation_local_creation_and_sync',
-                () => _saveConversation(
-                    event.conversationId, question, userMessage.id, selectedMode,
+                'conversation_local_creation_and_message_persistence',
+                () => _saveConversation(event.conversationId, question,
+                    userMessage.id, selectedMode,
                     trace: trace),
               );
             }
@@ -907,8 +927,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
             if (generation.cancelled) return;
           } else if (event is EdenAiResearchStep) {
             final progress = state.investigationProgress;
-            final investigationId =
-                event.investigationId ?? progress?.id;
+            final investigationId = event.investigationId ?? progress?.id;
             if (investigationId != null) {
               state = state.copyWith(
                 investigationProgress: EdenAiInvestigationProgress(
@@ -940,8 +959,16 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
                   messages[index].copyWith(sourceBundle: sourceBundle);
             }
             state = state.copyWith(messages: messages);
-          } else if (event is EdenAiTextDelta) {
-            if (!loggedFirstToken && event.text.isNotEmpty) {
+          } else if (event is EdenAiTextDelta ||
+              event is EdenAiProvisionalTextDelta ||
+              event is EdenAiFinalAnswer) {
+            final (text, isProvisional) = switch (event) {
+              EdenAiTextDelta(:final text) => (text, false),
+              EdenAiProvisionalTextDelta(:final text) => (text, true),
+              EdenAiFinalAnswer(:final text) => (text, false),
+              _ => throw StateError('Unexpected Eden AI text event.'),
+            };
+            if (!loggedFirstToken && text.isNotEmpty) {
               loggedFirstToken = true;
               trace.record('first_answer_text_received',
                   durationMs: trace.elapsedMs, once: true);
@@ -957,8 +984,15 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
             final index = messages
                 .lastIndexWhere((message) => message.id == assistantMessage.id);
             if (index >= 0) {
-              messages[index] = messages[index]
-                  .copyWith(text: messages[index].text + event.text);
+              final current = messages[index];
+              messages[index] = current.copyWith(
+                text: event is EdenAiFinalAnswer
+                    ? text
+                    : isProvisional || !current.isProvisional
+                        ? current.text + text
+                        : text,
+                isProvisional: isProvisional,
+              );
             }
             state = state.copyWith(messages: messages);
           } else if (event is EdenAiCompleted) {
@@ -974,9 +1008,16 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
               question: question,
               conversationState: conversationState,
               trace: trace,
+              persistenceStatus: event.persistenceStatus,
             );
           } else if (event is EdenAiError) {
-            throw EdenAiStageException(event.stage);
+            throw switch (event.outcome) {
+              EdenAiTerminalOutcome.cancelled =>
+                const EdenAiCancelledException(),
+              EdenAiTerminalOutcome.incomplete =>
+                const EdenAiIncompleteException(),
+              EdenAiTerminalOutcome.failed => EdenAiStageException(event.stage),
+            };
           }
         }
       } finally {
@@ -985,7 +1026,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
       }
       if (generation.cancelled) return;
       if (!generation.completed) {
-        throw const EdenAiServerException();
+        throw const EdenAiIncompleteException();
       }
       developer.log(
         'Eden AI response completed in '
@@ -993,7 +1034,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
         name: 'eden_ai.performance',
       );
       trace.record('request_completed',
-          durationMs: trace.elapsedMs, fields: <String, Object?>{
+          durationMs: trace.elapsedMs,
+          fields: <String, Object?>{
             'success': true,
             'mode': selectedMode.apiValue,
           });
@@ -1009,7 +1051,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
         error: error,
       );
       trace.record('request_failed',
-          durationMs: trace.elapsedMs, fields: <String, Object?>{
+          durationMs: trace.elapsedMs,
+          fields: <String, Object?>{
             'success': false,
             'errorCategory': _performanceErrorCategory(error),
           });
@@ -1017,8 +1060,13 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
       final index = messages
           .lastIndexWhere((message) => message.id == assistantMessage.id);
       if (index >= 0) {
+        final status = error is EdenAiCancelledException
+            ? EdenAiMessageStatus.cancelled
+            : error is EdenAiIncompleteException
+                ? EdenAiMessageStatus.incomplete
+                : EdenAiMessageStatus.failed;
         messages[index] = messages[index].copyWith(
-          status: EdenAiMessageStatus.failed,
+          status: status,
           text: messages[index].text,
           clearSequenceNumber: replaceUserMessageId == null,
         );
@@ -1114,20 +1162,27 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
     }
   }
 
-  Future<void> _saveConversation(String conversationId, String question,
-      String messageId, EdenAiMode mode,
+  Future<void> _saveConversation(
+      String conversationId, String question, String messageId, EdenAiMode mode,
       {required EdenAiPerformanceTrace trace}) async {
     if (state.isIncognito) return;
+    var conversationCreated = false;
     try {
-      await _conversationRepository.createConversation(EdenConversation(
-          id: conversationId,
-          title: question.length > 80 ? question.substring(0, 80) : question,
-          mode: mode,
-          createdAt: DateTime.now(),
-          updatedAt: DateTime.now(),
-          incognito: false,
-          contextSummary: state.context.map((item) => item.label).join(', '),
-          depth: _depthForMode(mode)), trace: trace);
+      await _conversationRepository.createConversation(
+          EdenConversation(
+              id: conversationId,
+              title:
+                  question.length > 80 ? question.substring(0, 80) : question,
+              mode: mode,
+              createdAt: DateTime.now(),
+              updatedAt: DateTime.now(),
+              incognito: false,
+              contextSummary:
+                  state.context.map((item) => item.label).join(', '),
+              depth: _depthForMode(mode)),
+          trace: trace,
+          syncCloud: false);
+      conversationCreated = true;
       await trace.measure(
         'new_conversation_user_message_persistence',
         () => _conversationRepository.saveMessage(
@@ -1141,6 +1196,24 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
     } catch (error, stackTrace) {
       developer.log(
         'Could not save the new Eden AI conversation; continuing the response.',
+        name: 'eden_ai.persistence',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    } finally {
+      if (conversationCreated) {
+        unawaited(_syncConversationInBackground(trace));
+      }
+    }
+  }
+
+  Future<void> _syncConversationInBackground(
+      EdenAiPerformanceTrace trace) async {
+    try {
+      await _conversationRepository.syncPendingChanges(trace: trace);
+    } catch (error, stackTrace) {
+      developer.log(
+        'Failed to sync the new Eden AI conversation in the background.',
         name: 'eden_ai.persistence',
         error: error,
         stackTrace: stackTrace,
@@ -1180,6 +1253,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
     required String question,
     EdenConversationState? conversationState,
     required EdenAiPerformanceTrace trace,
+    required EdenAiPersistenceStatus persistenceStatus,
   }) async {
     final messages = [...state.messages];
     final index = messages.lastIndexWhere((message) => message.id == messageId);
@@ -1248,8 +1322,10 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
         });
     final completed = messages[index].copyWith(
       status: EdenAiMessageStatus.complete,
+      isProvisional: false,
       citations: verified,
       sourceBundle: sourceBundle,
+      persistenceWarning: _persistenceWarning(persistenceStatus),
       supportingContext: messages[index].diagramRequest
           ? evidence
               .where((item) =>
@@ -1303,9 +1379,35 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
       } catch (error, stackTrace) {
         developer.log('Failed to persist completed Eden AI response.',
             name: 'eden_ai.persistence', error: error, stackTrace: stackTrace);
+        final currentMessages = [...state.messages];
+        final currentIndex = currentMessages
+            .lastIndexWhere((message) => message.id == messageId);
+        if (currentIndex >= 0) {
+          final current = currentMessages[currentIndex];
+          const localWarning =
+              'This response could not be saved on this device.';
+          currentMessages[currentIndex] = current.copyWith(
+            persistenceWarning: current.persistenceWarning == null
+                ? localWarning
+                : '${current.persistenceWarning} $localWarning',
+          );
+          state = state.copyWith(messages: currentMessages);
+        }
       }
     }
   }
+
+  String? _persistenceWarning(EdenAiPersistenceStatus status) =>
+      switch (status) {
+        EdenAiPersistenceStatus.notSaved =>
+          'This answer was generated but was not saved to your conversation.',
+        EdenAiPersistenceStatus.unknown =>
+          'This answer was generated, but Eden AI could not confirm that it was saved.',
+        EdenAiPersistenceStatus.notReported ||
+        EdenAiPersistenceStatus.saved ||
+        EdenAiPersistenceStatus.notRequired =>
+          null,
+      };
 
   String _safeError(Object error) {
     if (error is EdenAiException) return error.message;
@@ -1320,6 +1422,8 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
     if (error is EdenAiNetworkException) return 'network';
     if (error is EdenAiAuthenticationException) return 'authentication';
     if (error is EdenAiRateLimitException) return 'rate_limited';
+    if (error is EdenAiIncompleteException) return 'incomplete';
+    if (error is EdenAiCancelledException) return 'cancelled';
     if (error is EdenAiRequestException) return 'invalid_request';
     if (error is EdenAiException) return 'eden_ai_error';
     return 'request_failed';

@@ -25,6 +25,9 @@ describe('gateway configuration', () => {
       tavilyBaseUrl: 'https://api.tavily.com',
       openAiReviewModel: undefined,
       openAiReviewTimeoutMs: 30000,
+      maxConcurrentRequests: undefined,
+      maxConcurrentRequestsPerUser: 2,
+      requestsPerMinutePerUser: 20,
     });
   });
 
@@ -53,6 +56,19 @@ describe('gateway configuration', () => {
     });
 
     expect(loadConfig(validEnvironment).openAiReviewModel).toBeUndefined();
+  });
+
+  it('loads optional process-wide and per-user admission limits', () => {
+    expect(loadConfig({
+      ...validEnvironment,
+      EDEN_MAX_CONCURRENT_REQUESTS: '48',
+      EDEN_MAX_CONCURRENT_REQUESTS_PER_USER: '3',
+      EDEN_REQUESTS_PER_MINUTE_PER_USER: '24',
+    })).toMatchObject({
+      maxConcurrentRequests: 48,
+      maxConcurrentRequestsPerUser: 3,
+      requestsPerMinutePerUser: 24,
+    });
   });
 
   it('allows loopback HTTP URLs for local development only', () => {
@@ -104,6 +120,14 @@ describe('gateway configuration', () => {
     expect(() => loadConfig({ ...validEnvironment, PORT: port })).toThrow(
       'PORT must be an integer between 1 and 65535',
     );
+  });
+
+  it.each([
+    ['EDEN_MAX_CONCURRENT_REQUESTS', '0'],
+    ['EDEN_MAX_CONCURRENT_REQUESTS_PER_USER', '-1'],
+    ['EDEN_REQUESTS_PER_MINUTE_PER_USER', 'not-a-number'],
+  ])('rejects invalid admission limit %s', (name, value) => {
+    expect(() => loadConfig({ ...validEnvironment, [name]: value })).toThrow(name);
   });
 
   it.each([

@@ -271,11 +271,7 @@ export function createWorkflowPlan(request: EdenRequest): WorkflowPlan {
   const requiresStudyPlanning = request.mode === 'study' &&
     request.depth === 'deep' &&
     !isWritingTask;
-  const semanticAssistance = createSemanticTaskPlan(
-    request,
-    request.authoritativeInterpretation,
-    request.conversationState,
-  );
+  const semanticAssistance = semantic;
   const theologicalReasoning = createTheologicalReasoningPlan(
     request,
     semanticAssistance,

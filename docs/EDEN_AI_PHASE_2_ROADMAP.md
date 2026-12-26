@@ -206,3 +206,108 @@ The following remain future upgrades rather than required MVP work:
 - Full-text academic-source and manuscript adapters.
 - Independent scholarly/lexical review of model explanations.
 - Live, repeated, authenticated provider-quality certification.
+
+## Authorized Stage 2 — Ordinary Ask Efficiency
+
+**Status: IMPLEMENTED LOCALLY / BACKEND REGRESSION VERIFICATION BLOCKED**
+
+The ordinary Ask path now skips creation and checkpoint persistence for new investigations only when the request qualifies for the existing bounded low-risk Ask review path, including a resolved, low-risk conversational follow-up. Context-backed, attachment-backed, source-sensitive, complex, resumed, Study, Research, and Compare requests retain their existing investigation setup. Conversation history and authoritative follow-up resolution remain in the provider context.
+
+`createWorkflowPlan()` also reuses the semantic plan it already computed instead of calculating the same plan a second time. Focused backend regression tests cover the reduced setup, preserved follow-up history, complex Ask processing, and mode-specific setup. They were not executed because the severe Windows Defender detection affecting the backend test toolchain remains unresolved; no backend build or test process was run. Targeted Flutter controller/client tests and Dart analysis passed, but do not verify the backend changes. No runtime latency improvement has been measured.
+
+## Authorized Stage 3 — Retrieval and Intelligence Optimization
+
+**Status: COMPLETE FOR THE LOCALLY VERIFIABLE SCOPE / LIVE PROVIDER QUALITY NOT CERTIFIED**
+
+The read-only audit confirmed that the shipped compact Bible asset supports KJV plus HGIB/interlinear records, while the existing retrieval pipeline already validates exact verse ranges, selected translations, evidence provenance, and missing original-language data. No schema, provider, or database changes were needed.
+
+Targeted corrections:
+
+- Verse-specific Strong evidence now uses surface forms and interlinear source IDs only when a matching record exists at the requested verse. It no longer attributes an unrelated occurrence's original form to that verse or fabricates an interlinear record ID.
+- Original-language evidence requests are coalesced while in flight. Only fully resolved, complete results remain reusable; failed, unresolved, or partial results are removed so a later request can retry.
+- A new self-contained question or explicit correction clears the prior active passage/entity, claims, references, constraints, and open questions. Recognized follow-ups and explicit returns retain their relevant context; recent subjects remain bounded navigation history.
+- Citation range resolution and reference detection now accept the same ASCII, en-dash, and em-dash separators already supported by Bible reference parsing.
+
+The selected-translation Bible path, Study/Research workflows, original-language resources, and provider contract were otherwise left unchanged. No latency or live answer-quality improvement is claimed.
+
+Verification:
+
+- `flutter test --timeout 1m test/unit/bible_repository_test.dart test/unit/eden_ai_models_test.dart` passed on the current tree: 113 tests, including ASCII, en-dash, and em-dash verse-range checks. An earlier default-timeout run had two slow retrieval tests time out; each passed in isolation, and the combined rerun passed with the longer per-test timeout.
+- The verse-specific Strong provenance/cache-retry regressions passed in isolation, as did the 37-test conversation-model suite.
+- Targeted Dart analysis of the changed implementation and test files reported no issues; `git diff --check` reported no whitespace errors.
+- Backend Vitest/build commands were not run, as requested. The previously identified Windows Defender detection remains unresolved, and no blocked executable was run, replaced, whitelisted, or bypassed. The Stage 3 changes did not alter the backend contract; live provider quality and end-to-end Research citation behavior remain uncertified.
+
+Before Stage 4, resolve the Defender detection through normal security procedures, run the required backend regression suites without bypassing the block, and perform controlled end-to-end checks of passage citations and original-language evidence through the gateway. Continue to preserve the documented database coverage and evidence limitations.
+
+## Authorized Stage 4 — Backend Resilience and Resource Bounds
+
+**Status: TARGETED IMPLEMENTATION COMPLETE / BACKEND AND LIVE VERIFICATION BLOCKED**
+
+### Audit findings
+
+- Stage 1 provider completion validation and one-terminal-event handling are present in the current backend; Stage 2 ordinary Ask selectively avoids investigation setup while specialized paths remain intact; Stage 3 retrieval corrections are Flutter-side.
+- The gateway reuses its Supabase client and already emits privacy-allowlisted per-request stage telemetry. Existing ownership checks, message sequence lookups, and research persistence boundaries were preserved; no schema changes or speculative query batching were justified.
+- Gateway concurrency/rate limits were hard-coded and local to one process. Per-user request-history entries were not evicted after expiring. There was no optional process-wide admission cap.
+- The investigation worker's periodic drain could overlap a slow prior drain. Heartbeat and job-failure update errors could escape fire-and-forget work.
+- The provider parser waited for HTTP body EOF after `[DONE]`; early consumer termination released the reader lock without cancelling the body. Gateway token writes did not wait for Node response backpressure.
+- No current production traces establish a latency bottleneck or capacity target. No speed or throughput improvement is claimed.
+
+### Targeted changes
+
+- Provider parsing now treats `[DONE]` as the stream terminator, cancels any remaining response body, and still requires the completion marker. Provider truncation and missing-marker handling are unchanged.
+- Ask and provisional token forwarding now waits for response `drain` when Node signals backpressure; close, error, and cancellation release the wait.
+- JSON request-body size accounting is incremental by chunk rather than recalculating the byte size of the entire accumulated body for each chunk.
+- Per-user concurrency and request-rate limits are configurable while retaining their existing defaults. An optional process-wide concurrency cap can be configured; excess requests receive an explicit HTTP 429, not silent loss or queueing. In-memory limits are per process/replica, not distributed.
+- Expired per-user rate history is pruned. Admission counts are recorded in the existing allowlisted request telemetry.
+- Investigation-worker drains are single-flight per process. Heartbeat failures and rejected lease updates are logged by safe error category; failure text persisted for retry is generic rather than copying exception text.
+
+No provider/model, request/event contract, AI-mode guidance, retrieval depth, answer-review rules, Supabase schema, or production configuration was changed. The optional process-wide cap is intentionally unset unless an operator configures it from measured instance/provider/database capacity.
+
+### Verification and remaining limits
+
+- Backend regression tests were added for provider `[DONE]` cleanup, process-wide admission/rejection, and overlapping worker drains.
+- No backend test or build was executed because the previously reported Windows Defender `esbuild.exe` detection remains unresolved. No blocked binary was executed, replaced, whitelisted, or bypassed. `git diff --check` passed.
+- No live provider, Supabase, multi-replica, load, or end-to-end streaming measurement was performed. Existing Flutter behavior was not changed and prior Stage 3 Flutter verification is not a verification of these backend changes.
+- Limits and worker single-flight state are process-local. Operators must set a global cap only after capacity testing; multiple replicas still require platform-level capacity controls. Safe idempotency/replay for duplicate request IDs is not implemented. Message sequence lookup/insert and per-event ownership validation still require their current database round trips absent a separately authorized database contract change.
+
+**Stage 4 is not fully verified and is not declared complete.** Before Stage 5, resolve the Defender detection normally, run the backend Vitest suite and TypeScript build, validate cancellation/backpressure and persistence fault paths end-to-end, and collect controlled concurrency/latency measurements. Configure an optional global request cap only from those measurements.
+
+## Authorized Stage 5 — Final Production Validation and Release Readiness
+
+**Status: NOT PRODUCTION READY / BACKEND AND LIVE VERIFICATION BLOCKED**
+
+### Inventory and safety
+
+- The worktree contains no staged changes. Existing unstaged modifications, two deleted files, and untracked test/report files were preserved; no reset, clean, commit, push, deployment, production configuration change, or migration was performed.
+- A read-only Windows Defender check found active detections associated with the backend `esbuild.exe` toolchain, including `Virus:Win32/Expiro.HNW!MTB` with unsuccessful remediation actions and `Virus:Win64/Expiro.DD!MTB`. The detection was unresolved. No affected executable was run, replaced, whitelisted, or bypassed; backend tests and builds were not executed.
+
+### Verification completed
+
+- Targeted Flutter tests for Bible retrieval, AI models, controller behavior, and the gateway client passed: **148 tests**. The gateway URL was a test-only value and the gateway client used a stub HTTP client; this is not live connectivity or end-to-end verification.
+- Targeted Dart analysis of the Stage 3 implementation and related tests reported no issues.
+- `git diff --check` passed (Git emitted an existing line-ending conversion warning for `eden_ai_screen.dart`).
+- Static source review covered the gateway/authentication and persistence paths, incognito behavior, AI modes, retrieval provenance checks, and ownership/RLS migration definitions. No live Supabase policy state or external provider behavior was tested.
+- The review found raw JWT verification exception objects written to the backend log. Logging was narrowed to a structured error category and exception name, and a focused regression test was added. That backend test remains unexecuted due to the Defender block.
+
+### Not verified
+
+- Backend Vitest suites, TypeScript build/type-check, and production-start configuration.
+- Live authenticated gateway/provider generation, provider failure/cancellation, full stream completion, and Research citation correctness.
+- Deployed Supabase authentication, authorization, RLS, persistence, research finalization, and cross-user isolation.
+- Aramaic/original-language coverage beyond the existing local targeted retrieval tests; model factuality and citation entailment.
+- Full application/widget suite, concurrent/load behavior, multi-replica limits, memory/resource use, and current latency/TTFT benchmarks.
+
+No latency, scalability, live AI quality, or production-security claim is made from source inspection or stubbed Flutter tests. Process-local concurrency/rate limits do not establish distributed limits. No production database or external production service was accessed.
+
+### Production readiness gates
+
+| Gate | Status | Evidence |
+| --- | --- | --- |
+| A — Backend | **BLOCKED** | Backend tests and build were not run because Defender detections remain unresolved. |
+| B — Flutter | **PASS (targeted scope)** | 148 targeted Flutter tests and targeted Dart analysis passed; full app/widget coverage was not run. |
+| C — AI and retrieval | **BLOCKED** | Local retrieval tests passed, but live mode quality, end-to-end original-language provenance, and Research citation verification remain outstanding. |
+| D — Persistence | **BLOCKED** | Persistence and research finalization were reviewed statically only; backend/live fault-path verification remains outstanding. |
+| E — Security | **BLOCKED** | Authentication/ownership/RLS code was reviewed statically; the focused safe-logging test and live RLS/isolation verification remain outstanding. |
+| F — Performance and resilience | **BLOCKED** | No live streaming, cancellation, concurrency, load, or latency measurements were obtained; backend execution remains blocked. |
+
+**Stage 5 is not complete. Eden AI has not passed all critical production-readiness gates and is not approved for production release.** Before reconsidering release, resolve the security detection through normal Defender procedures, run backend tests and build/type-check, verify live or isolated provider and persistence fault paths without production credentials, complete Scripture/original-language and citation acceptance, perform security/isolation checks, and record controlled performance/resilience measurements. Stage 5 does not authorize deployment; obtain separate explicit authorization before any deployment activity.

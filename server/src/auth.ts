@@ -73,7 +73,10 @@ export async function verifySupabaseToken(
       claims: payload,
     };
   } catch (error) {
-    console.error('Supabase JWT verification failed:', error);
+    console.error(JSON.stringify({
+      type: 'supabase_jwt_verification_failed',
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    }));
 
     if (error instanceof AuthenticationError) {
       throw error;

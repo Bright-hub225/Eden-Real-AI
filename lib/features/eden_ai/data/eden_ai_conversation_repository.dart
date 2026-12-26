@@ -439,7 +439,7 @@ class EdenAiConversationRepository {
   }
 
   Future<void> createConversation(EdenConversation conversation,
-      {EdenAiPerformanceTrace? trace}) async {
+      {EdenAiPerformanceTrace? trace, bool syncCloud = true}) async {
     if (conversation.incognito) return;
     final database = await _databaseService.open();
     final createTimer = Stopwatch()..start();
@@ -461,6 +461,11 @@ class EdenAiConversationRepository {
     });
     trace?.record('local_conversation_creation',
         durationMs: createTimer.elapsedMilliseconds);
+    if (syncCloud) await _pushPending(database, trace: trace);
+  }
+
+  Future<void> syncPendingChanges({EdenAiPerformanceTrace? trace}) async {
+    final database = await _databaseService.open();
     await _pushPending(database, trace: trace);
   }
 

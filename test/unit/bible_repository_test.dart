@@ -31,6 +31,35 @@ class _FixedDatabaseService extends EdenDatabaseService {
   Future<Database> open() async => database;
 }
 
+class _FailOnceDatabaseService extends EdenDatabaseService {
+  _FailOnceDatabaseService(this.fallback);
+
+  final EdenDatabaseService fallback;
+  var _failNextOpen = true;
+
+  @override
+  Future<Database> open() async {
+    if (_failNextOpen) {
+      _failNextOpen = false;
+      throw Exception('temporary database failure');
+    }
+    return fallback.open();
+  }
+}
+
+class _CountingDatabaseService extends EdenDatabaseService {
+  _CountingDatabaseService(this.database);
+
+  final Database database;
+  var openCalls = 0;
+
+  @override
+  Future<Database> open() async {
+    openCalls += 1;
+    return database;
+  }
+}
+
 class _NoopBibleSearchHistoryDataSource
     implements BibleSearchHistoryDataSource {
   @override
@@ -792,6 +821,62 @@ void main() {
     expect(
         unresolved.lookupStatus, BibleOriginalLanguageLookupStatus.unresolved);
     expect(unresolved.strongIdentifier, 'G999999');
+  });
+
+  test('verse-specific Strong evidence never borrows another occurrence',
+      () async {
+    final countingService =
+        _CountingDatabaseService(await databaseService.open());
+    final repository = BibleResearchRepository(
+      countingService,
+      BibleSearchRepository(databaseService),
+    );
+
+    final evidence = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G26',
+      book: 'John',
+      chapter: 3,
+      verse: 16,
+    );
+
+    expect(evidence.lookupStatus, BibleOriginalLanguageLookupStatus.resolved);
+    expect(evidence.book, 'John');
+    expect(evidence.chapter, 3);
+    expect(evidence.verse, 16);
+    expect(evidence.immediateContext, contains('For God so loved'));
+    expect(evidence.surfaceForm, isNull);
+    expect(
+      evidence.sourceRecordIds,
+      ['STRONGS_WORD:G26'],
+    );
+
+    final repeated = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G26',
+      book: 'John',
+      chapter: 3,
+      verse: 16,
+    );
+    expect(repeated.completeness, BibleOriginalLanguageCompleteness.partial);
+    expect(countingService.openCalls, 2);
+  });
+
+  test('failed original-language lookup is retried instead of cached',
+      () async {
+    final repository = BibleResearchRepository(
+      _FailOnceDatabaseService(databaseService),
+      BibleSearchRepository(databaseService),
+    );
+
+    final failed = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G25',
+    );
+    final retried = await repository.loadOriginalLanguageEvidence(
+      strongIdentifier: 'G25',
+    );
+
+    expect(failed.lookupStatus, BibleOriginalLanguageLookupStatus.failed);
+    expect(retried.lookupStatus, BibleOriginalLanguageLookupStatus.resolved);
+    expect(retried.lemma, 'ἀγαπάω');
   });
 
   test('Strong occurrence summaries count records in the packaged database',
@@ -1810,13 +1895,23 @@ void main() {
         LocalBibleContextRetriever(BibleSearchRepository(databaseService));
 
     final completeRange = await retriever.resolve('John 3:16-18');
+    final enDashRange = await retriever.resolve('John 3:16–18');
+    final emDashRange = await retriever.resolve('John 3:16—18');
     final incompleteRange = await retriever.resolve('John 3:16-99');
     final missingVerse = await retriever.resolve('John 3:999');
     final completeChapter = await retriever.resolve('John 3');
     final longChapter = await retriever.resolve('Psalms 119');
+    final emDashRetrieval = await retriever.retrieveForTranslation(
+      'John 3:16—18',
+      translation: 'KJV',
+      limit: 3,
+    );
 
     expect(completeRange?.verified, isTrue);
     expect(completeRange?.reference, 'John 3:16-18');
+    expect(enDashRange?.reference, 'John 3:16-18');
+    expect(emDashRange?.reference, 'John 3:16-18');
+    expect(emDashRetrieval.referenceDetected, isTrue);
     expect(incompleteRange, isNull);
     expect(missingVerse, isNull);
     expect(completeChapter?.verified, isTrue);

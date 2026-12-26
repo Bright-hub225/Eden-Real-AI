@@ -415,7 +415,7 @@ class LocalBibleContextRetriever
   @override
   Future<EdenAiCitation?> resolve(String reference,
       {String? translation}) async {
-    final match = RegExp(r'^(.+?)\s+(\d+)(?::(\d+)(?:-(\d+))?)?$')
+    final match = RegExp(r'^(.+?)\s+(\d+)(?::(\d+)(?:[-–—](\d+))?)?$')
         .firstMatch(reference.trim());
     if (match == null) return null;
     final chapter = int.tryParse(match.group(2) ?? '');
@@ -535,7 +535,7 @@ class LocalBibleContextRetriever
   }
 
   bool _looksLikeReference(String value) => RegExp(
-          r'^\s*(?:\d\s+)?[A-Za-z]+(?:\s+[A-Za-z]+)*\s+\d+(?::\d+)?(?:-\d+)?\s*$',
+          r'^\s*(?:\d\s+)?[A-Za-z]+(?:\s+[A-Za-z]+)*\s+\d+(?::\d+)?(?:[-–—]\d+)?\s*$',
           caseSensitive: false)
       .hasMatch(value);
 

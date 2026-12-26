@@ -7,6 +7,9 @@ export type GatewayConfig = {
   openAiBaseUrl: string;
   openAiReviewModel?: string;
   openAiReviewTimeoutMs?: number;
+  maxConcurrentRequests?: number;
+  maxConcurrentRequestsPerUser?: number;
+  requestsPerMinutePerUser?: number;
   edenAllowedOrigin: string;
   tavilyApiKey?: string;
   tavilyBaseUrl?: string;
@@ -28,6 +31,29 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     env.OPENAI_REVIEW_TIMEOUT_MS,
     'OPENAI_REVIEW_TIMEOUT_MS',
     30000,
+    1000,
+    120000,
+  );
+  const maxConcurrentRequests = parseOptionalPositiveInteger(
+    env.EDEN_MAX_CONCURRENT_REQUESTS,
+    'EDEN_MAX_CONCURRENT_REQUESTS',
+    undefined,
+    1,
+    10000,
+  );
+  const maxConcurrentRequestsPerUser = parseOptionalPositiveInteger(
+    env.EDEN_MAX_CONCURRENT_REQUESTS_PER_USER,
+    'EDEN_MAX_CONCURRENT_REQUESTS_PER_USER',
+    2,
+    1,
+    10000,
+  );
+  const requestsPerMinutePerUser = parseOptionalPositiveInteger(
+    env.EDEN_REQUESTS_PER_MINUTE_PER_USER,
+    'EDEN_REQUESTS_PER_MINUTE_PER_USER',
+    20,
+    1,
+    10000,
   );
 
   return {
@@ -40,6 +66,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
       ? resolveProviderModel(openAiBaseUrl, configuredReviewModel)
       : undefined,
     openAiReviewTimeoutMs,
+    maxConcurrentRequests,
+    maxConcurrentRequestsPerUser,
+    requestsPerMinutePerUser,
     openAiBaseUrl,
     edenAllowedOrigin: parseAllowedOrigin(required('EDEN_ALLOWED_ORIGIN')),
     tavilyApiKey: env.TAVILY_API_KEY?.trim() || undefined,
@@ -76,12 +105,14 @@ function parsePort(value: string): number {
 function parseOptionalPositiveInteger(
   value: string | undefined,
   name: string,
-  defaultValue: number,
-): number {
+  defaultValue: number | undefined,
+  minimum: number,
+  maximum: number,
+): number | undefined {
   if (!value?.trim()) return defaultValue;
   const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed < 1000 || parsed > 120000) {
-    throw new Error(`${name} must be an integer between 1000 and 120000`);
+  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(`${name} must be an integer between ${minimum} and ${maximum}`);
   }
   return parsed;
 }

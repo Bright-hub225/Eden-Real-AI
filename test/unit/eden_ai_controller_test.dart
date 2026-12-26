@@ -19,10 +19,15 @@ class _FakeGateway implements EdenAiGateway {
     this.failFirstRequest = false,
     this.holdAfterCompleted = false,
     this.holdBeforeCompletion = false,
+    this.holdAfterProvisional = false,
     this.omitCompletedEvent = false,
     this.streamError,
     this.failureStage,
+    this.failureOutcome = EdenAiTerminalOutcome.failed,
+    this.completionPersistenceStatus = EdenAiPersistenceStatus.notReported,
+    this.finalAnswerText,
     this.responseText = 'Jesus Christ is the Son of God.',
+    this.provisionalResponseText,
     this.citationReferences = const [],
     this.createdConversationId,
   });
@@ -31,10 +36,15 @@ class _FakeGateway implements EdenAiGateway {
   final bool failFirstRequest;
   final bool holdAfterCompleted;
   final bool holdBeforeCompletion;
+  final bool holdAfterProvisional;
   final bool omitCompletedEvent;
   final Object? streamError;
   final String? failureStage;
+  final EdenAiTerminalOutcome failureOutcome;
+  final EdenAiPersistenceStatus completionPersistenceStatus;
+  final String? finalAnswerText;
   final String responseText;
+  final String? provisionalResponseText;
   final List<String> citationReferences;
   final String? createdConversationId;
   final requestedModes = <EdenAiMode>[];
@@ -51,6 +61,10 @@ class _FakeGateway implements EdenAiGateway {
     if (createdConversationId case final conversationId?) {
       yield EdenAiConversationCreated(conversationId);
     }
+    if (provisionalResponseText case final provisionalText?) {
+      yield EdenAiProvisionalTextDelta(provisionalText);
+      if (holdAfterProvisional) await completionGate.future;
+    }
     yield EdenAiTextDelta(responseText);
     if (holdBeforeCompletion) await completionGate.future;
     if (streamError != null) throw streamError!;
@@ -58,14 +72,21 @@ class _FakeGateway implements EdenAiGateway {
       throw const EdenAiServerException();
     }
     if (failureStage != null) {
-      yield EdenAiError('Eden AI generation failed.', stage: failureStage);
+      yield EdenAiError(
+        'Eden AI generation failed.',
+        stage: failureStage,
+        outcome: failureOutcome,
+      );
       return;
     }
     if (omitCompletedEvent) return;
+    if (finalAnswerText case final answerText?) {
+      yield EdenAiFinalAnswer(answerText);
+    }
     for (final reference in citationReferences) {
       yield EdenAiCitationEvent(reference);
     }
-    yield const EdenAiCompleted();
+    yield EdenAiCompleted(persistenceStatus: completionPersistenceStatus);
     if (holdAfterCompleted) await completionGate.future;
   }
 
@@ -175,6 +196,7 @@ class _FakeConversationRepository extends EdenAiConversationRepository {
   _FakeConversationRepository({
     required this.failAssistantSave,
     this.failConversationCreate = false,
+    this.pendingSync,
     this.messageRows = const [],
     this.memoryHistory = const EdenAiMemoryHistory(
       messages: [],
@@ -184,9 +206,11 @@ class _FakeConversationRepository extends EdenAiConversationRepository {
 
   final bool failAssistantSave;
   final bool failConversationCreate;
+  final Future<void> Function()? pendingSync;
   final EdenAiMemoryHistory memoryHistory;
   final List<Map<String, Object?>> messageRows;
   final replacedTurns = <Map<String, Object?>>[];
+  final createConversationSyncCloudValues = <bool>[];
 
   @override
   Future<EdenAiMemoryHistory> getAllUserMessages(
@@ -202,10 +226,16 @@ class _FakeConversationRepository extends EdenAiConversationRepository {
 
   @override
   Future<void> createConversation(EdenConversation conversation,
-      {EdenAiPerformanceTrace? trace}) async {
+      {EdenAiPerformanceTrace? trace, bool syncCloud = true}) async {
+    createConversationSyncCloudValues.add(syncCloud);
     if (failConversationCreate) {
       throw StateError('local conversation store unavailable');
     }
+  }
+
+  @override
+  Future<void> syncPendingChanges({EdenAiPerformanceTrace? trace}) async {
+    if (pendingSync case final sync?) await sync();
   }
 
   @override
@@ -248,6 +278,7 @@ EdenAiChatController _createController(
         EdenAiGateway? gateway,
         BibleContextRetriever? retriever,
         BibleCitationResolver? citationResolver,
+        EdenAiConversationRepository? conversationRepository,
         String? contextLabel,
         String? passageContext,
         String? passageTranslation,
@@ -259,16 +290,17 @@ EdenAiChatController _createController(
       gateway: gateway ?? _FakeGateway(failAfterToken: failAfterToken),
       contextBuilder: AIContextBuilder(retriever ?? _EmptyRetriever()),
       citationResolver: citationResolver ?? _FakeCitationResolver(),
-      conversationRepository: _FakeConversationRepository(
-        failAssistantSave: failAssistantSave,
-        failConversationCreate: failConversationCreate,
-        messageRows: conversationMessages,
-        memoryHistory: memoryHistory ??
-            const EdenAiMemoryHistory(
-              messages: [],
-              isCloudComplete: true,
-            ),
-      ),
+      conversationRepository: conversationRepository ??
+          _FakeConversationRepository(
+            failAssistantSave: failAssistantSave,
+            failConversationCreate: failConversationCreate,
+            messageRows: conversationMessages,
+            memoryHistory: memoryHistory ??
+                const EdenAiMemoryHistory(
+                  messages: [],
+                  isCloudComplete: true,
+                ),
+          ),
       studyRepository: _FakeStudyRepository(),
       contextLabel: contextLabel,
       passageContext: passageContext,
@@ -521,8 +553,36 @@ void main() {
     expect(controller.state.messages.last.status, EdenAiMessageStatus.complete);
     expect(
         controller.state.messages.last.text, 'Jesus Christ is the Son of God.');
+    expect(
+      controller.state.messages.last.persistenceWarning,
+      'This response could not be saved on this device.',
+    );
     expect(controller.state.researchTrail, contains('Response completed'));
     expect(controller.state.errorMessage, isNull);
+  });
+
+  test('server persistence failure does not fail a completed answer', () async {
+    final controller = _createController(
+      gateway: _FakeGateway(
+        completionPersistenceStatus: EdenAiPersistenceStatus.unknown,
+      ),
+    );
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+
+    await controller.submit('Who is Jesus Christ?');
+
+    expect(controller.state.messages.last.status, EdenAiMessageStatus.complete);
+    expect(
+        controller.state.messages.last.text, 'Jesus Christ is the Son of God.');
+    expect(
+      controller.state.messages.last.persistenceWarning,
+      'This answer was generated, but Eden AI could not confirm that it was saved.',
+    );
+    expect(controller.state.errorMessage, isNull);
+    await controller.retryLast();
+    expect(controller.state.messages.where((message) => !message.fromUser),
+        hasLength(1));
   });
 
   test('stream failure keeps the existing failed-response behavior', () async {
@@ -579,6 +639,29 @@ void main() {
     expect(
       controller.state.errorMessage,
       'Eden AI could not finish generating the response. Any text shown may be incomplete.',
+    );
+  });
+
+  test('keeps an explicit incomplete terminal distinct from generation failure',
+      () async {
+    final controller = _createController(
+      gateway: _FakeGateway(
+        failureStage: 'provider_generation',
+        failureOutcome: EdenAiTerminalOutcome.incomplete,
+      ),
+    );
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+
+    await controller.submit('Explain this topic.');
+
+    expect(
+      controller.state.messages.last.status,
+      EdenAiMessageStatus.incomplete,
+    );
+    expect(
+      controller.state.errorMessage,
+      const EdenAiIncompleteException().message,
     );
   });
 
@@ -650,6 +733,75 @@ void main() {
     expect(controller.state.messages.last.status, EdenAiMessageStatus.complete);
   });
 
+  test('replaces provisional study text with the completed answer', () async {
+    final gateway = _FakeGateway(
+      provisionalResponseText: 'Draft awaiting validation.',
+      responseText: 'Final validated answer.',
+      holdAfterProvisional: true,
+    );
+    final controller = _createController(gateway: gateway);
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+    controller.setMode(EdenAiMode.study);
+
+    final submission = controller.submit('Explain this Bible study question.');
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+
+    expect(controller.state.messages.last.text, 'Draft awaiting validation.');
+    expect(controller.state.messages.last.isProvisional, isTrue);
+    expect(
+      controller.state.messages.last.status,
+      EdenAiMessageStatus.streaming,
+    );
+
+    gateway.completionGate.complete();
+    await submission;
+
+    expect(controller.state.messages.last.text, 'Final validated answer.');
+    expect(controller.state.messages.last.isProvisional, isFalse);
+    expect(controller.state.messages.last.status, EdenAiMessageStatus.complete);
+  });
+
+  test('new conversation cloud sync does not block provisional text', () async {
+    final syncStarted = Completer<void>();
+    final syncGate = Completer<void>();
+    final repository = _FakeConversationRepository(
+      failAssistantSave: false,
+      pendingSync: () {
+        syncStarted.complete();
+        return syncGate.future;
+      },
+    );
+    final gateway = _FakeGateway(
+      createdConversationId: 'new-conversation',
+      provisionalResponseText: 'Draft awaiting validation.',
+      responseText: 'Final validated answer.',
+      holdAfterProvisional: true,
+    );
+    final controller = _createController(
+      gateway: gateway,
+      conversationRepository: repository,
+      initialConversationId: null,
+    );
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+    controller.setMode(EdenAiMode.study);
+
+    final submission = controller.submit('Explain this Bible study question.');
+    await syncStarted.future;
+    await Future<void>.delayed(Duration.zero);
+    final visibleDraft = controller.state.messages.last.text;
+    final isProvisional = controller.state.messages.last.isProvisional;
+
+    syncGate.complete();
+    gateway.completionGate.complete();
+    await submission;
+
+    expect(visibleDraft, 'Draft awaiting validation.');
+    expect(isProvisional, isTrue);
+    expect(repository.createConversationSyncCloudValues, [false]);
+  });
+
   test('stream ending without completion fails the assistant response',
       () async {
     final controller = _createController(
@@ -660,9 +812,26 @@ void main() {
 
     await controller.submit('Who is Jesus Christ?');
 
-    expect(controller.state.messages.last.status, EdenAiMessageStatus.failed);
     expect(
-        controller.state.errorMessage, const EdenAiServerException().message);
+        controller.state.messages.last.status, EdenAiMessageStatus.incomplete);
+    expect(
+      controller.state.errorMessage,
+      const EdenAiIncompleteException().message,
+    );
+  });
+
+  test('final answer event replaces streamed text instead of appending',
+      () async {
+    final controller = _createController(
+      gateway: _FakeGateway(finalAnswerText: 'Validated final answer.'),
+    );
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+
+    await controller.submit('Explain this topic.');
+
+    expect(controller.state.messages.last.status, EdenAiMessageStatus.complete);
+    expect(controller.state.messages.last.text, 'Validated final answer.');
   });
 
   test('continues generation when local Bible retrieval is unavailable',
@@ -1008,7 +1177,8 @@ void main() {
 
     controller.cancelGeneration();
     expect(controller.state.isLoading, isFalse);
-    expect(controller.state.messages.last.status, EdenAiMessageStatus.failed);
+    expect(
+        controller.state.messages.last.status, EdenAiMessageStatus.cancelled);
     expect(
       controller.state.errorMessage,
       'Eden AI question was cancelled.',
@@ -1018,7 +1188,8 @@ void main() {
     await submission;
 
     expect(controller.state.messages.last.text, 'Partial response');
-    expect(controller.state.messages.last.status, EdenAiMessageStatus.failed);
+    expect(
+        controller.state.messages.last.status, EdenAiMessageStatus.cancelled);
     expect(controller.state.isLoading, isFalse);
   });
 }

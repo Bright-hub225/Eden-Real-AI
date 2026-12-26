@@ -66,6 +66,30 @@ export class ProviderEmptyResponseError extends Error {
   }
 }
 
+export class ProviderIncompleteResponseError extends Error {
+  readonly provider = 'openai-compatible';
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly hasApiKey: boolean;
+  readonly reason: string;
+
+  constructor(
+    baseUrl: string,
+    model: string,
+    hasApiKey: boolean,
+    reason: string,
+  ) {
+    super('AI provider response ended before completion');
+    this.name = 'ProviderIncompleteResponseError';
+    this.baseUrl = baseUrl;
+    this.model = model;
+    this.hasApiKey = hasApiKey;
+    this.reason = /^[A-Za-z0-9_-]{1,40}$/.test(reason)
+      ? reason
+      : 'unknown_finish_reason';
+  }
+}
+
 export async function streamProviderAnswer(
   messages: ChatMessage[],
   config: ProviderConfig,
@@ -196,7 +220,15 @@ export async function streamProviderAnswer(
     let completed = false;
     const streamStartedAt = performance.now();
     try {
-      for await (const event of parseOpenAiStream(response.body!)) {
+      for await (const event of parseOpenAiStream(
+        response.body!,
+        (reason) => new ProviderIncompleteResponseError(
+          baseUrl,
+          model,
+          hasApiKey,
+          reason,
+        ),
+      )) {
         if (event.type === 'token' && event.text.length > 0) {
           sawToken = true;
           const tokenAt = performance.now();
@@ -236,26 +268,55 @@ export async function streamProviderAnswer(
   })();
 }
 
-export async function* parseOpenAiStream(body: ReadableStream<Uint8Array>): AsyncIterable<ProviderStreamEvent> {
+export async function* parseOpenAiStream(
+  body: ReadableStream<Uint8Array>,
+  incompleteError: (reason: string) => Error = (reason) =>
+    new ProviderIncompleteResponseError('', '', false, reason),
+): AsyncIterable<ProviderStreamEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let sawDone = false;
+  let bodyEnded = false;
   const markDone = () => {
     sawDone = true;
   };
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      let result: ReadableStreamReadResult<Uint8Array>;
+      try {
+        result = await reader.read();
+      } catch (error) {
+        const timedOut = error instanceof Error &&
+          (error.name === 'AbortError' || error.name === 'TimeoutError');
+        throw incompleteError(timedOut ? 'provider_timeout' : 'stream_interrupted');
+      }
+      const { done, value } = result;
+      if (done) {
+        bodyEnded = true;
+        break;
+      }
       buffer += decoder.decode(value, { stream: true }).replaceAll('\r\n', '\n');
-      yield* parseCompleteOpenAiEvents(buffer, markDone);
+      yield* parseCompleteOpenAiEvents(
+        buffer,
+        markDone,
+        () => sawDone,
+        incompleteError,
+      );
       buffer = getIncompleteOpenAiEvent(buffer);
+      if (sawDone) break;
     }
-    buffer += decoder.decode().replaceAll('\r\n', '\n');
-    if (buffer.trim()) yield* parseOpenAiEvent(buffer, markDone);
-    if (!sawDone) throw new Error('AI provider stream ended before [DONE]');
+    if (bodyEnded) {
+      buffer += decoder.decode().replaceAll('\r\n', '\n');
+      if (buffer.trim()) {
+        yield* parseOpenAiEvent(buffer, markDone, incompleteError);
+      }
+    }
+    if (!sawDone) throw incompleteError('missing_done');
   } finally {
+    if (!bodyEnded) {
+      await reader.cancel().catch(() => undefined);
+    }
     reader.releaseLock();
   }
 }
@@ -263,10 +324,17 @@ export async function* parseOpenAiStream(body: ReadableStream<Uint8Array>): Asyn
 function* parseCompleteOpenAiEvents(
   buffer: string,
   onDone: () => void,
+  isDone: () => boolean,
+  incompleteError: (reason: string) => Error,
 ): Iterable<ProviderStreamEvent> {
   let separatorIndex = buffer.indexOf('\n\n');
   while (separatorIndex >= 0) {
-    yield* parseOpenAiEvent(buffer.slice(0, separatorIndex), onDone);
+    yield* parseOpenAiEvent(
+      buffer.slice(0, separatorIndex),
+      onDone,
+      incompleteError,
+    );
+    if (isDone()) return;
     buffer = buffer.slice(separatorIndex + 2);
     separatorIndex = buffer.indexOf('\n\n');
   }
@@ -280,6 +348,7 @@ function getIncompleteOpenAiEvent(buffer: string): string {
 function* parseOpenAiEvent(
   event: string,
   onDone: () => void,
+  incompleteError: (reason: string) => Error,
 ): Iterable<ProviderStreamEvent> {
   const data = event
     .split('\n')
@@ -312,6 +381,10 @@ function* parseOpenAiEvent(
   const choice = firstChoice && typeof firstChoice === 'object' && !Array.isArray(firstChoice)
     ? firstChoice as Record<string, unknown>
     : undefined;
+  const finishReason = choice?.finish_reason;
+  if (typeof finishReason === 'string' && finishReason !== 'stop') {
+    throw incompleteError(finishReason);
+  }
   const delta = choice?.delta && typeof choice.delta === 'object' && !Array.isArray(choice.delta)
     ? choice.delta as Record<string, unknown>
     : undefined;

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { AuthenticationError, verifySupabaseToken } from './auth.js';
 import type { GatewayConfig } from './config.js';
-import { ProviderEmptyResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
+import { ProviderEmptyResponseError, ProviderIncompleteResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
 import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
 import { extractUploadedDocuments } from './document_extraction.js';
 import { AccessDeniedError, createRequestId, InvestigationRevisionConflictError, isPostgresInteger, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageErrorCode, type UsageRecord } from './persistence.js';
@@ -69,10 +69,9 @@ import {
   withProviderStage,
   withRequestPerformanceTelemetry,
 } from './performance_telemetry.js';
+import { createSemanticTaskPlan } from './semantic_intelligence.js';
 
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
-const PROVIDER_CONCURRENCY_LIMIT = 2;
-const REQUESTS_PER_MINUTE_LIMIT = 20;
 const MAX_WORKFLOW_DURATION_MS = 300_000;
 // Permit several evidence-driven revisions without letting the gap loop dominate a request.
 const MAX_RESEARCH_REVISION_ITERATIONS = 3;
@@ -143,7 +142,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           }
         })();
       });
-  const limiter = new InMemoryRateLimiter();
+  const limiter = new InMemoryRateLimiter({
+    maxConcurrentRequests: config.maxConcurrentRequests,
+    maxConcurrentRequestsPerUser: config.maxConcurrentRequestsPerUser ?? 2,
+    requestsPerMinutePerUser: config.requestsPerMinutePerUser ?? 20,
+  });
   return createServer((request, response) => {
     setCors(response, config.edenAllowedOrigin);
     if (request.method === 'OPTIONS') return response.end();
@@ -181,6 +184,21 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     let firstTokenMs: number | null = null;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let failureStage = 'authentication';
+    let terminalEventSent = false;
+    let acceptedAnswer: string | undefined;
+    let finalAnswerDelivered = false;
+    let answerPersistenceStatus = 'unknown';
+    let researchPersistenceStatus = 'not_required';
+    let citationPersistenceFailed = false;
+    const sendTerminalEvent = (event: Record<string, unknown>): boolean => {
+      if (terminalEventSent || response.destroyed || response.writableEnded) {
+        return false;
+      }
+      writeEvent(response, event);
+      terminalEventSent = true;
+      response.end();
+      return true;
+    };
 
     return withRequestPerformanceTelemetry(telemetry, async () => {
     recordRequestStage('request_received', undefined, {
@@ -192,14 +210,23 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         () => authenticate(request.headers.authorization ?? null, config),
       );
       userId = user.id;
-      if (!limiter.acquire(userId)) throw new RateLimitError();
+      if (!limiter.acquire(userId)) {
+        recordRequestStage('request_admission_rejected', undefined, {
+          activeRequestCount: limiter.activeRequestCount,
+        });
+        throw new RateLimitError();
+      }
       acquired = true;
+      recordRequestStage('request_admission_acquired', undefined, {
+        activeRequestCount: limiter.activeRequestCount,
+      });
       failureStage = 'request_validation';
       edenRequest = await measureRequestStage(
         'request_validation_completed',
         async () => parseEdenRequest(await readJson(request)),
       );
       if (!edenRequest) throw new Error('Request validation did not produce an Eden request');
+      answerPersistenceStatus = edenRequest.incognito ? 'not_required' : 'unknown';
       const deterministicPlanningStartedAt = performance.now();
       let workflowPlan = createWorkflowPlan(edenRequest);
       recordRequestStage(
@@ -350,11 +377,22 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         userId,
         edenRequest!,
       );
-      researchSessionId = await dependencies.persistence.startResearch(
-        userId,
-        edenRequest,
-        conversationId,
-      );
+      const canSkipInvestigationSetup =
+        edenRequest.mode === 'ask' &&
+        !edenRequest.resumeInvestigationId &&
+        (
+          isLowRiskSimpleAsk(edenRequest, workflowPlan) ||
+          isLowRiskSimpleFollowUpAsk(edenRequest, workflowPlan)
+        );
+      const shouldInitializeInvestigation = !canSkipInvestigationSetup;
+      researchSessionId = shouldInitializeInvestigation
+        ? await dependencies.persistence.startResearch(
+          userId,
+          edenRequest,
+          conversationId,
+        )
+        : null;
+      researchPersistenceStatus = researchSessionId ? 'saved' : 'not_required';
       if (researchSessionId) {
         const checkpoint = await dependencies.persistence.loadInvestigation(
           userId,
@@ -413,6 +451,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         performance.now() - setupStartedAt,
         {
           mode: edenRequest.mode,
+          investigationSetupSkipped: !shouldInitializeInvestigation,
           conversationType: edenRequest.incognito
             ? 'incognito'
             : conversationId
@@ -582,6 +621,15 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       });
       let sourceLookup = await sourceLookupRequest;
       if (abort.signal.aborted) {
+        requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
+        sendTerminalEvent({
+          type: 'error',
+          outcome: workflowTimedOut ? 'incomplete' : 'cancelled',
+          message: workflowTimedOut
+            ? 'Eden AI stopped before completing the answer.'
+            : 'Eden AI request was cancelled.',
+          stage: failureStage,
+        });
         await checkpointInvestigationInterruption(
           dependencies.persistence,
           userId,
@@ -594,7 +642,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ? 'The gateway workflow deadline elapsed before retrieval completed.'
             : 'The request was cancelled before retrieval completed.',
         );
-        response.end();
         return;
       }
       const taskCategory = taskUnderstanding?.taskCategory ??
@@ -879,6 +926,15 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         },
       );
       if (abort.signal.aborted) {
+        requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
+        sendTerminalEvent({
+          type: 'error',
+          outcome: workflowTimedOut ? 'incomplete' : 'cancelled',
+          message: workflowTimedOut
+            ? 'Eden AI stopped before completing the answer.'
+            : 'Eden AI request was cancelled.',
+          stage: failureStage,
+        });
         await checkpointInvestigationInterruption(
           dependencies.persistence,
           userId,
@@ -891,7 +947,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             ? 'The gateway workflow deadline elapsed during retrieval.'
             : 'The request was cancelled during retrieval.',
         );
-        response.end();
         return;
       }
       if (investigation && investigationStageId) {
@@ -1010,7 +1065,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         mode: edenRequest.mode,
         providerStage: 'answer_generation',
       });
-      const streamSimpleAskLive = isLowRiskSimpleAsk(edenRequest);
+      const lowRiskDirectAsk = isLowRiskSimpleAsk(edenRequest, workflowPlan) ||
+        isLowRiskSimpleFollowUpAsk(edenRequest, workflowPlan);
+      const streamSimpleAskLive = lowRiskDirectAsk;
+      const streamProvisionalAnswer = !streamSimpleAskLive;
       const tokens = await measureRequestStage(
         'provider_request_setup',
         () => providerForStage('answer_generation', requestUsage)(
@@ -1032,11 +1090,24 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       providerSetupMs = providerStreamReadyAt - generationStartedAt;
 
       let generatedAnswer = '';
+      let provisionalAnswerStarted = false;
+      let liveAnswerStreamed = false;
       for await (const event of tokens) {
         if (event.type === 'token') {
           generatedAnswer += event.text;
           if (streamSimpleAskLive) {
-            writeEvent(response, { type: 'token', text: event.text });
+            if (!writeEvent(response, { type: 'token', text: event.text })) {
+              await waitForResponseDrain(response, abort.signal);
+            }
+            if (event.text.length > 0) liveAnswerStreamed = true;
+          } else if (streamProvisionalAnswer) {
+            if (!writeEvent(response, { type: 'draft_token', text: event.text })) {
+              await waitForResponseDrain(response, abort.signal);
+            }
+            if (!provisionalAnswerStarted && event.text.length > 0) {
+              provisionalAnswerStarted = true;
+              recordRequestStage('backend_first_provisional_token_emitted');
+            }
           }
         }
       }
@@ -1075,11 +1146,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         { evidenceCount: evidence.length },
         requestId,
       );
-      if (!isLowRiskSimpleAsk(edenRequest)) {
+      if (!lowRiskDirectAsk) {
         workflowBudget.claimProviderCall('answer_review');
       }
       let review: Awaited<ReturnType<typeof runAnswerReview>>;
-      if (isLowRiskSimpleAsk(edenRequest)) {
+      if (lowRiskDirectAsk) {
         review = {
           result: {
             available: false,
@@ -1146,6 +1217,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         studyFormatViolations.length > 0;
       let candidateNotAccepted = false;
       if (shouldCorrect) {
+        failureStage = 'answer_correction';
         const correctionReview = withCorrectionIssue(
           review.result,
           unknownMarkers,
@@ -1196,6 +1268,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             {},
             requestId,
           );
+          failureStage = 'answer_re_review';
           await emitResearch(
             response,
             dependencies.persistence,
@@ -2000,8 +2073,28 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         }
       }
       const selectedFinalAnswer = currentAcceptedAnswer;
-      failureStage = 'response_persistence';
+      acceptedAnswer = selectedFinalAnswer;
+      failureStage = 'response_delivery';
       if (conversationId) writeEvent(response, { type: 'conversation', id: conversationId });
+
+      const finalAnswerEvent = streamSimpleAskLive &&
+          selectedFinalAnswer === generatedAnswer &&
+          liveAnswerStreamed
+        ? null
+        : streamSimpleAskLive
+          ? 'final_answer'
+          : 'token';
+      if (finalAnswerEvent) {
+        writeEvent(response, {
+          type: finalAnswerEvent,
+          text: selectedFinalAnswer,
+        });
+      }
+      finalAnswerDelivered = finalAnswerEvent !== null || liveAnswerStreamed;
+      recordRequestStage('backend_final_answer_emitted', undefined, {
+        eventType: finalAnswerEvent ?? 'token',
+      });
+      failureStage = 'response_persistence';
 
       if (conversationId) {
         const storedAnswer = attachSourceBundle(
@@ -2019,6 +2112,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             edenRequest.mode,
             config.openAiModel,
           );
+          answerPersistenceStatus = 'saved';
         } else {
           const assistantMessageId = await dependencies.persistence.saveMessage(
             userId,
@@ -2032,29 +2126,77 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               ...(sourceLookup.checkedAt ? { sourcesCheckedAt: sourceLookup.checkedAt } : {}),
             },
           );
-          await persistReviewedCitations(
-            dependencies.persistence,
-            userId,
-            assistantMessageId,
-            review.result,
-            evidence,
-          );
+          answerPersistenceStatus = 'saved';
+          try {
+            await persistReviewedCitations(
+              dependencies.persistence,
+              userId,
+              assistantMessageId,
+              review.result,
+              evidence,
+            );
+          } catch (error) {
+            citationPersistenceFailed = true;
+            researchPersistenceStatus = 'failed';
+            console.error(JSON.stringify({
+              type: 'persistence_failure',
+              requestId,
+              stage: 'citation_persistence',
+              errorName: error instanceof Error ? error.name : 'UnknownError',
+            }));
+          }
         }
       }
-      await Promise.all(researchEventWrites);
-      if (investigationStatus === 'completed' && investigation) {
+      try {
+        await Promise.all(researchEventWrites);
+      } catch (error) {
+        researchPersistenceStatus = 'failed';
+        console.error(JSON.stringify({
+          type: 'research_event_persistence_failure',
+          requestId,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        }));
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'investigation_persistence_failed',
+          {
+            ...(investigation ? { investigationId: investigation.id } : {}),
+            status: 'partially_completed',
+          },
+          requestId,
+        );
+      }
+      const investigationToFinalize = investigation;
+      if (investigationStatus === 'completed' &&
+          investigationToFinalize &&
+          !citationPersistenceFailed) {
         if (abort.signal.aborted) {
           throw abort.signal.reason instanceof Error
             ? abort.signal.reason
             : new Error('Research finalization was cancelled');
         }
-        investigationRevision = await dependencies.persistence.finalizeResearch(
-          userId,
-          researchSessionId,
-          investigation,
-          investigationItems(investigation),
-          investigationRevision,
-        );
+        failureStage = 'research_persistence';
+        try {
+          investigationRevision = await dependencies.persistence.finalizeResearch(
+            userId,
+            researchSessionId,
+            investigationToFinalize,
+            investigationItems(investigationToFinalize),
+            investigationRevision,
+          );
+          researchPersistenceStatus = 'saved';
+        } catch (error) {
+          researchPersistenceStatus = 'failed';
+          console.error(JSON.stringify({
+            type: 'persistence_failure',
+            requestId,
+            stage: 'research_finalization',
+            errorName: error instanceof Error ? error.name : 'UnknownError',
+          }));
+        }
       }
       // Usage events are telemetry, not part of answer or Research-state durability.
       try {
@@ -2081,16 +2223,14 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           ...details,
         }));
       }
+      failureStage = 'response_delivery';
       if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
       tokenCount = 1;
       console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs }));
-      if (!isLowRiskSimpleAsk(edenRequest)) {
-        writeEvent(response, { type: 'token', text: selectedFinalAnswer });
-      }
-      recordRequestStage('backend_final_answer_emitted', undefined, {
-        eventType: 'token',
-      });
-      if (investigationStatus === 'completed' && investigation) {
+      if (investigationStatus === 'completed' &&
+          investigationToFinalize &&
+          researchPersistenceStatus === 'saved' &&
+          !citationPersistenceFailed) {
         await emitResearch(
           response,
           dependencies.persistence,
@@ -2098,13 +2238,13 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           researchSessionId,
           'investigation_checkpoint_saved',
           {
-            investigationId: investigation.id,
-            status: investigation.status,
-            stageCount: investigation.stages.length,
-            evidenceCount: investigation.evidence.length,
-            findingCount: investigation.findings.length,
-            unresolvedQuestionCount: investigation.unresolvedQuestions.length,
-            completionRationale: investigation.completionRationale,
+            investigationId: investigationToFinalize.id,
+            status: investigationToFinalize.status,
+            stageCount: investigationToFinalize.stages.length,
+            evidenceCount: investigationToFinalize.evidence.length,
+            findingCount: investigationToFinalize.findings.length,
+            unresolvedQuestionCount: investigationToFinalize.unresolvedQuestions.length,
+            completionRationale: investigationToFinalize.completionRationale,
             revision: investigationRevision,
           },
           requestId,
@@ -2117,20 +2257,122 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         researchSessionId,
         'generation_completed',
         {
-          investigationStatus: investigationStatus ?? 'in_progress',
+          status: researchPersistenceStatus === 'failed'
+            ? 'partially_completed'
+            : investigationStatus ?? 'in_progress',
+          investigationStatus: researchPersistenceStatus === 'failed'
+            ? 'partially_completed'
+            : investigationStatus ?? 'in_progress',
           answerGenerationIsNotInvestigationCompletion: true,
         },
         requestId,
       );
-      requestStatus.value = 'completed';
-      writeEvent(response, { type: 'completed' });
-      recordRequestStage('backend_completion_event_emitted', undefined, {
-        eventType: 'completed',
+      requestStatus.value = answerPersistenceStatus === 'unknown'
+        ? 'completed_with_persistence_warning'
+        : 'completed';
+      const terminalDelivered = sendTerminalEvent({
+        type: 'completed',
+        ...(answerPersistenceStatus !== 'saved' &&
+                answerPersistenceStatus !== 'not_required'
+            ? {'persistenceStatus': answerPersistenceStatus}
+            : {}),
+        ...(researchPersistenceStatus === 'failed'
+            ? {'researchPersistenceStatus': 'failed'}
+            : {}),
       });
-      response.end();
+      if (terminalDelivered) {
+        recordRequestStage('backend_completion_event_emitted', undefined, {
+          eventType: 'completed',
+        });
+      } else {
+        requestStatus.value = 'disconnected';
+        recordRequestStage('backend_terminal_event_not_delivered', undefined, {
+          outcome: 'disconnected',
+        });
+      }
     } catch (error) {
-      if ((!workflowTimedOut && abort.signal.aborted) || response.destroyed) {
-        requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
+      const completeAnswerAvailable = acceptedAnswer !== undefined &&
+        finalAnswerDelivered;
+      if (completeAnswerAvailable &&
+          !response.destroyed &&
+          !response.writableEnded) {
+        requestStatus.value = answerPersistenceStatus === 'unknown'
+          ? 'completed_with_persistence_warning'
+          : 'completed';
+        console.error(JSON.stringify({
+          type: 'post_answer_processing_failure',
+          requestId,
+          stage: failureStage,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        }));
+        if (userId) {
+          try {
+            void emitResearch(
+              response,
+              dependencies.persistence,
+              userId,
+              researchSessionId,
+              'generation_completed',
+              {
+                status: 'partially_completed',
+                investigationStatus: 'partially_completed',
+                answerGenerationIsNotInvestigationCompletion: true,
+              },
+              requestId,
+            );
+          } catch (eventError) {
+            console.error(JSON.stringify({
+              type: 'response_completion_event_failure',
+              requestId,
+              errorName: eventError instanceof Error
+                ? eventError.name
+                : 'UnknownError',
+            }));
+          }
+        }
+        const terminalDelivered = sendTerminalEvent({
+          type: 'completed',
+          ...(answerPersistenceStatus !== 'saved' &&
+                  answerPersistenceStatus !== 'not_required'
+              ? {'persistenceStatus': answerPersistenceStatus}
+              : {}),
+          ...(researchPersistenceStatus === 'failed'
+              ? {'researchPersistenceStatus': 'failed'}
+              : {}),
+        });
+        if (terminalDelivered) {
+          recordRequestStage('backend_completion_event_emitted', undefined, {
+            eventType: 'completed',
+            persistenceStatus: answerPersistenceStatus,
+          });
+        } else {
+          requestStatus.value = 'disconnected';
+          recordRequestStage('backend_terminal_event_not_delivered', undefined, {
+            outcome: 'disconnected',
+          });
+        }
+        return;
+      }
+
+      if ((!workflowTimedOut && abort.signal.aborted) ||
+          workflowTimedOut ||
+          response.destroyed ||
+          response.writableEnded) {
+        requestStatus.value = workflowTimedOut
+          ? 'timeout'
+          : abort.signal.aborted
+            ? 'cancelled'
+            : 'disconnected';
+        if (!response.destroyed && !response.writableEnded) {
+          sendTerminalEvent({
+            type: 'error',
+            outcome: workflowTimedOut ? 'incomplete' : 'cancelled',
+            message: workflowTimedOut
+              ? 'Eden AI stopped before completing the answer.'
+              : 'Eden AI request was cancelled.',
+            stage: failureStage,
+          });
+        }
         recordRequestStage('request_cancelled', undefined, {
           status: requestStatus.value,
         });
@@ -2152,21 +2394,46 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               ? 'The request was cancelled.'
               : `The request ended at ${failureStage}.`,
         );
-        if (!response.destroyed && !response.writableEnded) response.end();
         return;
       }
-      requestStatus.value = 'failed';
-      recordRequestStage('request_failed', undefined, {
+
+      const providerTimedOut = error instanceof Error &&
+        (error.name === 'AbortError' || error.name === 'TimeoutError');
+      const wrappedProviderTimeout = error instanceof ProviderRequestError &&
+        (error.errorName === 'AbortError' ||
+          error.errorName === 'TimeoutError');
+      const incomplete = error instanceof ProviderIncompleteResponseError ||
+        workflowTimedOut ||
+        (failureStage === 'provider_generation' &&
+          (providerTimedOut || wrappedProviderTimeout));
+      requestStatus.value = incomplete ? 'incomplete' : 'failed';
+      recordRequestStage(incomplete ? 'request_incomplete' : 'request_failed', undefined, {
         errorCategory: failureStage,
+        outcome: incomplete ? 'incomplete' : 'failed',
         attemptedModelCalls: requestUsage.attemptedModelCalls,
         successfulModelCalls: requestUsage.successfulModelCalls,
         failedModelCalls: requestUsage.failedModelCalls,
         timedOutModelCalls: requestUsage.timedOutModelCalls,
         retriedModelCalls: requestUsage.retriedModelCalls,
-        stageStatus: 'failed',
+        stageStatus: incomplete ? 'incomplete' : 'failed',
       });
-      const safeMessage = 'Eden AI generation failed.';
+      const safeMessage = incomplete
+        ? 'Eden AI stopped before completing the answer. Any text shown may be incomplete.'
+        : 'Eden AI generation failed.';
       logProviderFailure(error, requestId, config, failureStage);
+      if (response.headersSent) {
+        sendTerminalEvent({
+          type: 'error',
+          outcome: incomplete ? 'incomplete' : 'failed',
+          message: safeMessage,
+          stage: failureStage,
+        });
+      } else {
+        writeJson(response, statusForError(error), {
+          error: publicError(error),
+          errorCode: failureStage,
+        });
+      }
       if (userId) {
         await checkpointInvestigationInterruption(
           dependencies.persistence,
@@ -2192,24 +2459,13 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           requestUsage,
         );
       }
-      if (response.headersSent) {
-        writeEvent(response, {
-          type: 'error',
-          message: safeMessage,
-          stage: failureStage,
-        });
-        response.end();
-        return;
-      }
-      writeJson(response, statusForError(error), {
-        error: publicError(error),
-        errorCode: failureStage,
-      });
     } finally {
       if (heartbeat) clearInterval(heartbeat);
       if (workflowTimeout) clearTimeout(workflowTimeout);
       if (acquired && userId) limiter.release(userId);
-      if (requestStatus.value === 'failed' && abort.signal.aborted) {
+      if (requestStatus.value === 'failed' &&
+          !terminalEventSent &&
+          abort.signal.aborted) {
         requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
         recordRequestStage('request_cancelled', undefined, {
           status: requestStatus.value,
@@ -2219,7 +2475,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         'request_completed',
         performance.now() - requestMonotonicStartedAt,
         {
-          success: requestStatus.value === 'completed',
+          success: requestStatus.value === 'completed' ||
+            requestStatus.value === 'completed_with_persistence_warning',
           status: requestStatus.value,
           providerCallCount: requestUsage.providerCallCount,
           attemptedModelCalls: requestUsage.attemptedModelCalls,
@@ -2260,13 +2517,26 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
         requestId,
         stage,
         provider: error.provider,
-        baseUrl: error.baseUrl,
+        baseUrl: redactPersistenceErrorMessage(error.baseUrl),
         model: error.model,
         hasApiKey: error.hasApiKey,
         status: error.status,
         errorName: error.errorName,
-        errorMessage: error.errorMessage ?? error.message,
+        errorMessage: redactPersistenceErrorMessage(
+          error.errorMessage ?? error.message,
+        ),
       }
+    : error instanceof ProviderIncompleteResponseError
+      ? {
+          requestId,
+          stage,
+          provider: error.provider,
+          baseUrl: redactPersistenceErrorMessage(error.baseUrl),
+          model: error.model,
+          hasApiKey: error.hasApiKey,
+          outcome: 'incomplete',
+          reason: error.reason,
+        }
     : persistenceError
       ? {
           requestId,
@@ -2280,17 +2550,21 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
           requestId,
           stage,
           provider: 'openai-compatible',
-          baseUrl: config.openAiBaseUrl,
+          baseUrl: redactPersistenceErrorMessage(config.openAiBaseUrl),
           model: config.openAiModel,
           hasApiKey: config.openAiApiKey.trim().length > 0,
           errorName: error instanceof Error ? error.name : 'UnknownError',
-          errorMessage: error instanceof Error ? error.message : 'Unknown provider failure',
+          errorMessage: redactPersistenceErrorMessage(
+            error instanceof Error ? error.message : 'Unknown provider failure',
+          ),
         };
 
   const logType = persistenceError
     ? 'persistence_failure'
     : error instanceof ProviderRequestError
       ? 'provider_failure'
+      : error instanceof ProviderIncompleteResponseError
+        ? 'provider_incomplete'
       : 'request_failure';
 
   console.error(JSON.stringify({
@@ -2336,7 +2610,7 @@ function redactPersistenceErrorMessage(message: string): string {
     .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted email]')
     .replace(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b/gi, '[redacted id]')
     .replace(/\+?\d[\d ().-]{8,}\d/g, '[redacted number]')
-    .replace(/(["']?\b(?:password|passphrase|access[_-]?token|refresh[_-]?token|api[_-]?key|secret)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, '$1[redacted]')
+    .replace(/(["']?\b(?:password|passphrase|access[_-]?token|refresh[_-]?token|api[_-]?key|authorization|secret)["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi, '$1[redacted]')
     .replace(/\bKey\s+(\([^)]*\)=)\([^)]*\)/gi, 'Key $1([redacted])')
     .slice(0, 500);
 }
@@ -2405,8 +2679,13 @@ function workflowProgressFor(
   }
 }
 
-export function isLowRiskSimpleAsk(request: EdenRequest): boolean {
+export function isLowRiskSimpleAsk(
+  request: EdenRequest,
+  workflowPlan?: WorkflowPlan,
+): boolean {
+  if (workflowPlan?.requiresTaskPlanning) return false;
   if (request.mode !== 'ask') return false;
+  if (request.resumeInvestigationId) return false;
   if (request.attachments?.length || request.context?.length || request.externalSources?.length || request.previousMessages?.length) {
     return false;
   }
@@ -2429,6 +2708,74 @@ export function isLowRiskSimpleAsk(request: EdenRequest): boolean {
     return false;
   }
   return true;
+}
+
+export function isLowRiskSimpleFollowUpAsk(
+  request: EdenRequest,
+  workflowPlan: WorkflowPlan,
+): boolean {
+  if (
+    request.mode !== 'ask' ||
+    workflowPlan.requiresTaskPlanning ||
+    request.depth === 'deep' ||
+    request.resumeInvestigationId ||
+    request.replaceSequenceNumber !== undefined ||
+    request.attachments?.length ||
+    request.context?.length ||
+    request.externalSources?.length ||
+    request.bibleRetrievalFailed ||
+    request.researchRetrievalFailed ||
+    (request.bibleRetrievalStatus !== undefined &&
+      request.bibleRetrievalStatus !== 'not_requested')
+  ) {
+    return false;
+  }
+
+  const previousUserMessages = (request.previousMessages ?? [])
+    .filter((message) => message.role === 'user');
+  if (previousUserMessages.length === 0) return false;
+
+  const requestWithoutHistory = { ...request, previousMessages: [] };
+  if (!isLowRiskSimpleAsk(requestWithoutHistory, workflowPlan)) return false;
+
+  const semantic = createSemanticTaskPlan(
+    request,
+    request.authoritativeInterpretation,
+    request.conversationState,
+  );
+  if (
+    semantic.intent !== 'follow_up' ||
+    !semantic.followUpTarget ||
+    semantic.clarificationRequired ||
+    semantic.requiresModelAssistance ||
+    semantic.depth === 'deep' ||
+    semantic.topicContinuity !== 'continuing' ||
+    shouldRetrieveSources(
+      'ask',
+      semantic.resolvedQuestion,
+      workflowPlan.requiresCurrentInformation,
+    )
+  ) {
+    return false;
+  }
+
+  const priorSubjects = [
+    ...previousUserMessages.map((message) => message.content),
+    ...(request.conversationState
+      ? [
+        request.conversationState.activeSubject,
+        ...request.conversationState.activeEntities,
+        ...request.conversationState.relatedSubjects,
+      ]
+      : []),
+  ].filter((subject) => subject.trim().length > 0);
+
+  return priorSubjects.every((subject) =>
+    isLowRiskSimpleAsk(
+      { ...requestWithoutHistory, question: subject },
+      workflowPlan,
+    ),
+  );
 }
 
 async function runAnswerReview(
@@ -2649,6 +2996,12 @@ function usageFailureDiagnostics(error: unknown): {
       ...(persistenceError.code && /^[A-Z0-9_]{1,32}$/.test(persistenceError.code)
         ? { diagnosticCode: persistenceError.code }
         : {}),
+    };
+  }
+  if (error instanceof ProviderIncompleteResponseError) {
+    return {
+        errorCode: 'provider_request_failed',
+        diagnosticCode: `INCOMPLETE_${error.reason.replace(/-/g, '_').toUpperCase()}`,
     };
   }
   if (error instanceof ProviderEmptyResponseError) {
@@ -3275,24 +3628,69 @@ class RateLimitError extends Error {
   }
 }
 
+type RateLimiterOptions = {
+  maxConcurrentRequests?: number;
+  maxConcurrentRequestsPerUser: number;
+  requestsPerMinutePerUser: number;
+};
+
+type UserRequestState = {
+  requestTimestamps: number[];
+  activeRequests: number;
+};
+
 class InMemoryRateLimiter {
-  private readonly requests = new Map<string, number[]>();
-  private readonly active = new Map<string, number>();
+  private readonly users = new Map<string, UserRequestState>();
+  private activeRequests = 0;
+  private lastPrunedAt = 0;
+
+  constructor(private readonly options: RateLimiterOptions) {}
+
+  get activeRequestCount(): number {
+    return this.activeRequests;
+  }
 
   acquire(userId: string): boolean {
     const now = Date.now();
-    const recent = (this.requests.get(userId) ?? []).filter((timestamp) => now - timestamp < 60_000);
-    const active = this.active.get(userId) ?? 0;
-    if (active >= PROVIDER_CONCURRENCY_LIMIT || recent.length >= REQUESTS_PER_MINUTE_LIMIT) return false;
-    this.requests.set(userId, [...recent, now]);
-    this.active.set(userId, active + 1);
+    this.pruneExpiredUsers(now);
+    const state = this.users.get(userId);
+    const recent = (state?.requestTimestamps ?? [])
+      .filter((timestamp) => now - timestamp < 60_000);
+    if (
+      (this.options.maxConcurrentRequests !== undefined &&
+        this.activeRequests >= this.options.maxConcurrentRequests) ||
+      (state?.activeRequests ?? 0) >= this.options.maxConcurrentRequestsPerUser ||
+      recent.length >= this.options.requestsPerMinutePerUser
+    ) {
+      return false;
+    }
+    this.users.set(userId, {
+      requestTimestamps: [...recent, now],
+      activeRequests: (state?.activeRequests ?? 0) + 1,
+    });
+    this.activeRequests += 1;
     return true;
   }
 
   release(userId: string): void {
-    const active = this.active.get(userId) ?? 0;
-    if (active <= 1) this.active.delete(userId);
-    else this.active.set(userId, active - 1);
+    const state = this.users.get(userId);
+    if (!state || state.activeRequests === 0) return;
+    state.activeRequests -= 1;
+    this.activeRequests -= 1;
+  }
+
+  private pruneExpiredUsers(now: number): void {
+    if (now - this.lastPrunedAt < 60_000) return;
+    this.lastPrunedAt = now;
+    for (const [userId, state] of this.users) {
+      const requestTimestamps = state.requestTimestamps
+        .filter((timestamp) => now - timestamp < 60_000);
+      if (state.activeRequests === 0 && requestTimestamps.length === 0) {
+        this.users.delete(userId);
+      } else if (requestTimestamps.length !== state.requestTimestamps.length) {
+        this.users.set(userId, { ...state, requestTimestamps });
+      }
+    }
   }
 }
 
@@ -3305,12 +3703,14 @@ function readJson(request: IncomingMessage): Promise<unknown> {
       return;
     }
     let body = '';
+    let bodyBytes = 0;
     let settled = false;
     request.setEncoding('utf8');
     request.on('data', (chunk: string) => {
       if (settled) return;
       body += chunk;
-      if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) {
+      bodyBytes += Buffer.byteLength(chunk, 'utf8');
+      if (bodyBytes > MAX_BODY_BYTES) {
         settled = true;
         request.resume();
         reject(new BodySizeError());
@@ -3324,8 +3724,33 @@ function readJson(request: IncomingMessage): Promise<unknown> {
   });
 }
 
-function writeEvent(response: ServerResponse, event: Record<string, unknown>): void {
-  response.write(`${JSON.stringify(event)}\n`);
+function writeEvent(response: ServerResponse, event: Record<string, unknown>): boolean {
+  if (response.destroyed || response.writableEnded) return false;
+  return response.write(`${JSON.stringify(event)}\n`);
+}
+
+function waitForResponseDrain(
+  response: ServerResponse,
+  signal: AbortSignal,
+): Promise<void> {
+  if (response.destroyed || response.writableEnded ||
+      !response.writableNeedDrain || signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const finish = () => {
+      response.off('drain', finish);
+      response.off('close', finish);
+      response.off('error', finish);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    response.once('drain', finish);
+    response.once('close', finish);
+    response.once('error', finish);
+    signal.addEventListener('abort', finish, { once: true });
+    if (response.destroyed || response.writableEnded || signal.aborted) finish();
+  });
 }
 
 function attachSourceBundle(

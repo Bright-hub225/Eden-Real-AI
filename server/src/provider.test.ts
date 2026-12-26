@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   parseOpenAiStream,
   ProviderEmptyResponseError,
+  ProviderIncompleteResponseError,
   ProviderRequestError,
   streamProviderAnswer,
+  type ProviderStreamEvent,
 } from './provider.js';
 import { NVIDIA_NEMOTRON_MODEL } from './config.js';
 import {
@@ -30,13 +32,40 @@ describe('OpenAI-compatible stream parser', () => {
       },
     });
 
-    const events = [];
+    const events: ProviderStreamEvent[] = [];
     for await (const event of parseOpenAiStream(body)) events.push(event);
     expect(events).toEqual([
       { type: 'token', text: 'Hello' },
       { type: 'token', text: ' world' },
       { type: 'usage', inputTokens: 4, outputTokens: 2 },
     ]);
+  });
+
+  it('stops reading and cancels the body as soon as DONE arrives', async () => {
+    let bodyCancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'data: {"choices":[{"delta":{"content":"Answer."}}]}\n\n' +
+          'data: [DONE]\n\n',
+        ));
+      },
+      cancel() {
+        bodyCancelled = true;
+      },
+    }, { highWaterMark: 0 });
+    const iterator = parseOpenAiStream(body)[Symbol.asyncIterator]();
+
+    await expect(iterator.next()).resolves.toMatchObject({
+      done: false,
+      value: { type: 'token', text: 'Answer.' },
+    });
+    await expect(iterator.next()).resolves.toEqual({
+      done: true,
+      value: undefined,
+    });
+
+    expect(bodyCancelled).toBe(true);
   });
 
   it('measures delayed provider headers, first and last text chunks, and stream completion', async () => {
@@ -51,7 +80,7 @@ describe('OpenAI-compatible stream parser', () => {
           if (chunkIndex === 0) {
             controller.enqueue(
               new TextEncoder().encode(
-                'data: {"choices":[{"delta":{"content":"private answer"}}]}\n\n',
+                'data: {"choices":[{"delta":{"content":"private answer"},"finish_reason":"stop"}]}\n\n',
               ),
             );
             chunkIndex += 1;
@@ -243,10 +272,13 @@ describe('OpenAI-compatible stream parser', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       requestUrl = String(input);
       requestInit = init;
-      return new Response('data: [DONE]\n\n', {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      });
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      );
     });
 
     const events = await streamProviderAnswer(
@@ -280,10 +312,13 @@ describe('OpenAI-compatible stream parser', () => {
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       requestUrl = String(input);
       requestInit = init;
-      return new Response('data: [DONE]\n\n', {
-        status: 200,
-        headers: { 'content-type': 'text/event-stream' },
-      });
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        },
+      );
     });
 
     const events = await streamProviderAnswer(
@@ -329,10 +364,74 @@ describe('OpenAI-compatible stream parser', () => {
       for await (const event of events) received.push(event);
     })();
 
-    await expect(consuming).rejects.toThrow(
-      'AI provider stream ended before [DONE]',
-    );
+    const error = await consuming.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderIncompleteResponseError);
+    expect(error).toMatchObject({ reason: 'missing_done' });
     expect(received).toEqual([{ type: 'token', text: 'partial answer' }]);
+  });
+
+  it('reports a provider connection interruption as incomplete', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n',
+          ),
+        );
+        controller.error(new Error('connection closed'));
+      },
+    });
+    const events: ProviderStreamEvent[] = [];
+    const consuming = (async () => {
+      for await (const event of parseOpenAiStream(body)) events.push(event);
+    })();
+    const error = await consuming.catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(ProviderIncompleteResponseError);
+    expect(error).toMatchObject({ reason: 'stream_interrupted' });
+    expect(events).toEqual([{ type: 'token', text: 'partial answer' }]);
+  });
+
+  it('records a provider stream timeout as an incomplete response', async () => {
+    const timeout = new Error('provider timeout');
+    timeout.name = 'TimeoutError';
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'data: {"choices":[{"delta":{"content":"partial answer"}}]}\n\n',
+          ),
+        );
+        controller.error(timeout);
+      },
+    });
+    await expect(
+      collectProviderEvents(parseOpenAiStream(body)),
+    ).rejects.toMatchObject({
+      name: 'ProviderIncompleteResponseError',
+      reason: 'provider_timeout',
+    });
+  });
+
+  it('rejects length termination even when the provider sends DONE', async () => {
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"partial "},',
+      '"finish_reason":"length"}]}\n\ndata: [DONE]\n\n',
+    ];
+
+    await expect(collectEvents(chunks)).rejects.toMatchObject({
+      name: 'ProviderIncompleteResponseError',
+      reason: 'length',
+    });
+  });
+
+  it('accepts normal stop completion with a final completion marker', async () => {
+    const events = await collectEvents([
+      'data: {"choices":[{"delta":{"content":"complete answer"},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ]);
+
+    expect(events).toEqual([{ type: 'token', text: 'complete answer' }]);
   });
 
   it('handles CRLF, blank lines, empty choices, null content, metadata, and multiple events per read', async () => {

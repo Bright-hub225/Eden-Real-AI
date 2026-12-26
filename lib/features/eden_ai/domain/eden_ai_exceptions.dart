@@ -32,6 +32,12 @@ class EdenAiCancelledException extends EdenAiException {
   const EdenAiCancelledException() : super('Eden AI question was cancelled.');
 }
 
+class EdenAiIncompleteException extends EdenAiException {
+  const EdenAiIncompleteException()
+      : super(
+            'Eden AI stopped before completing the answer. Any text shown may be incomplete. Please retry.');
+}
+
 class EdenAiServerException extends EdenAiException {
   const EdenAiServerException() : super('Eden AI is temporarily unavailable.');
 }
@@ -43,8 +49,17 @@ class EdenAiStageException extends EdenAiException {
             'Eden AI could not prepare this conversation. Please try again.',
           'provider_generation' =>
             'Eden AI could not finish generating the response. Any text shown may be incomplete.',
+          'answer_review' ||
+          'answer_re_review' =>
+            'Eden AI could not verify the answer. Please retry.',
+          'answer_correction' =>
+            'Eden AI could not complete its answer correction. Any draft shown may be incomplete.',
+          'response_delivery' =>
+            'Eden AI could not deliver the validated response completely.',
           'response_persistence' =>
-            'Eden AI generated a response but could not finalize it. Please check the conversation before retrying.',
+            'Eden AI generated a response but could not confirm that it was saved.',
+          'research_persistence' =>
+            'Eden AI completed the answer, but could not save the full Research progress.',
           _ => 'Eden AI could not complete this request. Please try again.',
         });
 }

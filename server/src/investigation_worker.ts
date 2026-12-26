@@ -31,6 +31,7 @@ export class InvestigationWorker {
   private readonly workerId: string;
   private readonly leaseSeconds: number;
   private readonly pollIntervalMs: number;
+  private activeDrain: Promise<number> | undefined;
 
   constructor(private readonly dependencies: InvestigationWorkerDependencies) {
     this.workerId = dependencies.workerId ?? `eden-worker-${randomUUID()}`;
@@ -40,10 +41,8 @@ export class InvestigationWorker {
 
   start(): void {
     if (this.timer) return;
-    void this.drainOnce();
-    this.timer = setInterval(() => {
-      void this.drainOnce();
-    }, this.pollIntervalMs);
+    this.scheduleDrain();
+    this.timer = setInterval(() => this.scheduleDrain(), this.pollIntervalMs);
   }
 
   stop(): void {
@@ -54,6 +53,26 @@ export class InvestigationWorker {
   }
 
   async drainOnce(): Promise<number> {
+    if (this.activeDrain) return this.activeDrain;
+    const drain = this.drainAvailableJobs();
+    this.activeDrain = drain;
+    try {
+      return await drain;
+    } finally {
+      if (this.activeDrain === drain) this.activeDrain = undefined;
+    }
+  }
+
+  private scheduleDrain(): void {
+    void this.drainOnce().catch((error: unknown) => {
+      console.error(JSON.stringify({
+        type: 'investigation_worker_drain_failed',
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      }));
+    });
+  }
+
+  private async drainAvailableJobs(): Promise<number> {
     if (!this.dependencies.persistence.claimInvestigationJob ||
         !this.dependencies.persistence.loadInvestigation ||
         !this.dependencies.persistence.saveInvestigation ||
@@ -71,31 +90,59 @@ export class InvestigationWorker {
       } catch (error) {
         console.error(JSON.stringify({
           type: 'investigation_worker_claim_failed',
-          error: error instanceof Error ? error.message : 'unknown',
+          errorName: error instanceof Error ? error.name : 'UnknownError',
         }));
         break;
       }
       if (!job) break;
+      let heartbeatPending = false;
       const heartbeat = this.dependencies.persistence.heartbeatInvestigationJob
         ? setInterval(() => {
+            if (heartbeatPending) return;
+            heartbeatPending = true;
             void this.dependencies.persistence.heartbeatInvestigationJob?.(
               job.id,
               this.workerId,
               this.leaseSeconds,
-            );
+            ).then((renewed) => {
+              if (!renewed) {
+                console.warn(JSON.stringify({
+                  type: 'investigation_worker_lease_not_renewed',
+                }));
+              }
+            }).catch((error: unknown) => {
+              console.error(JSON.stringify({
+                type: 'investigation_worker_heartbeat_failed',
+                errorName: error instanceof Error ? error.name : 'UnknownError',
+              }));
+            }).finally(() => {
+              heartbeatPending = false;
+            });
           }, Math.max(1000, Math.floor(this.leaseSeconds * 1000 / 3)))
         : undefined;
       try {
         const outcome = await this.processJob(job);
         if (outcome === 'requeue') {
-          await this.dependencies.persistence.failInvestigationJob?.(
+          const requeued = await this.dependencies.persistence.failInvestigationJob?.(
             job.id,
             this.workerId,
             new Date(Date.now() + 1000).toISOString(),
             'Investigation stage completed; additional work remains queued.',
           );
+          if (requeued === false) {
+            console.warn(JSON.stringify({
+              type: 'investigation_worker_job_update_rejected',
+              operation: 'requeue',
+            }));
+          }
         } else {
-          await this.dependencies.persistence.completeInvestigationJob(job.id, this.workerId);
+          const completed = await this.dependencies.persistence.completeInvestigationJob(job.id, this.workerId);
+          if (!completed) {
+            console.warn(JSON.stringify({
+              type: 'investigation_worker_job_update_rejected',
+              operation: 'complete',
+            }));
+          }
         }
         processed += 1;
       } catch (error) {
@@ -105,12 +152,29 @@ export class InvestigationWorker {
             5_000 * (2 ** Math.max(0, job.attemptCount - 1)),
           ),
         ).toISOString();
-        await this.dependencies.persistence.failInvestigationJob?.(
-          job.id,
-          this.workerId,
-          job.attemptCount < job.maxAttempts ? retryAt : null,
-          error instanceof Error ? error.message.slice(0, 4000) : 'Investigation worker failed',
-        );
+        try {
+          const updated = await this.dependencies.persistence.failInvestigationJob?.(
+            job.id,
+            this.workerId,
+            job.attemptCount < job.maxAttempts ? retryAt : null,
+            error instanceof Error
+              ? `${error.name}: Investigation processing failed`
+              : 'UnknownError: Investigation processing failed',
+          );
+          if (updated === false) {
+            console.warn(JSON.stringify({
+              type: 'investigation_worker_job_update_rejected',
+              operation: 'fail',
+            }));
+          }
+        } catch (failureError) {
+          console.error(JSON.stringify({
+            type: 'investigation_worker_failure_update_failed',
+            errorName: failureError instanceof Error
+              ? failureError.name
+              : 'UnknownError',
+          }));
+        }
       } finally {
         if (heartbeat) clearInterval(heartbeat);
       }

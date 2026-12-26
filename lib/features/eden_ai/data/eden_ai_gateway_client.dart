@@ -11,6 +11,8 @@ import '../domain/eden_ai_sources.dart';
 import 'eden_ai_gateway.dart';
 import 'eden_ai_performance_trace.dart';
 
+const _streamIdleTimeout = Duration(minutes: 5);
+
 class EdenAiGatewayClient implements EdenAiGateway {
   EdenAiGatewayClient(this._client, {HttpClient? httpClient})
       : _httpClient = httpClient ?? HttpClient();
@@ -42,6 +44,8 @@ class EdenAiGatewayClient implements EdenAiGateway {
     HttpClientRequest? httpRequest;
     var succeeded = false;
     var receivedAnyEvent = false;
+    var terminalEventReceived = false;
+    var terminalOutcome = 'incomplete';
     int? responseStatus;
     try {
       final body = jsonEncode(request.toJson());
@@ -111,7 +115,7 @@ class EdenAiGatewayClient implements EdenAiGateway {
       await for (final line in response
           .transform(utf8.decoder)
           .transform(const LineSplitter())
-          .timeout(const Duration(seconds: 45))) {
+          .timeout(_streamIdleTimeout)) {
         if (requestGeneration != _requestGeneration) return;
         if (line.isEmpty) {
           continue;
@@ -140,12 +144,15 @@ class EdenAiGatewayClient implements EdenAiGateway {
             yield const EdenAiStarted();
           case 'token':
             yield EdenAiTextDelta('${payload['text'] ?? ''}');
+          case 'draft_token':
+            yield EdenAiProvisionalTextDelta('${payload['text'] ?? ''}');
+          case 'final_answer':
+            yield EdenAiFinalAnswer('${payload['text'] ?? ''}');
           case 'research_step':
             final step = '${payload['step'] ?? ''}';
             final data = payload['data'];
-            final question = data is Map<String, dynamic>
-                ? data['question']
-                : null;
+            final question =
+                data is Map<String, dynamic> ? data['question'] : null;
             yield EdenAiResearchStep(
               question is String && question.isNotEmpty
                   ? '$step: $question'
@@ -154,28 +161,25 @@ class EdenAiGatewayClient implements EdenAiGateway {
                       data['investigationId'] is String
                   ? data['investigationId'] as String
                   : null,
-              status: data is Map<String, dynamic> &&
-                      data['status'] is String
+              status: data is Map<String, dynamic> && data['status'] is String
                   ? data['status'] as String
                   : null,
-              evidenceCount: data is Map<String, dynamic> &&
-                      data['evidenceCount'] is int
-                  ? data['evidenceCount'] as int
-                  : null,
-              findingCount: data is Map<String, dynamic> &&
-                      data['findingCount'] is int
-                  ? data['findingCount'] as int
-                  : null,
-              unresolvedQuestionCount:
-                  data is Map<String, dynamic> &&
-                          data['unresolvedQuestionCount'] is int
-                      ? data['unresolvedQuestionCount'] as int
+              evidenceCount:
+                  data is Map<String, dynamic> && data['evidenceCount'] is int
+                      ? data['evidenceCount'] as int
                       : null,
-              completionRationale:
-                  data is Map<String, dynamic> &&
-                          data['completionRationale'] is String
-                      ? data['completionRationale'] as String
+              findingCount:
+                  data is Map<String, dynamic> && data['findingCount'] is int
+                      ? data['findingCount'] as int
                       : null,
+              unresolvedQuestionCount: data is Map<String, dynamic> &&
+                      data['unresolvedQuestionCount'] is int
+                  ? data['unresolvedQuestionCount'] as int
+                  : null,
+              completionRationale: data is Map<String, dynamic> &&
+                      data['completionRationale'] is String
+                  ? data['completionRationale'] as String
+                  : null,
             );
           case 'citation':
             yield EdenAiCitationEvent('${payload['reference'] ?? ''}');
@@ -186,17 +190,43 @@ class EdenAiGatewayClient implements EdenAiGateway {
             }
             yield EdenAiSourcesAvailable(bundle);
           case 'completed':
-            yield const EdenAiCompleted();
+            terminalEventReceived = true;
+            terminalOutcome = 'completed';
+            yield EdenAiCompleted(
+              persistenceStatus: switch (payload['persistenceStatus']) {
+                'saved' => EdenAiPersistenceStatus.saved,
+                'not_saved' => EdenAiPersistenceStatus.notSaved,
+                'unknown' => EdenAiPersistenceStatus.unknown,
+                'not_required' => EdenAiPersistenceStatus.notRequired,
+                _ => EdenAiPersistenceStatus.notReported,
+              },
+            );
           case 'error':
+            terminalEventReceived = true;
+            final outcome = switch (payload['outcome']) {
+              'incomplete' => EdenAiTerminalOutcome.incomplete,
+              'cancelled' => EdenAiTerminalOutcome.cancelled,
+              _ => EdenAiTerminalOutcome.failed,
+            };
+            terminalOutcome = switch (outcome) {
+              EdenAiTerminalOutcome.failed => 'failed',
+              EdenAiTerminalOutcome.incomplete => 'incomplete',
+              EdenAiTerminalOutcome.cancelled => 'cancelled',
+            };
             yield EdenAiError(
               '${payload['message'] ?? 'Eden AI generation failed.'}',
               stage: payload['stage'] is String
                   ? payload['stage'] as String
                   : null,
+              outcome: outcome,
             );
         }
+        if (terminalEventReceived) break;
       }
-      succeeded = true;
+      if (!terminalEventReceived) {
+        throw const EdenAiIncompleteException();
+      }
+      succeeded = terminalOutcome == 'completed';
     } on TimeoutException {
       _recordGatewayFailure(request, 'timeout', requestTimer);
       throw const EdenAiTimeoutException();
@@ -224,7 +254,7 @@ class EdenAiGatewayClient implements EdenAiGateway {
                 ? 'cancelled'
                 : succeeded
                     ? 'completed'
-                    : 'failed',
+                    : terminalOutcome,
             if (responseStatus != null) 'httpStatus': responseStatus,
           },
         );
@@ -254,6 +284,8 @@ class EdenAiGatewayClient implements EdenAiGateway {
         'conversation' => 'conversation',
         'started' => 'started',
         'token' => 'token',
+        'draft_token' => 'draft_token',
+        'final_answer' => 'final_answer',
         'research_step' => 'research_step',
         'citation' => 'citation',
         'sources' => 'sources',
@@ -268,7 +300,13 @@ class EdenAiGatewayClient implements EdenAiGateway {
     final request = EdenAiRequest(mode: mode, userMessage: prompt);
     await for (final event in streamRequest(request)) {
       if (event case EdenAiTextDelta(:final text)) yield text;
-      if (event is EdenAiError) throw const EdenAiServerException();
+      if (event is EdenAiError) {
+        throw switch (event.outcome) {
+          EdenAiTerminalOutcome.cancelled => const EdenAiCancelledException(),
+          EdenAiTerminalOutcome.incomplete => const EdenAiIncompleteException(),
+          EdenAiTerminalOutcome.failed => EdenAiStageException(event.stage),
+        };
+      }
     }
   }
 

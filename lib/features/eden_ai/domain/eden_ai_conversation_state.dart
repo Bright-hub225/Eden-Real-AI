@@ -204,36 +204,58 @@ class EdenConversationStateBuilder {
         .where((text) => text.isNotEmpty)
         .toList();
 
-    final passages = _passages(normalizedQuestion);
-    for (final message in historyMessages.reversed
-        .where((message) => message.fromUser)
-        .take(6)) {
-      passages.addAll(_passages(message.text));
+    final currentPassages = _passages(normalizedQuestion);
+    final currentEntities = _entities(normalizedQuestion);
+    final correction = _explicitCorrection(normalizedQuestion, previous);
+    final returnSubject = _returnSubject(normalizedQuestion, previous);
+    final resetsPriorContext = previous != null &&
+        returnSubject == null &&
+        (correction != null || !_isFollowUp(normalizedQuestion));
+
+    final passages = [...currentPassages];
+    if (!resetsPriorContext) {
+      for (final message in historyMessages.reversed
+          .where((message) => message.fromUser)
+          .take(6)) {
+        passages.addAll(_passages(message.text));
+      }
+      passages.addAll(previous?.activePassages ?? const <String>[]);
     }
     final uniquePassages = passages.toSet().take(6).toList();
 
-    final entities = _entities(normalizedQuestion);
-    for (final message in historyMessages.reversed
-        .where((message) => message.fromUser)
-        .take(6)) {
-      entities.addAll(_entities(message.text));
+    final entities = [...currentEntities];
+    if (!resetsPriorContext) {
+      for (final message in historyMessages.reversed
+          .where((message) => message.fromUser)
+          .take(6)) {
+        entities.addAll(_entities(message.text));
+      }
+      entities.addAll(previous?.activeEntities ?? const <String>[]);
     }
-    if (previous != null) entities.addAll(previous.activeEntities);
     final uniqueEntities = entities.toSet().take(12).toList();
 
     final subjects = <String>[];
-    if (previous != null) subjects.addAll(previous.recentSubjects);
-    if (uniquePassages.isNotEmpty) subjects.add(uniquePassages.first);
-    subjects.addAll(recentUserMessages.reversed.take(4).map(_subjectLabel));
+    if (resetsPriorContext) {
+      final currentSubject = correction?.selectedEntity ??
+          (currentEntities.isNotEmpty
+              ? currentEntities.first
+              : _subjectLabel(normalizedQuestion));
+      subjects
+        ..add(currentSubject)
+        ..addAll(previous.recentSubjects);
+    } else {
+      if (previous != null) subjects.addAll(previous.recentSubjects);
+      if (uniquePassages.isNotEmpty) subjects.add(uniquePassages.first);
+      subjects.addAll(recentUserMessages.reversed.take(4).map(_subjectLabel));
+    }
     final recentSubjects = subjects
         .where((subject) => subject.isNotEmpty)
         .toSet()
         .take(6)
         .toList();
 
-    final correction = _explicitCorrection(normalizedQuestion, previous);
-    final returnSubject = _returnSubject(normalizedQuestion, previous);
-    final topicChange = _topicChange(normalizedQuestion, previous);
+    final topicChange =
+        resetsPriorContext || _topicChange(normalizedQuestion, previous);
     final resolution = _resolveReference(
       question: normalizedQuestion,
       entities: uniqueEntities,
@@ -261,8 +283,9 @@ class EdenConversationStateBuilder {
     String activeSubject;
     String topicLifecycle;
     if (correction != null) {
-      activeSubject =
-          correction.selectedEntity ?? previous?.activeSubject ?? normalizedQuestion;
+      activeSubject = correction.selectedEntity ??
+          previous?.activeSubject ??
+          normalizedQuestion;
       topicLifecycle = 'correcting';
     } else if (returnSubject != null) {
       activeSubject = returnSubject;
@@ -305,10 +328,12 @@ class EdenConversationStateBuilder {
       topicLifecycle = 'continuing';
     }
 
-    final relatedSubjects = <String>[
-      for (final subject in recentSubjects)
-        if (subject != activeSubject) subject,
-    ].take(5).toList();
+    final relatedSubjects = resetsPriorContext
+        ? <String>[]
+        : <String>[
+            for (final subject in recentSubjects)
+              if (subject != activeSubject) subject,
+          ].take(5).toList();
 
     final constraints = <String>[];
     if (lowerQuestion.contains('briefly') ||
@@ -323,7 +348,7 @@ class EdenConversationStateBuilder {
         lowerQuestion.contains('without bible references')) {
       constraints.add('no_bible_references');
     }
-    if (previous != null) {
+    if (previous != null && !resetsPriorContext) {
       for (final constraint in previous.relevantConstraints) {
         if (!constraints.contains(constraint)) constraints.add(constraint);
       }
@@ -332,7 +357,9 @@ class EdenConversationStateBuilder {
     final openQuestions = <String>[
       if (effectiveResolution?.clarificationRequired == true)
         'Clarify reference: ${effectiveResolution!.originalExpression}',
-      for (final subject in previous?.openQuestions ?? const <String>[])
+      for (final subject in resetsPriorContext
+          ? const <String>[]
+          : previous?.openQuestions ?? const <String>[])
         if (subject.isNotEmpty && !lowerQuestion.contains('resolved')) subject,
     ].take(6).toList();
 
@@ -344,10 +371,13 @@ class EdenConversationStateBuilder {
       recentSubjects: recentSubjects,
       openQuestions: openQuestions,
       relevantConstraints: constraints.take(8).toList(),
-      establishedClaims: previous?.establishedClaims.take(6).toList() ??
-          const <EdenEstablishedClaim>[],
-      evidenceReferences: previous?.evidenceReferences.take(8).toList() ??
-          const <String>[],
+      establishedClaims: resetsPriorContext
+          ? const <EdenEstablishedClaim>[]
+          : previous?.establishedClaims.take(6).toList() ??
+              const <EdenEstablishedClaim>[],
+      evidenceReferences: resetsPriorContext
+          ? const <String>[]
+          : previous?.evidenceReferences.take(8).toList() ?? const <String>[],
       topicLifecycle: topicLifecycle,
       resolution: effectiveResolution ?? correction,
     );
@@ -418,7 +448,7 @@ class EdenConversationStateBuilder {
     String question,
     EdenConversationState? previous,
   ) {
-    if (!RegExp(r'\b(?:return to|go back to|previous|earlier)\b',
+    if (!RegExp(r'\b(?:return to|go back to|revisit|resume)\b',
             caseSensitive: false)
         .hasMatch(question)) {
       return null;
@@ -428,6 +458,16 @@ class EdenConversationStateBuilder {
     if (subjects.length > 1) return subjects[1];
     return subjects.first;
   }
+
+  bool _isFollowUp(String question) =>
+      RegExp(
+        r'\b(?:it|that|this|its|they|them|their|he|she|him|her|his|those|these|conditions|meaning|continue|expand|elaborate|another example|the other one|first word|first term|first verse|second verse)\b',
+        caseSensitive: false,
+      ).hasMatch(question) ||
+      RegExp(
+        r'\b(?:what about|explain further|go deeper|give me (?:the )?(?:original language|greek|hebrew)|compare the two|what happened next)\b',
+        caseSensitive: false,
+      ).hasMatch(question);
 
   bool _topicChange(
     String question,
