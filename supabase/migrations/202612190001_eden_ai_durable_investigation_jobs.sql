@@ -18,6 +18,9 @@ create table if not exists public.research_investigation_jobs (
     on delete cascade
 );
 
+revoke all privileges on table public.research_investigation_jobs
+  from public, anon, authenticated, service_role;
+
 create unique index if not exists research_investigation_jobs_active_session_key
   on public.research_investigation_jobs (session_id)
   where status in ('queued', 'running', 'retry_wait');
@@ -26,13 +29,6 @@ create index if not exists research_investigation_jobs_claimable
   on public.research_investigation_jobs (status, next_run_at, lease_until);
 
 alter table public.research_investigation_jobs enable row level security;
-
-create policy research_investigation_jobs_owner
-  on public.research_investigation_jobs
-  for all
-  to authenticated
-  using (user_id = auth.uid())
-  with check (user_id = auth.uid());
 
 create or replace trigger research_investigation_jobs_updated_at
   before update on public.research_investigation_jobs
@@ -144,10 +140,29 @@ begin
       using errcode = '22023';
   end if;
 
+  update public.research_investigation_jobs j
+  set status = 'failed',
+      worker_id = null,
+      lease_until = null,
+      last_error = coalesce(
+        nullif(btrim(j.last_error), ''),
+        'Maximum investigation attempts exhausted'
+      ),
+      updated_at = now()
+  where j.attempt_count >= j.max_attempts
+    and (
+      j.status in ('queued', 'retry_wait')
+      or (
+        j.status = 'running'
+        and (j.lease_until is null or j.lease_until <= now())
+      )
+    );
+
   select j.*
     into candidate
   from public.research_investigation_jobs j
   where j.status in ('queued', 'retry_wait', 'running')
+    and j.attempt_count < j.max_attempts
     and j.next_run_at <= now()
     and (j.lease_until is null or j.lease_until <= now())
   order by j.next_run_at, j.created_at
@@ -284,6 +299,13 @@ begin
   return found;
 end;
 $$;
+
+alter function public.enqueue_eden_ai_investigation_job(uuid, uuid, jsonb) owner to postgres;
+alter function public.claim_eden_ai_investigation_job(text, integer) owner to postgres;
+alter function public.heartbeat_eden_ai_investigation_job(uuid, text, integer) owner to postgres;
+alter function public.complete_eden_ai_investigation_job(uuid, text) owner to postgres;
+alter function public.fail_eden_ai_investigation_job(uuid, text, timestamptz, text) owner to postgres;
+alter function public.cancel_eden_ai_investigation_job(uuid, uuid) owner to postgres;
 
 revoke all on function public.enqueue_eden_ai_investigation_job(uuid, uuid, jsonb) from public, anon, authenticated;
 revoke all on function public.claim_eden_ai_investigation_job(text, integer) from public, anon, authenticated;

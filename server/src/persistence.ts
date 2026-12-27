@@ -559,26 +559,55 @@ export class SupabasePersistence implements GatewayPersistence {
       p_lease_seconds: leaseSeconds,
     });
     if (error) throw wrapSupabaseError(error, 'rpc', 'research_investigation_jobs', 'Investigation job claim failed', 'claim_eden_ai_investigation_job');
-    if (!data) return null;
-    const record = data as Record<string, unknown>;
-    if (typeof record.id !== 'string' ||
-        typeof record.user_id !== 'string' ||
-        typeof record.session_id !== 'string' ||
-        !record.payload || typeof record.payload !== 'object' ||
-        typeof record.attempt_count !== 'number' ||
-        typeof record.max_attempts !== 'number') {
-      throw new SupabasePersistenceError('Investigation job claim returned an invalid job', {
+
+    const invalidClaimResult = (message: string) =>
+      new SupabasePersistenceError(message, {
         operation: 'rpc',
         table: 'research_investigation_jobs',
+        routine: 'claim_eden_ai_investigation_job',
       });
+
+    if (!Array.isArray(data)) {
+      throw invalidClaimResult('Investigation job claim returned an invalid result');
+    }
+    if (data.length === 0) return null;
+    if (data.length !== 1) {
+      throw invalidClaimResult('Investigation job claim returned multiple jobs');
+    }
+
+    const record = data[0];
+    if (!isRecord(record)) {
+      throw invalidClaimResult('Investigation job claim returned an invalid job row');
+    }
+    const {
+      id,
+      user_id: userId,
+      session_id: sessionId,
+      payload,
+      attempt_count: attemptCount,
+      max_attempts: maxAttempts,
+    } = record;
+    if (!isUuid(id) ||
+        !isUuid(userId) ||
+        !isUuid(sessionId) ||
+        !isRecord(payload) ||
+        typeof attemptCount !== 'number' ||
+        !isPostgresInteger(attemptCount) ||
+        typeof maxAttempts !== 'number' ||
+        !isPostgresInteger(maxAttempts) ||
+        maxAttempts < 1 ||
+        maxAttempts > 20 ||
+        attemptCount < 1 ||
+        attemptCount > maxAttempts) {
+      throw invalidClaimResult('Investigation job claim returned an invalid job row');
     }
     return {
-      id: record.id,
-      userId: record.user_id,
-      sessionId: record.session_id,
-      payload: record.payload as Record<string, unknown>,
-      attemptCount: record.attempt_count,
-      maxAttempts: record.max_attempts,
+      id,
+      userId,
+      sessionId,
+      payload,
+      attemptCount,
+      maxAttempts,
     };
   }
 
@@ -742,6 +771,14 @@ function wrapSupabaseError(error: { message?: string; code?: string; status?: nu
   });
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isUuid(value: unknown): value is string {
+  return typeof value === 'string' &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
+}
 
 export function createRequestId(): string {
   return randomUUID();
