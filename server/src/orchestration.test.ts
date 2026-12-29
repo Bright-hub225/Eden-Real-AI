@@ -6,6 +6,7 @@ import {
   parseTaskUnderstanding,
   planResearchFollowUp,
   planTaskUnderstanding,
+  requiresAskSemanticPlanning,
   shouldUseExternalEvidence,
   studyRetrievalQuestion,
   isPassageSummaryRequest,
@@ -99,6 +100,45 @@ describe('Eden workflow orchestration', () => {
     expect(ask.requiresTaskPlanning).toBe(false);
     expect(lexicalResearch.requiresLexicalEvidence).toBe(true);
     expect(ask.stages).not.toEqual(lexicalResearch.stages);
+  });
+
+  it('escalates substantive doctrinal comparisons but not straightforward definitions', () => {
+    for (const question of [
+      'Compare justification by faith and works.',
+      'How are faith and works related?',
+      'How are faith and works connected?',
+      'Explain the connection between grace and human responsibility.',
+      'Compare the biblical arguments for faith and works.',
+      'What are the main interpretations of predestination?',
+      'Compare interpretations of predestination.',
+      'Compare views on predestination.',
+      'Why do Christians disagree about election?',
+    ]) {
+      const request = parseEdenRequest({ mode: 'ask', question });
+      expect(requiresAskSemanticPlanning(request), question).toBe(true);
+      expect(createWorkflowPlan(request).requiresTaskPlanning, question).toBe(true);
+    }
+
+    const simpleDefinition = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain grace.',
+    });
+    expect(requiresAskSemanticPlanning(simpleDefinition)).toBe(false);
+    expect(createWorkflowPlan(simpleDefinition).requiresTaskPlanning).toBe(false);
+    for (const question of ['Explain grace.', 'Define faith.', 'What does mercy mean?']) {
+      const request = parseEdenRequest({ mode: 'ask', question });
+      expect(requiresAskSemanticPlanning(request), question).toBe(false);
+      expect(createWorkflowPlan(request).requiresTaskPlanning, question).toBe(false);
+    }
+
+    for (const mode of ['study', 'research'] as const) {
+      const request = parseEdenRequest({
+        mode,
+        question: 'How are faith and works related?',
+      });
+      expect(requiresAskSemanticPlanning(request)).toBe(false);
+      expect(createWorkflowPlan(request).requiresTaskPlanning).toBe(true);
+    }
   });
 
   it('selects distinct runtime retrieval and completion decisions for the same topic', () => {
@@ -424,6 +464,55 @@ describe('Eden workflow orchestration', () => {
     expect(directAsk.requiresTaskPlanning).toBe(false);
     expect(historicalStudy.requiresTaskPlanning).toBe(true);
     expect(historicalStudy.requiresTaskPlanning).toBe(true);
+  });
+
+  it('does not increase Ask complexity solely because context or history is present', () => {
+    const request = parseEdenRequest({
+      mode: 'ask',
+      question: 'Does that include suffering?',
+      previousMessages: Array.from({ length: 10 }, (_, index) => ({
+        role: index % 2 === 0 ? 'user' : 'assistant',
+        content: `Conversation turn ${index + 1}.`,
+      })),
+      context: Array.from({ length: 8 }, (_, index) => ({
+        sourceType: 'memory',
+        label: `Memory ${index + 1}`,
+        content: `Relevant prior study note ${index + 1}.`,
+      })),
+    });
+
+    const plan = createWorkflowPlan(request);
+
+    expect(plan.complexity).toBe(1);
+    expect(plan.requiresTaskPlanning).toBe(false);
+  });
+
+  it('escalates general doctrinal comparisons in Ask without changing other modes', () => {
+    for (const question of [
+      'Compare justification by faith and works.',
+      'Explain the relationship between faith and works in salvation.',
+      'Compare different interpretations of predestination.',
+      'How do Christians understand grace and human responsibility differently?',
+    ]) {
+      expect(createWorkflowPlan(parseEdenRequest({
+        mode: 'ask',
+        question,
+      })).requiresTaskPlanning, question).toBe(true);
+    }
+
+    expect(createWorkflowPlan(parseEdenRequest({
+      mode: 'ask',
+      question: 'What is grace?',
+    })).requiresTaskPlanning).toBe(false);
+    const studyPlan = createWorkflowPlan(parseEdenRequest({
+      mode: 'study',
+      question: 'Study the Greek meaning of this word.',
+    }));
+    expect(studyPlan.requiresLexicalEvidence).toBe(true);
+    expect(createWorkflowPlan(parseEdenRequest({
+      mode: 'research',
+      question: 'Compare justification by faith and works.',
+    })).requiresTaskPlanning).toBe(true);
   });
 
   it('validates model planning fields and never reduces the heuristic complexity', () => {

@@ -23,6 +23,11 @@ import '../../study/data/user_study_repository.dart';
 
 enum EdenAiMessageStatus { complete, streaming, failed, incomplete, cancelled }
 
+final _longTermMemoryRequestPattern = RegExp(
+  r'\b(?:what do you remember about me|what do i (?:like|love|enjoy|prefer|want|hope|plan|aspire)|what (?:have|did) i (?:tell|told|say|said|ask|asked)|what are my (?:interests?|preferences?|goals?|plans?|study topics?)|do you remember (?:me|my)|remember what i|what was i (?:studying|working on|reading))\b',
+  caseSensitive: false,
+);
+
 class _GenerationCancellation {
   bool cancelled = false;
   bool completed = false;
@@ -821,7 +826,10 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
           _initialContextPending || includePreviousContext
               ? state.context.map((item) => item.label).join(' ')
               : '';
-      final memoryContextFuture = state.isIncognito
+      final shouldLoadLongTermMemory = selectedMode != EdenAiMode.ask ||
+          state.hasMemory ||
+          _longTermMemoryRequestPattern.hasMatch(question);
+      final memoryContextFuture = state.isIncognito || !shouldLoadLongTermMemory
           ? Future<EdenAiContextItem?>.value()
           : _longTermMemoryContext(trace);
       final studyRecordsFuture = trace.measure(
@@ -833,7 +841,18 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
           includeHighlights: state.useHighlights,
         ),
       );
-      final studyRecords = await studyRecordsFuture;
+      List<UserStudyContextRecord> studyRecords;
+      try {
+        studyRecords = await studyRecordsFuture;
+      } catch (error, stackTrace) {
+        developer.log(
+          'Could not load optional saved study context; continuing without it.',
+          name: 'eden_ai.context',
+          error: error,
+          stackTrace: stackTrace,
+        );
+        studyRecords = const [];
+      }
       if (generation.cancelled) return;
       final studyContext = EdenAiStudyContextAdapter()
           .select(studyRecords,

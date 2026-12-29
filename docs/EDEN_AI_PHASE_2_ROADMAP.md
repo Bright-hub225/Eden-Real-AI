@@ -211,9 +211,11 @@ The following remain future upgrades rather than required MVP work:
 
 **Status: IMPLEMENTED LOCALLY / BACKEND REGRESSION VERIFICATION BLOCKED**
 
-The ordinary Ask path now skips creation and checkpoint persistence for new investigations only when the request qualifies for the existing bounded low-risk Ask review path, including a resolved, low-risk conversational follow-up. Context-backed, attachment-backed, source-sensitive, complex, resumed, Study, Research, and Compare requests retain their existing investigation setup. Conversation history and authoritative follow-up resolution remain in the provider context.
+The ordinary Ask path skips creation and checkpoint persistence for new investigations only when the request qualifies for the bounded low-risk Ask path and does not require clarification. Conversation history, memory, and relevant study context do not disqualify Ask by themselves. When Scripture evidence is needed, lightweight routing additionally requires supplied KJV or explicitly selected-translation evidence with structurally consistent provenance metadata, full-record completeness, exact requested-verse coverage or a relevant subject match, and no unresolved context-selection warning or structured `relevantScriptureContextIncomplete` signal. The structured signal is serialized independently of the bounded context-item list when a relevant retrieved Scripture item is dropped by the Ask context budget; unrelated non-Scripture omissions do not set it. A retrieval status of `complete` alone is insufficient. Missing, unrelated, incomplete, truncated, or omitted required Scripture evidence retains investigation setup; chapter-level requests also retain setup when complete chapter coverage cannot be established from the supplied verse-level metadata. Attachments, external-source requests, complex comparisons, scholarly or historical research, resumed investigations, Study, Research, and Compare retain their existing workflows. The lightweight Ask decision does not remove Scripture context, local checks, investigation persistence when needed, or reviewed handling for escalated requests.
 
-`createWorkflowPlan()` also reuses the semantic plan it already computed instead of calculating the same plan a second time. Focused backend regression tests cover the reduced setup, preserved follow-up history, complex Ask processing, and mode-specific setup. They were not executed because the severe Windows Defender detection affecting the backend test toolchain remains unresolved; no backend build or test process was run. Targeted Flutter controller/client tests and Dart analysis passed, but do not verify the backend changes. No runtime latency improvement has been measured.
+**Scripture evidence trust boundary:** The backend currently validates the structure and internal consistency of client-supplied Scripture evidence metadata, but does not independently authenticate the underlying Bible records. Client-provided `verified` or `locally_verified` values are not proof of backend authentication. A future backend-authenticated evidence mechanism is separate work; this stage does not solve evidence authenticity.
+
+`createWorkflowPlan()` also reuses the semantic plan it already computed instead of calculating the same plan a second time. Focused routing regressions cover relevant and unrelated Scripture context, incomplete metadata, retrieval status, follow-up ambiguity, doctrinal comparisons, scholarly-intent variations, and mode isolation. Backend Vitest remains unexecuted because the Windows Defender detection affecting its esbuild toolchain is unresolved. No runtime latency improvement has been measured.
 
 ## Authorized Stage 3 — Retrieval and Intelligence Optimization
 
@@ -311,3 +313,38 @@ No latency, scalability, live AI quality, or production-security claim is made f
 | F — Performance and resilience | **BLOCKED** | No live streaming, cancellation, concurrency, load, or latency measurements were obtained; backend execution remains blocked. |
 
 **Stage 5 is not complete. Eden AI has not passed all critical production-readiness gates and is not approved for production release.** Before reconsidering release, resolve the security detection through normal Defender procedures, run backend tests and build/type-check, verify live or isolated provider and persistence fault paths without production credentials, complete Scripture/original-language and citation acceptance, perform security/isolation checks, and record controlled performance/resilience measurements. Stage 5 does not authorize deployment; obtain separate explicit authorization before any deployment activity.
+
+## Final V1 Closure — Practical Usability
+
+**Status: READY FOR V1 WITH KNOWN LIMITATIONS**
+**Scope:** Practical first-release usability, not production certification. This closure ends further development-phase expansion; it does not erase the historical verification gaps recorded above or authorize deployment.
+
+### Completed and accepted for V1
+
+- **Ask:** Ordinary requests can use the direct answer path without unnecessary investigation setup. Explicit memory questions and memory-enabled chats retain cross-chat context; current conversation context remains available. Ambiguous follow-ups and requests needing scholarly, doctrinal, or external evidence retain safer routing.
+- **Study:** Study requests retain their distinct planning and contextual workflow, including available Strong's, interlinear, compact Greek/Hebrew lexical, morphology-code, and cross-reference context. Missing optional saved context or unavailable retrieval does not by itself prevent generation of an explanation.
+- **Research:** Research retains investigation progression, source gathering, review, persistence, and resume behavior. Answers can state evidence and retrieval limitations; the implementation does not establish exhaustive source coverage or guarantee scholarly citation quality.
+- **Scripture and follow-ups:** KJV remains the default, explicit translation selection is preserved, and supplied passage context can support relevant answers and follow-ups. Missing evidence does not silently become verified evidence or automatically prevent a useful response.
+- **Delivery and failures:** Existing conversation history and persistence paths remain in place. Streamed text is retained when a provider stream fails after yielding usable text and is marked incomplete; empty output and other failures remain visible with retry available. Optional context retrieval failures are logged and generation continues where possible.
+
+These are implementation-level capabilities, not a guarantee that every model response is accurate, that every follow-up is resolved correctly, or that every upstream provider request succeeds.
+
+### Accepted limitations for later improvement
+
+- Model answers vary in quality. Research source availability, traceable citations, and independent scholarly review are not comprehensive.
+- Original-language assets are useful but incomplete: some Strong identifiers remain unresolved, dedicated decoded morphology and lexicon detail are absent, and controlled Aramaic coverage is unavailable.
+- Backend Scripture checks validate the structure and consistency of client-supplied evidence metadata; they do not authenticate the underlying Bible records. Client `verified` and `locally_verified` values are not proof of backend authentication. Backend-authenticated evidence remains separate work.
+- No end-to-end latency or time-to-first-token target has been measured. Current local evidence does not justify a speed or scalability claim.
+- Provider availability and credentials remain an operational dependency. A prior private local provider request returned HTTP 401; the active deployed credentials and runtime model were not verified here. A successful provider-authentication smoke check is still needed in the intended release environment. If that environment has the same authorization failure, generated answers will not be available there.
+
+### Verification and machine limits
+
+- The focused Flutter controller suite was executed and passed: **37 tests**. It covers the controller behavior, including optional Study-context failure, ordinary Ask memory retrieval, streaming completion, cancellation, and retry behavior.
+- Dart formatting completed for the changed controller and screen files. `git diff --check` passed; Git reported only its line-ending conversion warning for `eden_ai_screen.dart`.
+- During earlier V1 work, the backend TypeScript production build, focused changed-test-file type checks, and compiled manual Ask gateway assertions completed successfully. They were not rerun for this closure.
+- Backend Vitest was **not run**, as explicitly excluded; the previously reported Windows Defender `esbuild.exe` detection was not bypassed or modified. The full Flutter suite and a completed Flutter analyzer run are not available as evidence for this closure; the earlier analyzer attempt stalled.
+- No live authenticated provider, deployed gateway, Supabase persistence/RLS, full multi-mode end-to-end run, or production latency measurement was performed. Historical live-provider and production-readiness gaps above remain unverified.
+
+### Final readiness decision
+
+**READY FOR V1 WITH KNOWN LIMITATIONS** for a practical, controlled first release, provided the target environment has valid provider credentials and a successful basic generation smoke check. No outstanding code defect was identified in this closure that makes Ask, Study, or Research fundamentally unusable. The prior Stage 5 production-certification status remains distinct: live backend, security/isolation, provider, and performance acceptance have not been established, so this status is not a claim of production certification.

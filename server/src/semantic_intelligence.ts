@@ -114,10 +114,13 @@ export function createSemanticTaskPlan(
     /\b(?:what do you mean|i do not understand|clarify|ambiguous)\b/i.test(resolvedLower);
   const hasComprehensive =
     /\b(?:comprehensive|in-depth|literature review|thorough|systematic|investigate deeply)\b/i.test(resolvedLower);
-  const hasWordStudy =
-    /\b(?:strong'?s?|greek|hebrew|aramaic|lemma|morphology|lexical|word (?:meaning|study)|original language)\b/i.test(resolvedLower);
+  const hasWordStudy = request.mode === 'ask'
+    ? /\b(?:strong(?:'s)?\s*(?:#?\s*[gh]\d+\b|number\b|identifier\b|concordance\b|reference\b|definition\b)|lemma|morphology|lexical|word study|original language)\b/i.test(resolvedLower) ||
+      /\b(?:greek|hebrew|aramaic)\s+(?:word|meaning|term|lemma|language|lexicon|morphology)\b/i.test(resolvedLower) ||
+      /\b(?:word|term|lemma)\b.{0,60}\b(?:greek|hebrew|aramaic)\b/i.test(resolvedLower)
+    : /\b(?:strong'?s?|greek|hebrew|aramaic|lemma|morphology|lexical|word (?:meaning|study)|original language)\b/i.test(resolvedLower);
   const hasComparison =
-    /\b(?:compare|contrast|difference between|similarities|versus|\bvs\.?\b)\b/i.test(resolvedLower);
+    /\b(?:compare|contrast|difference between|similarities|versus|\bvs\.?\b|relationship between|relation between|connection between|how (?:are|do|does) .{1,100}\b(?:related|relate|connected)|(?:main|major|various|competing|different)\s+interpretations?|disagree(?:ment)? about|debate over)\b/i.test(resolvedLower);
   const hasInterpretation =
     /\b(?:interpret|meaning of|what does .* (?:passage|verse|chapter)|exeget(?:e|ical)|context)\b/i.test(resolvedLower);
   const hasDefinition =
@@ -183,10 +186,15 @@ export function createSemanticTaskPlan(
     !passageTargets.length;
   const ambiguousPronoun = followUp.ambiguous &&
     /\b(?:he|she|him|her|his|hers|they|them|their)\b/i.test(question);
+  const ambiguousAskFollowUp = request.mode === 'ask' &&
+    hasAskFollowUpCue(question) &&
+    followUp.ambiguous;
   const clarificationRequired =
     (intent === 'challenge_previous_answer' && !activeConversationState) ||
     ambiguity ||
     ambiguousPronoun ||
+    ambiguousAskFollowUp ||
+    Boolean(requestInterpretation?.clarificationRequired) ||
     Boolean(activeConversationState?.resolution?.clarificationRequired);
   const resolvedIntent: SemanticIntent = clarificationRequired
     ? 'clarification'
@@ -452,6 +460,95 @@ export function extractPassageTargets(
   return [...new Set(correctedReferences.slice(0, 1))];
 }
 
+export function hasAskFollowUpCue(question: string): boolean {
+  return /\b(?:it|that|this|its|they|them|their|he|she|him|her|his|those|these|continue|expand|elaborate|another example|the other one|another one|the first one|the second one|first verse|second verse|what about|how about|explain further|go deeper|give me (?:the )?(?:original language|greek|hebrew)|compare the two|what happened next|tell me more)\b/i.test(question) ||
+    /\bhere\b/i.test(question);
+}
+
+function sameConversationTarget(left: string, right: string): boolean {
+  const leftPassages = extractPassageTargets(left);
+  const rightPassages = extractPassageTargets(right);
+  if (leftPassages.length > 0 || rightPassages.length > 0) {
+    return leftPassages.some((leftPassage) =>
+      rightPassages.some((rightPassage) =>
+        normalizeKey(leftPassage) === normalizeKey(rightPassage),
+      ),
+    );
+  }
+  return normalizeKey(left) === normalizeKey(right);
+}
+
+function isConsistentResolvedAskTarget(
+  request: EdenRequest,
+  conversationState: EdenConversationState,
+  selectedEntity: string,
+): boolean {
+  const resolution = conversationState.resolution;
+  if (!resolution || resolution.confidence.toLowerCase() !== 'high') {
+    return false;
+  }
+
+  const candidates = resolution.candidates;
+  if (
+    candidates.length === 0 ||
+    !candidates.some((candidate) =>
+      sameConversationTarget(candidate, selectedEntity),
+    )
+  ) {
+    return false;
+  }
+
+  const explicitOrdinalResolution =
+    resolution.basis === 'ordinal_reference' &&
+    /\b(?:first|second|third)\b/i.test(
+      `${request.question} ${resolution.originalExpression}`,
+    );
+  if (candidates.length > 1 && !explicitOrdinalResolution) return false;
+
+  const activeTargets = [
+    conversationState.activeSubject,
+    ...conversationState.activeEntities,
+    ...conversationState.relatedSubjects,
+  ].filter(Boolean);
+  if (
+    !activeTargets.some((target) =>
+      sameConversationTarget(target, selectedEntity),
+    )
+  ) {
+    return false;
+  }
+
+  const selectedPassages = extractPassageTargets(selectedEntity);
+  if (selectedPassages.length > 0) {
+    const latestUserMessage = (request.previousMessages ?? [])
+      .filter((message) => message.role === 'user')
+      .at(-1);
+    const recentPassages = latestUserMessage
+      ? extractPassageTargets(latestUserMessage.content)
+      : [];
+    const activePassages = conversationState.activePassages;
+    const selectedMatches = (passages: string[]) =>
+      passages.some((passage) =>
+        sameConversationTarget(passage, selectedEntity),
+      );
+    if (
+      recentPassages.length > 0 &&
+      (!selectedMatches(recentPassages) ||
+        recentPassages.length > 1 && !explicitOrdinalResolution)
+    ) {
+      return false;
+    }
+    if (
+      activePassages.length > 0 &&
+      !selectedMatches(activePassages)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function resolveFollowUpTarget(
   request: EdenRequest,
   conversationState: EdenConversationState | undefined,
@@ -464,8 +561,11 @@ function resolveFollowUpTarget(
 } {
   const question = normalize(request.question);
   const currentEntities = inferEntities(question);
-  const pronounFollowUp =
+  const askFollowUpCue = request.mode === 'ask' &&
+    hasAskFollowUpCue(question);
+  const pronounFollowUp = askFollowUpCue ||
     /\b(?:it|that|this|its|they|them|their|he|she|him|her|his|those|these|conditions|meaning|continue|expand|elaborate|another example|the other one)\b/i.test(question) ||
+    request.mode === 'ask' && /\bhere\b/i.test(question) ||
     /\b(?:what about|explain further|go deeper|give me (?:the )?(?:original language|greek|hebrew)|compare the two|what happened next)\b/i.test(question);
   const explicitTopicSwitch =
     /\b(?:new topic|switch(?:ing)? topics?|separately|different question|unrelated)\b/i.test(question) ||
@@ -482,6 +582,8 @@ function resolveFollowUpTarget(
     message.role === 'user',
   ) || Boolean(conversationState?.activeSubject.trim() &&
     conversationState.activeSubject.toLowerCase() !== 'unknown');
+  const hasKnownActiveSubject = Boolean(conversationState?.activeSubject.trim() &&
+    conversationState.activeSubject.toLowerCase() !== 'unknown');
   const standaloneNewTopic = hasPriorContext &&
     !pronounFollowUp &&
     currentTargetKeys.size === 0;
@@ -492,12 +594,114 @@ function resolveFollowUpTarget(
     return { candidates: [], ambiguous: false, topicSwitch };
   }
 
-  if (conversationState?.resolution?.status === 'ambiguous') {
+  if (
+    askFollowUpCue &&
+    conversationState?.resolution?.status === 'resolved' &&
+    !conversationState.resolution.clarificationRequired &&
+    conversationState.resolution.selectedEntity?.trim()
+  ) {
+    const target = conversationState.resolution.selectedEntity.trim();
+    if (isConsistentResolvedAskTarget(request, conversationState, target)) {
+      return { target, candidates: [target], ambiguous: false, topicSwitch: false };
+    }
     return {
-      candidates: [...conversationState.resolution.candidates],
+      candidates: [
+        ...conversationState.resolution.candidates,
+        ...conversationState.activePassages,
+        ...extractPassageTargets(conversationState.activeSubject),
+      ],
       ambiguous: true,
       topicSwitch: false,
     };
+  }
+  if (
+    conversationState?.resolution?.clarificationRequired ||
+    pronounFollowUp &&
+      ['ambiguous', 'unresolved', 'partiallyResolved'].includes(
+        conversationState?.resolution?.status ?? '',
+      )
+  ) {
+    return {
+      candidates: [...(conversationState?.resolution?.candidates ?? [])],
+      ambiguous: true,
+      topicSwitch: false,
+    };
+  }
+  const activePassageCandidates = [...new Set(
+    (conversationState?.activePassages ?? []).map(normalize).filter(Boolean),
+  )];
+  const latestUserMessage = (request.previousMessages ?? [])
+    .filter((message) => message.role === 'user')
+    .at(-1);
+  const latestHistoryPassages = latestUserMessage
+    ? extractPassageTargets(latestUserMessage.content)
+    : [];
+  if (
+    askFollowUpCue &&
+    /\b(?:the\s+)?(?:other|first|second|another)\s+one\b/i.test(question)
+  ) {
+    const candidates = [...new Set([
+      ...activePassageCandidates,
+      ...(conversationState?.resolution?.candidates ?? []).map(normalize),
+    ].filter(Boolean))];
+    return { candidates, ambiguous: true, topicSwitch: false };
+  }
+  if (askFollowUpCue && activePassageCandidates.length > 1) {
+    return {
+      candidates: activePassageCandidates,
+      ambiguous: true,
+      topicSwitch: false,
+    };
+  }
+  if (askFollowUpCue && activePassageCandidates.length === 1) {
+    const activeSubjectPassages = extractPassageTargets(
+      conversationState?.activeSubject ?? '',
+    );
+    const conflictingHistoryPassages =
+      latestHistoryPassages.length > 1 ||
+      latestHistoryPassages.length === 1 &&
+        normalizeKey(latestHistoryPassages[0]!) !==
+          normalizeKey(activePassageCandidates[0]!);
+    if (
+      conflictingHistoryPassages ||
+      activeSubjectPassages.length > 0 &&
+        !activeSubjectPassages.includes(activePassageCandidates[0]!)
+    ) {
+      return {
+        candidates: [
+          ...activeSubjectPassages,
+          ...latestHistoryPassages,
+          ...activePassageCandidates,
+        ],
+        ambiguous: true,
+        topicSwitch: false,
+      };
+    }
+    const target = activePassageCandidates[0]!;
+    return { target, candidates: [target], ambiguous: false, topicSwitch: false };
+  }
+  if (askFollowUpCue) {
+    const contextPassages = (request.context ?? [])
+      .filter((item) => item.sourceType.toLowerCase() === 'scripture')
+      .flatMap((item) => [
+        ...extractPassageTargets(item.label),
+        ...extractPassageTargets(item.subject ?? ''),
+      ]);
+    const activeSubjectPassages = extractPassageTargets(
+      conversationState?.activeSubject ?? '',
+    );
+    const referenceCandidates = [...new Set([
+      ...contextPassages,
+      ...latestHistoryPassages,
+      ...activeSubjectPassages,
+    ])];
+    if (referenceCandidates.length > 1) {
+      return {
+        candidates: referenceCandidates,
+        ambiguous: true,
+        topicSwitch: false,
+      };
+    }
   }
   const people = [...new Set(activeTargets.flatMap((target) =>
     ['Abraham', 'Moses', 'David', 'Solomon', 'Jesus', 'Paul', 'Peter',
@@ -519,7 +723,11 @@ function resolveFollowUpTarget(
       topicSwitch: false,
     };
   }
-  if (conversationState?.activeSubject?.trim() && pronounFollowUp) {
+  if (
+    conversationState?.activeSubject?.trim() &&
+    conversationState.activeSubject.toLowerCase() !== 'unknown' &&
+    pronounFollowUp
+  ) {
     return {
       target: conversationState.activeSubject.trim(),
       candidates: [conversationState.activeSubject.trim()],
@@ -532,18 +740,57 @@ function resolveFollowUpTarget(
     .map((message) => normalize(message.content))
     .filter(Boolean);
   const latest = recentUsers.at(-1);
-  if (!latest || !pronounFollowUp) {
-    return { candidates: [], ambiguous: false, topicSwitch: false };
+  if (latest && pronounFollowUp) {
+    const priorPassages = extractPassageTargets(latest);
+    if (request.mode === 'ask' && priorPassages.length > 1) {
+      return { candidates: priorPassages, ambiguous: true, topicSwitch: false };
+    }
+    const priorEntities = inferEntities(latest);
+    if (usesPersonPronoun && priorEntities.length === 0) {
+      return { candidates: [], ambiguous: true, topicSwitch: false };
+    }
+    if (usesPersonPronoun && priorEntities.length > 1) {
+      return { candidates: priorEntities, ambiguous: true, topicSwitch: false };
+    }
+    const target =
+      (request.mode === 'ask' ? priorPassages[0] : undefined) ??
+      priorEntities[0] ??
+      latest.slice(0, 240);
+    return { target, candidates: [target], ambiguous: false, topicSwitch: false };
   }
-  const priorEntities = inferEntities(latest);
-  if (usesPersonPronoun && priorEntities.length === 0) {
-    return { candidates: [], ambiguous: true, topicSwitch: false };
+
+  if (
+    request.mode === 'ask' &&
+    !latest &&
+    !hasKnownActiveSubject &&
+    pronounFollowUp &&
+    /\b(?:this|that|here|above|same)\b/i.test(question)
+  ) {
+    const scriptureTargets = new Map<string, string>();
+    for (const item of request.context ?? []) {
+      if (item.sourceType.toLowerCase() !== 'scripture' || !item.content.trim()) {
+        continue;
+      }
+      const references = [
+        ...extractPassageTargets(item.label),
+        ...extractPassageTargets(item.subject ?? ''),
+        ...(item.evidence?.relatedPassages ?? [])
+          .flatMap((reference) => extractPassageTargets(reference)),
+      ];
+      for (const reference of references) {
+        scriptureTargets.set(normalizeKey(reference), reference);
+      }
+    }
+    if (scriptureTargets.size === 1) {
+      const target = [...scriptureTargets.values()][0]!;
+      return { target, candidates: [target], ambiguous: false, topicSwitch: false };
+    }
+    if (scriptureTargets.size > 1) {
+      const candidates = [...scriptureTargets.values()];
+      return { candidates, ambiguous: true, topicSwitch: false };
+    }
   }
-  if (usesPersonPronoun && priorEntities.length > 1) {
-    return { candidates: priorEntities, ambiguous: true, topicSwitch: false };
-  }
-  const target = priorEntities[0] ?? latest.slice(0, 240);
-  return { target, candidates: [target], ambiguous: false, topicSwitch: false };
+  return { candidates: [], ambiguous: false, topicSwitch: false };
 }
 
 function resolveEllipticalQuestion(question: string, target: string): string {

@@ -180,16 +180,23 @@ class _ScriptureRetriever
 }
 
 class _FakeStudyRepository extends UserStudyRepository {
-  _FakeStudyRepository() : super(UserDatabaseService());
+  _FakeStudyRepository({this.failContextRetrieval = false})
+      : super(UserDatabaseService());
+
+  final bool failContextRetrieval;
 
   @override
   Future<List<UserStudyContextRecord>> contextForQuestion(
-          {required String query,
-          bool includeNotes = false,
-          bool includeBookmarks = false,
-          bool includeHighlights = false,
-          int limit = 6}) async =>
-      const [];
+      {required String query,
+      bool includeNotes = false,
+      bool includeBookmarks = false,
+      bool includeHighlights = false,
+      int limit = 6}) async {
+    if (failContextRetrieval) {
+      throw StateError('Saved study context is unavailable.');
+    }
+    return const [];
+  }
 }
 
 class _FakeConversationRepository extends EdenAiConversationRepository {
@@ -209,13 +216,16 @@ class _FakeConversationRepository extends EdenAiConversationRepository {
   final Future<void> Function()? pendingSync;
   final EdenAiMemoryHistory memoryHistory;
   final List<Map<String, Object?>> messageRows;
+  int allUserMessagesCalls = 0;
   final replacedTurns = <Map<String, Object?>>[];
   final createConversationSyncCloudValues = <bool>[];
 
   @override
   Future<EdenAiMemoryHistory> getAllUserMessages(
-          {EdenAiPerformanceTrace? trace}) async =>
-      memoryHistory;
+      {EdenAiPerformanceTrace? trace}) async {
+    allUserMessagesCalls++;
+    return memoryHistory;
+  }
 
   @override
   Future<List<Map<String, Object?>>> getMessages(String conversationId) async =>
@@ -275,6 +285,7 @@ EdenAiChatController _createController(
         {bool failAssistantSave = false,
         bool failConversationCreate = false,
         bool failAfterToken = false,
+        bool failStudyContextRetrieval = false,
         EdenAiGateway? gateway,
         BibleContextRetriever? retriever,
         BibleCitationResolver? citationResolver,
@@ -301,7 +312,9 @@ EdenAiChatController _createController(
                   isCloudComplete: true,
                 ),
           ),
-      studyRepository: _FakeStudyRepository(),
+      studyRepository: _FakeStudyRepository(
+        failContextRetrieval: failStudyContextRetrieval,
+      ),
       contextLabel: contextLabel,
       passageContext: passageContext,
       passageTranslation: passageTranslation,
@@ -314,6 +327,29 @@ Future<void> _waitForInitialization() async {
 }
 
 void main() {
+  test('continues with a useful Study answer when saved context is unavailable',
+      () async {
+    final gateway = _FakeGateway(responseText: 'A useful Study explanation.');
+    final controller = _createController(
+      gateway: gateway,
+      failStudyContextRetrieval: true,
+    );
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+
+    controller.setMode(EdenAiMode.study);
+    controller.setStudyContext(notes: true);
+    await controller.submit('Explain grace.');
+
+    expect(gateway.requests.single.mode, EdenAiMode.study);
+    expect(controller.state.messages.last.text, 'A useful Study explanation.');
+    expect(
+      controller.state.messages.last.status,
+      EdenAiMessageStatus.complete,
+    );
+    expect(controller.state.errorMessage, isNull);
+  });
+
   test('editing a question replaces only its answer and preserves later turns',
       () async {
     final gateway = _FakeGateway(responseText: 'Revised answer');
@@ -395,8 +431,8 @@ void main() {
 
   test('supplies saved cross-session history as request context', () async {
     final gateway = _FakeGateway();
-    final controller = _createController(
-      gateway: gateway,
+    final repository = _FakeConversationRepository(
+      failAssistantSave: false,
       memoryHistory: const EdenAiMemoryHistory(
         messages: [
           {
@@ -411,6 +447,10 @@ void main() {
         isCloudComplete: true,
       ),
     );
+    final controller = _createController(
+      gateway: gateway,
+      conversationRepository: repository,
+    );
     addTearDown(controller.dispose);
     await _waitForInitialization();
 
@@ -420,6 +460,35 @@ void main() {
     expect(memory.label, 'Long-term user study memory');
     expect(memory.content, contains('"I love hiking'));
     expect(memory.content, contains('john (2)'));
+    expect(repository.allUserMessagesCalls, 1);
+  });
+
+  test('does not load cross-session memory for an ordinary Ask', () async {
+    final gateway = _FakeGateway();
+    final repository = _FakeConversationRepository(
+      failAssistantSave: false,
+      memoryHistory: const EdenAiMemoryHistory(
+        messages: [
+          {'role': 'user', 'content': 'I love hiking.'},
+        ],
+        isCloudComplete: true,
+      ),
+    );
+    final controller = _createController(
+      gateway: gateway,
+      conversationRepository: repository,
+    );
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+
+    await controller.submit('Why is the sky blue?');
+
+    expect(repository.allUserMessagesCalls, 0);
+    expect(
+      gateway.requests.single.context
+          .where((item) => item.label == 'Long-term user study memory'),
+      isEmpty,
+    );
   });
 
   test('does not attach cross-session history to incognito requests', () async {

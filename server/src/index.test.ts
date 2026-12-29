@@ -47,13 +47,54 @@ const config: GatewayConfig = {
   edenAllowedOrigin: '*',
 };
 
+function verifiedScriptureContext(
+  reference: string,
+  content: string,
+  subject?: string,
+  translation = 'KJV',
+) {
+  const label = `${reference} (${translation})`;
+  const source = 'local Bible database';
+  return {
+    sourceType: 'scripture',
+    label,
+    content,
+    translation,
+    verified: true,
+    source,
+    ...(subject ? { subject } : {}),
+    evidence: {
+      contractVersion: 1,
+      id: `EV1-${reference.replace(/[^a-z0-9]/gi, '')}`,
+      category: 'scripture',
+      provenance: { sourceIdentity: source, sourceName: source },
+      retrieval: { method: 'KJV Bible search', status: 'retrieved' },
+      verification: 'locally_verified',
+      completeness: 'full_record',
+      relatedEntities: subject ? [subject] : [],
+      relatedPassages: [reference],
+      limitations: [],
+      sourceSpecific: {
+        translation,
+        label,
+        ...(subject ? { subject } : {}),
+      },
+      conflicts: [],
+    },
+  };
+}
+
 describe('Eden gateway mode streaming', () => {
   let server: ReturnType<typeof createGatewayServer> | undefined;
 
-  it('qualifies only low-risk, context-free Ask requests for live review bypass', () => {
+  it('qualifies low-risk ordinary Ask requests for live review bypass', () => {
     expect(isLowRiskSimpleAsk(parseEdenRequest({
       mode: 'ask',
       question: 'What does patience mean?',
+    }))).toBe(true);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question: 'Who was Abraham?',
     }))).toBe(true);
 
     for (const question of [
@@ -70,6 +111,562 @@ describe('Eden gateway mode streaming', () => {
         question,
       })), question).toBe(false);
     }
+  });
+
+  it('keeps ordinary Bible and theological questions lightweight when context is available', () => {
+    const scriptureContext = verifiedScriptureContext(
+      'John 3:16',
+      'For God so loved the world, that he gave his only begotten Son.',
+    );
+    const passageQuestion = parseEdenRequest({
+      mode: 'ask',
+      question: 'What does John 3:16 mean?',
+      context: [scriptureContext],
+      bibleRetrievalStatus: 'complete',
+    });
+    const suppliedVerseQuestion = parseEdenRequest({
+      mode: 'ask',
+      question: 'What does this verse mean?',
+      context: [scriptureContext],
+      bibleRetrievalStatus: 'complete',
+    });
+    const graceQuestion = parseEdenRequest({
+      mode: 'ask',
+      question: 'What is grace?',
+    });
+    const mercyAndGraceQuestion = parseEdenRequest({
+      mode: 'ask',
+      question: 'What is the difference between mercy and grace?',
+    });
+    const forgivenessQuestion = parseEdenRequest({
+      mode: 'ask',
+      question: 'What does the Bible say about forgiveness?',
+      context: [verifiedScriptureContext(
+        'Psalm 32:1',
+        'Blessed is he whose transgression is forgiven, whose sin is covered.',
+        'forgiveness',
+      )],
+      bibleRetrievalStatus: 'complete',
+    });
+
+    for (const request of [
+      passageQuestion,
+      suppliedVerseQuestion,
+      graceQuestion,
+      mercyAndGraceQuestion,
+      forgivenessQuestion,
+    ]) {
+      expect(isLowRiskSimpleAsk(request, createWorkflowPlan(request))).toBe(true);
+    }
+  });
+
+  it('requires complete, relevant, locally verifiable Scripture context before lightweight passage answers', () => {
+    const question = 'What does John 3:16 mean?';
+    const relevant = verifiedScriptureContext(
+      'John 3:16',
+      'For God so loved the world, that he gave his only begotten Son.',
+    );
+    const unrelated = verifiedScriptureContext(
+      'Psalm 23:1',
+      'The Lord is my shepherd; I shall not want.',
+    );
+    const truncated = verifiedScriptureContext(
+      'John 3:16',
+      'For God so loved the world ...',
+    );
+    truncated.evidence.completeness = 'truncated';
+
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question,
+      context: [relevant],
+      bibleRetrievalStatus: 'complete',
+    }))).toBe(true);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question,
+      context: [unrelated],
+      bibleRetrievalStatus: 'complete',
+    }))).toBe(false);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question,
+      context: [{
+        sourceType: 'scripture',
+        label: 'John 3:16 (KJV)',
+        content: relevant.content,
+        translation: 'KJV',
+        verified: true,
+      }],
+      bibleRetrievalStatus: 'complete',
+    }))).toBe(false);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question,
+      context: [truncated],
+      bibleRetrievalStatus: 'complete',
+    }))).toBe(false);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question,
+      context: [
+        relevant,
+        {
+          sourceType: 'research',
+          label: 'Context selection warning',
+          content: 'Unresolved omissions remain in the selected evidence.',
+        },
+      ],
+      bibleRetrievalStatus: 'complete',
+    }))).toBe(false);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question,
+      context: [relevant],
+      bibleRetrievalStatus: 'complete',
+      translation: 'NIV',
+    }))).toBe(false);
+    for (const bibleRetrievalStatus of [
+      'empty',
+      'unavailable',
+      'failed',
+    ] as const) {
+      expect(isLowRiskSimpleAsk(parseEdenRequest({
+        mode: 'ask',
+        question,
+        context: [relevant],
+        bibleRetrievalStatus,
+      })), bibleRetrievalStatus).toBe(false);
+    }
+
+    const fullChapter = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain Psalm 23.',
+      context: [verifiedScriptureContext(
+        'Psalm 23',
+        'The Lord is my shepherd; I shall not want. He maketh me to lie down in green pastures.',
+      )],
+      bibleRetrievalStatus: 'complete',
+    });
+    expect(isLowRiskSimpleAsk(fullChapter, createWorkflowPlan(fullChapter))).toBe(false);
+
+    const rangeQuestion = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain John 3:16-17.',
+      context: [
+        verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+        verifiedScriptureContext('John 3:17', 'God sent his Son into the world.'),
+      ],
+      bibleRetrievalStatus: 'complete',
+    });
+    expect(isLowRiskSimpleAsk(rangeQuestion, createWorkflowPlan(rangeQuestion))).toBe(true);
+
+    const partialButCoveredRange = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain John 3:16-17.',
+      context: [
+        verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+        verifiedScriptureContext('John 3:17', 'God sent his Son into the world.'),
+      ],
+      bibleRetrievalStatus: 'partial',
+    });
+    expect(isLowRiskSimpleAsk(
+      partialButCoveredRange,
+      createWorkflowPlan(partialButCoveredRange),
+    )).toBe(true);
+
+    const partialRangeWithRelevantOmission = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain John 3:16-17.',
+      context: [
+        verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+        verifiedScriptureContext('John 3:17', 'God sent his Son into the world.'),
+      ],
+      bibleRetrievalStatus: 'partial',
+      relevantScriptureContextIncomplete: true,
+    });
+    expect(isLowRiskSimpleAsk(
+      partialRangeWithRelevantOmission,
+      createWorkflowPlan(partialRangeWithRelevantOmission),
+    )).toBe(false);
+
+    const incompleteRange = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain John 3:16-17.',
+      context: [verifiedScriptureContext(
+        'John 3:16',
+        'For God so loved the world.',
+      )],
+      bibleRetrievalStatus: 'partial',
+    });
+    expect(isLowRiskSimpleAsk(
+      incompleteRange,
+      createWorkflowPlan(incompleteRange),
+    )).toBe(false);
+  });
+
+  it('does not allow clarification-required follow-ups through the simple Ask predicate', () => {
+    const ambiguous = parseEdenRequest({
+      mode: 'ask',
+      question: 'Does that include suffering?',
+      previousMessages: [
+        { role: 'user', content: 'Explain Romans 8:28.' },
+      ],
+      conversationState: {
+        activeSubject: 'Romans 8:28',
+        activeEntities: [],
+        activePassages: ['Romans 8:28'],
+        relatedSubjects: [],
+        recentSubjects: [],
+        openQuestions: [],
+        relevantConstraints: [],
+        establishedClaims: [],
+        evidenceReferences: [],
+        topicLifecycle: 'continuing',
+        resolution: {
+          status: 'ambiguous',
+          originalExpression: 'that',
+          candidates: ['Romans 8:28', 'the preceding explanation'],
+          basis: 'conflicting antecedents',
+          confidence: 'low',
+          clarificationRequired: true,
+        },
+      },
+      context: [verifiedScriptureContext(
+        'Romans 8:28',
+        'And we know that all things work together for good to them that love God.',
+      )],
+      bibleRetrievalStatus: 'complete',
+    });
+    const plan = createWorkflowPlan(ambiguous);
+
+    expect(isLowRiskSimpleAsk(ambiguous, plan)).toBe(false);
+    expect(isLowRiskSimpleFollowUpAsk(ambiguous, plan)).toBe(false);
+
+    const conflictingAntecedents = parseEdenRequest({
+      mode: 'ask',
+      question: 'What did he teach?',
+      previousMessages: [
+        { role: 'user', content: 'Compare Paul and Peter.' },
+      ],
+      context: [verifiedScriptureContext(
+        'John 3:16',
+        'For God so loved the world, that he gave his only begotten Son.',
+      )],
+    });
+    expect(isLowRiskSimpleAsk(
+      conflictingAntecedents,
+      createWorkflowPlan(conflictingAntecedents),
+    )).toBe(false);
+
+    const ambiguousScriptureContext = parseEdenRequest({
+      mode: 'ask',
+      question: 'What does this mean?',
+      context: [
+        verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+        verifiedScriptureContext('Romans 8:28', 'All things work together for good.'),
+      ],
+      bibleRetrievalStatus: 'complete',
+    });
+    expect(isLowRiskSimpleAsk(
+      ambiguousScriptureContext,
+      createWorkflowPlan(ambiguousScriptureContext),
+    )).toBe(false);
+
+    const unresolvedActiveSubject = parseEdenRequest({
+      mode: 'ask',
+      question: 'What does this verse mean?',
+      context: [verifiedScriptureContext(
+        'John 3:16',
+        'For God so loved the world, that he gave his only begotten Son.',
+      )],
+      bibleRetrievalStatus: 'complete',
+      conversationState: {
+        activeSubject: 'unknown',
+        activeEntities: [],
+        activePassages: [],
+        relatedSubjects: [],
+        recentSubjects: [],
+        openQuestions: [],
+        relevantConstraints: [],
+        establishedClaims: [],
+        evidenceReferences: [],
+        topicLifecycle: 'new',
+      },
+    });
+    expect(isLowRiskSimpleAsk(
+      unresolvedActiveSubject,
+      createWorkflowPlan(unresolvedActiveSubject),
+    )).toBe(true);
+  });
+
+  it('blocks ambiguous follow-ups from both lightweight Ask predicates but keeps unique references eligible', () => {
+    const competingConversationState = {
+      activeSubject: 'John 3:16 and Romans 8:28',
+      activeEntities: [],
+      activePassages: ['John 3:16', 'Romans 8:28'],
+      relatedSubjects: [],
+      recentSubjects: [],
+      openQuestions: [],
+      relevantConstraints: [],
+      establishedClaims: [],
+      evidenceReferences: [],
+      topicLifecycle: 'continuing',
+    };
+    const ambiguousRequests = [
+      parseEdenRequest({
+        mode: 'ask',
+        question: 'What about the other one?',
+        previousMessages: [
+          { role: 'user', content: 'Compare John 3:16 and Romans 8:28.' },
+        ],
+        conversationState: competingConversationState,
+        context: [
+          verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+          verifiedScriptureContext('Romans 8:28', 'All things work together for good.'),
+        ],
+        bibleRetrievalStatus: 'complete',
+      }),
+      parseEdenRequest({
+        mode: 'ask',
+        question: 'What about that?',
+      }),
+      parseEdenRequest({
+        mode: 'ask',
+        question: 'What about that?',
+        previousMessages: [
+          { role: 'user', content: 'Compare John 3:16 and Romans 8:28.' },
+        ],
+        conversationState: competingConversationState,
+        context: [
+          verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+          verifiedScriptureContext('Romans 8:28', 'All things work together for good.'),
+        ],
+        bibleRetrievalStatus: 'complete',
+      }),
+      parseEdenRequest({
+        mode: 'ask',
+        question: 'What about that?',
+        previousMessages: [
+          { role: 'user', content: 'Compare John 3:16 and Romans 8:28.' },
+        ],
+        conversationState: {
+          ...competingConversationState,
+          activeSubject: 'Romans 8:28',
+          activePassages: ['Romans 8:28'],
+        },
+        context: [
+          verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+          verifiedScriptureContext('Romans 8:28', 'All things work together for good.'),
+        ],
+        bibleRetrievalStatus: 'complete',
+      }),
+    ];
+
+    for (const request of ambiguousRequests) {
+      const plan = createWorkflowPlan(request);
+      expect(isLowRiskSimpleAsk(request, plan)).toBe(false);
+      expect(isLowRiskSimpleFollowUpAsk(request, plan)).toBe(false);
+    }
+
+    const clearPassageFollowUp = parseEdenRequest({
+      mode: 'ask',
+      question: 'Does that include suffering?',
+      previousMessages: [
+        { role: 'user', content: 'Explain Romans 8:28.' },
+      ],
+      conversationState: {
+        activeSubject: 'Romans 8:28',
+        activeEntities: [],
+        activePassages: ['Romans 8:28'],
+        relatedSubjects: [],
+        recentSubjects: [],
+        openQuestions: [],
+        relevantConstraints: [],
+        establishedClaims: [],
+        evidenceReferences: [],
+        topicLifecycle: 'continuing',
+      },
+      context: [verifiedScriptureContext(
+        'Romans 8:28',
+        'And we know that all things work together for good to them that love God.',
+      )],
+      bibleRetrievalStatus: 'complete',
+    });
+    const clearPlan = createWorkflowPlan(clearPassageFollowUp);
+    expect(isLowRiskSimpleAsk(clearPassageFollowUp, clearPlan)).toBe(true);
+    expect(isLowRiskSimpleFollowUpAsk(clearPassageFollowUp, clearPlan)).toBe(true);
+    expect(isLowRiskSimpleAsk(parseEdenRequest({
+      mode: 'ask',
+      question: 'What does patience mean?',
+    }))).toBe(true);
+  });
+
+  it('accepts consistent selected-entity resolutions and rejects conflicting supplied state', () => {
+    const resolvedQuestion = 'Does that include suffering?';
+    const verseContext = verifiedScriptureContext(
+      'Romans 8:28',
+      'And we know that all things work together for good to them that love God.',
+    );
+    const clearWithOlderPassage = parseEdenRequest({
+      mode: 'ask',
+      question: resolvedQuestion,
+      previousMessages: [
+        { role: 'user', content: 'Explain John 3:16.' },
+        { role: 'assistant', content: 'It describes God’s love.' },
+        { role: 'user', content: 'Explain Romans 8:28.' },
+      ],
+      conversationState: {
+        activeSubject: 'Romans 8:28',
+        activeEntities: [],
+        activePassages: ['John 3:16', 'Romans 8:28'],
+        relatedSubjects: [],
+        recentSubjects: ['Romans 8:28', 'John 3:16'],
+        openQuestions: [],
+        relevantConstraints: [],
+        establishedClaims: [],
+        evidenceReferences: [],
+        topicLifecycle: 'continuing',
+        resolution: {
+          status: 'resolved',
+          originalExpression: 'that',
+          candidates: ['Romans 8:28'],
+          selectedEntity: 'Romans 8:28',
+          basis: 'active_subject',
+          confidence: 'high',
+          clarificationRequired: false,
+        },
+      },
+      context: [verseContext],
+      bibleRetrievalStatus: 'complete',
+    });
+    expect(isLowRiskSimpleAsk(
+      clearWithOlderPassage,
+      createWorkflowPlan(clearWithOlderPassage),
+    )).toBe(true);
+
+    const conflictingResolution = parseEdenRequest({
+      mode: 'ask',
+      question: resolvedQuestion,
+      previousMessages: [
+        { role: 'user', content: 'Compare John 3:16 and Romans 8:28.' },
+      ],
+      conversationState: {
+        activeSubject: 'Romans 8:28',
+        activeEntities: [],
+        activePassages: ['John 3:16', 'Romans 8:28'],
+        relatedSubjects: [],
+        recentSubjects: ['Romans 8:28', 'John 3:16'],
+        openQuestions: [],
+        relevantConstraints: [],
+        establishedClaims: [],
+        evidenceReferences: [],
+        topicLifecycle: 'continuing',
+        resolution: {
+          status: 'resolved',
+          originalExpression: 'that',
+          candidates: ['John 3:16', 'Romans 8:28'],
+          selectedEntity: 'Romans 8:28',
+          basis: 'active_subject',
+          confidence: 'high',
+          clarificationRequired: false,
+        },
+      },
+      context: [verseContext],
+      bibleRetrievalStatus: 'complete',
+    });
+    expect(isLowRiskSimpleAsk(
+      conflictingResolution,
+      createWorkflowPlan(conflictingResolution),
+    )).toBe(false);
+    expect(isLowRiskSimpleFollowUpAsk(
+      conflictingResolution,
+      createWorkflowPlan(conflictingResolution),
+    )).toBe(false);
+
+    const explicitOrdinalResolution = parseEdenRequest({
+      mode: 'ask',
+      question: 'What about the second one?',
+      previousMessages: [
+        { role: 'user', content: 'Compare parousia and epiphaneia.' },
+      ],
+      conversationState: {
+        activeSubject: 'epiphaneia',
+        activeEntities: ['parousia', 'epiphaneia'],
+        activePassages: [],
+        relatedSubjects: ['parousia'],
+        recentSubjects: ['epiphaneia', 'parousia'],
+        openQuestions: [],
+        relevantConstraints: [],
+        establishedClaims: [],
+        evidenceReferences: [],
+        topicLifecycle: 'continuing',
+        resolution: {
+          status: 'resolved',
+          originalExpression: 'second word',
+          candidates: ['parousia', 'epiphaneia'],
+          selectedEntity: 'epiphaneia',
+          basis: 'ordinal_reference',
+          confidence: 'high',
+          clarificationRequired: false,
+        },
+      },
+    });
+    expect(isLowRiskSimpleAsk(
+      explicitOrdinalResolution,
+      createWorkflowPlan(explicitOrdinalResolution),
+    )).toBe(true);
+  });
+
+  it('escalates original-language, evidence-based, and complex comparative Ask requests', () => {
+    const questions = [
+      "Compare Paul's teaching on justification with James.",
+      'Compare justification by faith and works.',
+      'Explain the relationship between faith and works in salvation.',
+      'How are faith and works connected?',
+      'Compare the biblical arguments for faith and works.',
+      'Compare different interpretations of predestination.',
+      'Compare views on predestination.',
+      'How do Christians understand grace and human responsibility differently?',
+      'Examine the Greek meaning of this word in John 21.',
+      "Compare different interpretations of Daniel's prophecy.",
+      'Provide historical evidence for the background of this passage.',
+      'Evaluate scholarly arguments for a disputed doctrine.',
+      'What is the academic consensus?',
+      'Analyze scholarly views on this passage.',
+      'What do biblical scholars disagree about?',
+      'Evaluate the scholarly arguments.',
+      'What does historical research say about this claim?',
+    ];
+
+    for (const question of questions) {
+      const request = parseEdenRequest({ mode: 'ask', question });
+      const plan = createWorkflowPlan(request);
+      expect(plan.requiresTaskPlanning, question).toBe(true);
+      expect(isLowRiskSimpleAsk(request, plan), question).toBe(false);
+    }
+  });
+
+  it('keeps Study and Research outside the lightweight Ask path', () => {
+    const study = parseEdenRequest({
+      mode: 'study',
+      question: 'Explain Psalm 23.',
+      context: [{
+        sourceType: 'scripture',
+        label: 'Psalm 23 (KJV)',
+        content: 'The Lord is my shepherd; I shall not want.',
+        translation: 'KJV',
+      }],
+    });
+    const research = parseEdenRequest({
+      mode: 'research',
+      question: 'What does John 3:16 mean?',
+    });
+
+    expect(createWorkflowPlan(study).requiresTaskPlanning).toBe(true);
+    expect(createWorkflowPlan(research).requiresTaskPlanning).toBe(true);
+    expect(isLowRiskSimpleAsk(study)).toBe(false);
+    expect(isLowRiskSimpleAsk(research)).toBe(false);
   });
 
   it('qualifies only resolved, low-risk conversational Ask follow-ups for local review', () => {
@@ -93,10 +690,59 @@ describe('Eden gateway mode streaming', () => {
       previousMessages: [
         { role: 'user', content: 'What does John 3:16 mean?' },
       ],
+      context: [verifiedScriptureContext(
+        'John 3:16',
+        'For God so loved the world, that he gave his only begotten Son.',
+      )],
+      bibleRetrievalStatus: 'complete',
     });
     expect(isLowRiskSimpleFollowUpAsk(
       bibleFollowUp,
       createWorkflowPlan(bibleFollowUp),
+    )).toBe(true);
+
+    const contextAndMemoryFollowUp = parseEdenRequest({
+      mode: 'ask',
+      question: 'Does that include suffering?',
+      previousMessages: [
+        { role: 'user', content: 'Explain Romans 8:28.' },
+        { role: 'assistant', content: 'Paul speaks of God working in the lives of believers.' },
+        { role: 'user', content: 'What does all things mean here?' },
+        { role: 'assistant', content: 'It refers to the circumstances described in the passage.' },
+      ],
+      context: [
+        {
+          ...verifiedScriptureContext(
+            'Romans 8:28',
+            'And we know that all things work together for good to them that love God.',
+          ),
+        },
+        {
+          sourceType: 'memory',
+          label: 'Long-term study note',
+          content: 'The user has been studying suffering in Romans 8.',
+        },
+      ],
+      bibleRetrievalStatus: 'complete',
+    });
+    expect(isLowRiskSimpleFollowUpAsk(
+      contextAndMemoryFollowUp,
+      createWorkflowPlan(contextAndMemoryFollowUp),
+    )).toBe(true);
+
+    const complexFollowUp = parseEdenRequest({
+      mode: 'ask',
+      question: "Compare different interpretations of Daniel's prophecy.",
+      previousMessages: [
+        { role: 'user', content: 'Explain Romans 8:28.' },
+        { role: 'assistant', content: 'Paul speaks of God working in the lives of believers.' },
+      ],
+    });
+    const complexFollowUpPlan = createWorkflowPlan(complexFollowUp);
+    expect(complexFollowUpPlan.requiresTaskPlanning).toBe(true);
+    expect(isLowRiskSimpleFollowUpAsk(
+      complexFollowUp,
+      complexFollowUpPlan,
     )).toBe(false);
   });
 
@@ -179,6 +825,209 @@ describe('Eden gateway mode streaming', () => {
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
+  it('retains investigation setup when complete-status Scripture context is unrelated', async () => {
+    let researchSetupCalls = 0;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => {
+          researchSetupCalls++;
+          return 'session-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', "John 3:16 concerns God's love and the giving of the Son."),
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'What does John 3:16 mean?',
+          context: [verifiedScriptureContext(
+            'Psalm 23:1',
+            'The Lord is my shepherd; I shall not want.',
+          )],
+          bibleRetrievalStatus: 'complete',
+        }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(researchSetupCalls).toBe(1);
+  });
+
+  it('retains investigation setup when conversation history requires clarification', async () => {
+    let researchSetupCalls = 0;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => {
+          researchSetupCalls++;
+          return 'session-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', 'Could you clarify which point you mean?'),
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'Does that include suffering?',
+          previousMessages: [
+            { role: 'user', content: 'Explain Romans 8:28.' },
+          ],
+          conversationState: {
+            activeSubject: 'Romans 8:28',
+            activeEntities: [],
+            activePassages: ['Romans 8:28'],
+            relatedSubjects: [],
+            recentSubjects: [],
+            openQuestions: [],
+            relevantConstraints: [],
+            establishedClaims: [],
+            evidenceReferences: [],
+            topicLifecycle: 'continuing',
+            resolution: {
+              status: 'ambiguous',
+              originalExpression: 'that',
+              candidates: ['Romans 8:28', 'the preceding explanation'],
+              basis: 'conflicting antecedents',
+              confidence: 'low',
+              clarificationRequired: true,
+            },
+          },
+          context: [verifiedScriptureContext(
+            'Romans 8:28',
+            'And we know that all things work together for good to them that love God.',
+          )],
+          bibleRetrievalStatus: 'complete',
+        }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(researchSetupCalls).toBe(1);
+  });
+
+  it('initializes investigation for an unresolved "other one" follow-up despite available Scripture context', async () => {
+    let researchSetupCalls = 0;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => {
+          researchSetupCalls++;
+          return 'session-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', 'Please clarify which passage you mean.'),
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'What about the other one?',
+          previousMessages: [
+            { role: 'user', content: 'Compare John 3:16 and Romans 8:28.' },
+          ],
+          conversationState: {
+            activeSubject: 'John 3:16 and Romans 8:28',
+            activeEntities: [],
+            activePassages: ['John 3:16', 'Romans 8:28'],
+            relatedSubjects: [],
+            recentSubjects: [],
+            openQuestions: [],
+            relevantConstraints: [],
+            establishedClaims: [],
+            evidenceReferences: [],
+            topicLifecycle: 'continuing',
+          },
+          context: [
+            verifiedScriptureContext('John 3:16', 'For God so loved the world.'),
+            verifiedScriptureContext('Romans 8:28', 'All things work together for good.'),
+          ],
+          bibleRetrievalStatus: 'complete',
+        }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(researchSetupCalls).toBe(1);
+  });
+
+  it('retains investigation setup when structured Scripture omissions remain despite exact coverage', async () => {
+    let researchSetupCalls = 0;
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => {
+          researchSetupCalls++;
+          return 'session-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => isReviewCall(messages)
+        ? successfulReviewEvents()
+        : providerEvents('answer', 'John 3:16 describes God’s love.'),
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: 'What does John 3:16 mean?',
+          context: [verifiedScriptureContext(
+            'John 3:16',
+            'For God so loved the world, that he gave his only begotten Son.',
+          )],
+          bibleRetrievalStatus: 'partial',
+          relevantScriptureContextIncomplete: true,
+        }),
+      },
+    );
+
+    expect(response.status).toBe(200);
+    expect(researchSetupCalls).toBe(1);
+  });
+
   it('returns an explicit 429 when the configured process-wide request cap is reached', async () => {
     let releaseGeneration: () => void = () => undefined;
     let markProviderStarted: () => void = () => undefined;
@@ -250,7 +1099,7 @@ describe('Eden gateway mode streaming', () => {
     expect(firstBody).toContain('"type":"completed"');
   });
 
-  it('keeps conversation history while avoiding independent review for a simple follow-up', async () => {
+  it('keeps Bible history and memory while avoiding independent review for a simple follow-up', async () => {
     let researchSetupCalls = 0;
     let providerCalls = 0;
     let generationMessages: Array<{ role: string; content: string }> = [];
@@ -268,7 +1117,7 @@ describe('Eden gateway mode streaming', () => {
         generationMessages = messages;
         return providerEvents(
           'answer',
-          'Water vapor cools, condenses into droplets, and falls as rain.',
+          "Suffering can be among the circumstances Paul has in view, while the verse promises God's work toward good rather than calling suffering good in itself.",
         );
       },
     });
@@ -280,11 +1129,27 @@ describe('Eden gateway mode streaming', () => {
       body: JSON.stringify({
         mode: 'ask',
         conversationId: 'conversation-1',
-        question: 'How does that work?',
+        question: 'Does that include suffering?',
         previousMessages: [
-          { role: 'user', content: 'What causes rain?' },
-          { role: 'assistant', content: 'Rain forms when water vapor cools and condenses.' },
+          { role: 'user', content: 'Explain Romans 8:28.' },
+          { role: 'assistant', content: 'Paul speaks of God working in the lives of believers.' },
+          { role: 'user', content: 'What does all things mean here?' },
+          { role: 'assistant', content: 'It refers to the circumstances described in the passage.' },
         ],
+        context: [
+          {
+            sourceType: 'scripture',
+            label: 'Romans 8:28 (KJV)',
+            content: 'And we know that all things work together for good to them that love God.',
+            translation: 'KJV',
+          },
+          {
+            sourceType: 'memory',
+            label: 'Long-term study note',
+            content: 'The user has been studying suffering in Romans 8.',
+          },
+        ],
+        bibleRetrievalStatus: 'complete',
       }),
     });
     const events = (await response.text()).trim().split('\n')
@@ -293,13 +1158,16 @@ describe('Eden gateway mode streaming', () => {
     expect(response.status).toBe(200);
     expect(providerCalls).toBe(1);
     expect(researchSetupCalls).toBe(0);
-    expect(generationMessages.slice(-3)).toEqual([
-      { role: 'user', content: 'What causes rain?' },
-      { role: 'assistant', content: 'Rain forms when water vapor cools and condenses.' },
-      { role: 'user', content: 'How does that work?' },
+    expect(generationMessages.slice(-5)).toEqual([
+      { role: 'user', content: 'Explain Romans 8:28.' },
+      { role: 'assistant', content: 'Paul speaks of God working in the lives of believers.' },
+      { role: 'user', content: 'What does all things mean here?' },
+      { role: 'assistant', content: 'It refers to the circumstances described in the passage.' },
+      { role: 'user', content: 'Does that include suffering?' },
     ]);
-    expect(generationMessages[0]?.content).toContain('Resolved task:');
-    expect(generationMessages[0]?.content.toLowerCase()).toContain('what causes rain');
+    expect(generationMessages[0]?.content).toContain('Supplied context:');
+    expect(generationMessages[0]?.content).toContain('Romans 8:28 (KJV)');
+    expect(generationMessages[0]?.content).toContain('Long-term study note');
     expect(events.some((event) => event.type === 'draft_token')).toBe(false);
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
@@ -2145,7 +3013,7 @@ describe('Eden gateway mode streaming', () => {
       query.includes('primary-source evidence gap'))).toHaveLength(4);
     expect(finalAnswer).toContain(originalAnswer);
     expect(finalAnswer).not.toContain('Unaccepted Research candidate');
-    expect(finalAnswer).toContain('This is a preliminary answer');
+    expect(finalAnswer).not.toContain('This is a preliminary answer');
     expect(tokenEvents).toHaveLength(1);
     expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
     expect(events.at(-1)).toEqual({ type: 'completed' });
@@ -2957,7 +3825,7 @@ describe('Eden gateway mode streaming', () => {
     expect(events.some((event) => event.type === 'research_step' && event.step === 'generation_completed')).toBe(false);
   });
 
-  it('does not complete a partially streamed answer after provider interruption', async () => {
+  it('delivers and labels a useful partial answer after provider interruption', async () => {
     server = createGatewayServer(config, {
       persistence: createPersistence(),
       authenticate: async () => ({ id: 'user-1', claims: {} }),
@@ -2973,17 +3841,21 @@ describe('Eden gateway mode streaming', () => {
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
     expect(response.status).toBe(200);
-    expect(events.filter((event) => event.type === 'token')).toEqual([]);
-    expect(events.at(-1)).toMatchObject({
-      type: 'error',
-      outcome: 'failed',
-      stage: 'provider_generation',
-    });
-    expect(events.some((event) => event.type === 'completed')).toBe(false);
-    expect(events.some((event) => event.type === 'research_step' && event.step === 'generation_completed')).toBe(false);
+    expect(events.some((event) =>
+      ['token', 'draft_token', 'final_answer'].includes(String(event.type)) &&
+      String(event.text).includes('partial answer'),
+    )).toBe(true);
+    expect(events.some((event) =>
+      ['token', 'final_answer'].includes(String(event.type)) &&
+      String(event.text).includes('This is a partial answer and may be incomplete.'),
+    )).toBe(true);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+    expect(events.some((event) =>
+      event.type === 'research_step' && event.step === 'generation_completed',
+    )).toBe(true);
   });
 
-  it('reports provider truncation as one incomplete terminal event', async () => {
+  it('delivers a partial answer when the provider reports truncation', async () => {
     server = createGatewayServer(config, {
       persistence: createPersistence(),
       authenticate: async () => ({ id: 'user-1', claims: {} }),
@@ -3017,11 +3889,11 @@ describe('Eden gateway mode streaming', () => {
     expect(events.some((event) =>
       event.type === 'token' && event.text === 'Partial answer.',
     )).toBe(true);
-    expect(terminalEvents).toEqual([expect.objectContaining({
-      type: 'error',
-      outcome: 'incomplete',
-      stage: 'provider_generation',
-    })]);
+    expect(events.some((event) =>
+      ['token', 'final_answer'].includes(String(event.type)) &&
+      String(event.text).includes('This is a partial answer and may be incomplete.'),
+    )).toBe(true);
+    expect(terminalEvents).toEqual([{ type: 'completed' }]);
   });
 
   it('redacts provider credentials from logs and terminal errors', async () => {

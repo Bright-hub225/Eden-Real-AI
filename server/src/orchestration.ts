@@ -14,6 +14,8 @@ import type {
 import {
   createSemanticTaskPlan,
   createTheologicalReasoningPlan,
+  type SemanticTaskPlan,
+  type TheologicalReasoningPlan,
 } from './semantic_intelligence.js';
 
 export type ComplexityLevel = 1 | 2 | 3 | 4;
@@ -239,6 +241,58 @@ const MODE_STAGES: Record<EdenMode, readonly string[]> = {
   ],
 };
 
+export function requiresAskSemanticPlanning(
+  request: EdenRequest,
+  semantic?: SemanticTaskPlan,
+  theologicalReasoning?: TheologicalReasoningPlan,
+): boolean {
+  if (request.mode !== 'ask') return false;
+  const taskPlan = semantic ?? createSemanticTaskPlan(
+    request,
+    request.authoritativeInterpretation,
+    request.conversationState,
+  );
+  const theologicalPlan = theologicalReasoning ??
+    createTheologicalReasoningPlan(request, taskPlan);
+  const comparisonRequested = taskPlan.intent === 'comparison' ||
+    /\b(?:compare|contrast|relationship between|relation between|connection between|how (?:are|do|does) .{1,100}\b(?:related|relate|connected)|understand .{1,120}\bdifferently|(?:main|major|various|competing|different)\s+interpretations?|disagree(?:ment)? about|debate over)\b/i.test(
+      taskPlan.resolvedQuestion,
+    );
+  const disputedComparison =
+    /\b(?:main|major|various|different|competing|conflicting|divergent)\s+(?:interpretations?|views?|understandings?)\b/i.test(
+      taskPlan.resolvedQuestion,
+    ) ||
+    /\b(?:christians?|churches|traditions|scholars?)\b.{0,120}\b(?:differently|disagree|debate|vary)\b/i.test(
+      taskPlan.resolvedQuestion,
+    ) ||
+    /\b(?:compare|contrast|different|competing|alternative|various|main)\b.{0,80}\b(?:interpretations?|views?|positions?|readings?|arguments?)\b/i.test(
+      taskPlan.resolvedQuestion,
+    );
+  const doctrinalConcepts = new Set(
+    taskPlan.resolvedQuestion.toLowerCase().match(
+      /\b(?:faith|works|justification|grace|human responsibility|predestination|election|salvation|sin|atonement|covenant|baptism|communion|free will|divine sovereignty|law|gospel|sanctification|forgiveness|mercy)\b/g,
+    ) ?? [],
+  );
+  const distinctDoctrinalConceptComparison =
+    theologicalPlan.applicable && doctrinalConcepts.size > 1;
+  const complexComparison = comparisonRequested &&
+    (
+      taskPlan.entities.length > 1 ||
+      taskPlan.passageTargets.length > 1 ||
+      theologicalPlan.domains.length > 1 ||
+      disputedComparison ||
+      distinctDoctrinalConceptComparison
+    );
+
+  return request.depth === 'deep' ||
+    taskPlan.depth === 'deep' ||
+    taskPlan.intent === 'word_study' ||
+    taskPlan.requiresModelAssistance ||
+    theologicalPlan.requiresModelAssistance ||
+    theologicalPlan.argumentEvaluationRequired ||
+    complexComparison;
+}
+
 export function createWorkflowPlan(request: EdenRequest): WorkflowPlan {
   const heuristic = createHeuristicUnderstanding(request);
   const semantic = createSemanticTaskPlan(
@@ -281,6 +335,11 @@ export function createWorkflowPlan(request: EdenRequest): WorkflowPlan {
     isCompareTask ||
     requiresAskEvidencePlanning ||
     requiresStudyPlanning ||
+    requiresAskSemanticPlanning(
+      request,
+      semanticAssistance,
+      theologicalReasoning,
+    ) ||
     semanticAssistance.requiresModelAssistance ||
     theologicalReasoning.requiresModelAssistance;
   const requiresGapAnalysis = isResearchTask &&
@@ -1249,8 +1308,9 @@ function assessComplexity(request: EdenRequest): ComplexityLevel {
     (wordCount >= 18 && /\b(compare|contrast|evaluate|synthesi[sz]e|trace|investigate|critique|analy[sz]e|relationship|development)\b/i.test(question)) ||
     (depth === 'deep' && wordCount >= 45) ||
     (mode === 'ask' && depth === 'deep' && wordCount >= 8) ||
-    (request.context?.length ?? 0) >= 8 ||
-    (request.previousMessages?.length ?? 0) >= 10
+    (mode !== 'ask' &&
+      ((request.context?.length ?? 0) >= 8 ||
+        (request.previousMessages?.length ?? 0) >= 10))
   ) return 3;
   if (mode === 'compare' || depth === 'deep' || wordCount >= 20) return 2;
   return 1;

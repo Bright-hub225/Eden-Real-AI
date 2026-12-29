@@ -10,7 +10,6 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../../app/providers/authentication_providers.dart';
 import '../../../app/providers/database_providers.dart';
-import '../../../app/providers/eden_backend_warmup_provider.dart';
 import '../../../app/providers/eden_ai_providers.dart';
 import '../../../core/constants/app_config.dart';
 import '../../authentication/domain/authentication_state.dart';
@@ -61,12 +60,6 @@ class _EdenAiScreenState extends ConsumerState<EdenAiScreen> {
   int _citationNavigationGeneration = 0;
   bool _isLoggingOut = false;
   final Map<String, String> _feedbackRatings = {};
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(ref.read(edenBackendWarmupServiceProvider).onEdenAiEntry());
-  }
 
   EdenAiChatArguments get _arguments => EdenAiChatArguments(
         contextLabel: widget.contextLabel,
@@ -1168,18 +1161,13 @@ class _MessageBubbleState extends State<_MessageBubble> {
                                 : null,
                           )),
                   SizedBox(height: labelSpacing),
-                  if (!message.fromUser && message.isProvisional)
+                  if (!message.fromUser &&
+                      message.isProvisional &&
+                      message.status == EdenAiMessageStatus.streaming)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 6),
                       child: Text(
-                        switch (message.status) {
-                          EdenAiMessageStatus.failed ||
-                          EdenAiMessageStatus.incomplete =>
-                            'Draft only - validation did not complete.',
-                          EdenAiMessageStatus.cancelled =>
-                            'Draft only - generation was cancelled.',
-                          _ => 'Draft - checking accuracy before finalizing.',
-                        },
+                        'This response is still being prepared.',
                         style: Theme.of(context).textTheme.labelSmall?.copyWith(
                               color: colorScheme.onSurfaceVariant,
                             ),
@@ -1450,10 +1438,10 @@ class _MessageBubbleState extends State<_MessageBubble> {
                       Expanded(
                         child: Text(switch (message.status) {
                           EdenAiMessageStatus.incomplete =>
-                            'This response did not complete.',
+                            'This answer may be incomplete.',
                           EdenAiMessageStatus.cancelled =>
-                            'This response was cancelled.',
-                          _ => 'This response failed.',
+                            'This response was stopped.',
+                          _ => 'Could not complete this response.',
                         }),
                       ),
                       if (onRetry != null)

@@ -6,7 +6,7 @@ The Flutter client uses `EdenAiGateway` and `EdenAiGatewayClient`. It sends the 
 --dart-define=EDEN_GATEWAY_URL=https://icyfirefly-214ef.app.onebit.ng/api/eden-ai/stream
 ```
 
-The Android client posts directly to this complete streaming endpoint; it does not append the route path. The app's warm-up check derives `https://icyfirefly-214ef.app.onebit.ng/health` from the configured gateway URL.
+The Android client posts directly to this complete streaming endpoint; it does not append the route path.
 
 The server requires these runtime environment variables:
 

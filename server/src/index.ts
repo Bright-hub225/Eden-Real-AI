@@ -20,6 +20,7 @@ import {
   ExecutionBudget,
   planResearchFollowUp,
   planTaskUnderstanding,
+  requiresAskSemanticPlanning,
   shouldUseExternalEvidence,
   studyRetrievalQuestion,
   createAuthoritativeRequestUnderstanding,
@@ -69,7 +70,12 @@ import {
   withProviderStage,
   withRequestPerformanceTelemetry,
 } from './performance_telemetry.js';
-import { createSemanticTaskPlan } from './semantic_intelligence.js';
+import {
+  createSemanticTaskPlan,
+  extractPassageTargets,
+  hasAskFollowUpCue,
+  type SemanticTaskPlan,
+} from './semantic_intelligence.js';
 
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
 const MAX_WORKFLOW_DURATION_MS = 300_000;
@@ -1092,24 +1098,43 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       let generatedAnswer = '';
       let provisionalAnswerStarted = false;
       let liveAnswerStreamed = false;
-      for await (const event of tokens) {
-        if (event.type === 'token') {
-          generatedAnswer += event.text;
-          if (streamSimpleAskLive) {
-            if (!writeEvent(response, { type: 'token', text: event.text })) {
-              await waitForResponseDrain(response, abort.signal);
-            }
-            if (event.text.length > 0) liveAnswerStreamed = true;
-          } else if (streamProvisionalAnswer) {
-            if (!writeEvent(response, { type: 'draft_token', text: event.text })) {
-              await waitForResponseDrain(response, abort.signal);
-            }
-            if (!provisionalAnswerStarted && event.text.length > 0) {
-              provisionalAnswerStarted = true;
-              recordRequestStage('backend_first_provisional_token_emitted');
+      let providerStreamInterrupted = false;
+      try {
+        for await (const event of tokens) {
+          if (event.type === 'token') {
+            generatedAnswer += event.text;
+            if (streamSimpleAskLive) {
+              if (!writeEvent(response, { type: 'token', text: event.text })) {
+                await waitForResponseDrain(response, abort.signal);
+              }
+              if (event.text.length > 0) liveAnswerStreamed = true;
+            } else if (streamProvisionalAnswer) {
+              if (!writeEvent(response, { type: 'draft_token', text: event.text })) {
+                await waitForResponseDrain(response, abort.signal);
+              }
+              if (!provisionalAnswerStarted && event.text.length > 0) {
+                provisionalAnswerStarted = true;
+                recordRequestStage('backend_first_provisional_token_emitted');
+              }
             }
           }
         }
+      } catch (error) {
+        if (
+          abort.signal.aborted ||
+          response.destroyed ||
+          response.writableEnded ||
+          generatedAnswer.trim().length === 0
+        ) {
+          throw error;
+        }
+        providerStreamInterrupted = true;
+        console.warn(JSON.stringify({
+          type: 'provider_generation_partial',
+          requestId,
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+          generatedCharacters: generatedAnswer.length,
+        }));
       }
 
       const originalAnswer = generatedAnswer;
@@ -1372,6 +1397,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         let previousEvidenceCount = sourceLookup.sources.length;
         let researchRevisionIterations = 0;
         while (
+          !providerStreamInterrupted &&
           !abort.signal.aborted &&
           review.result.available &&
           (!review.result.deliverComplete ||
@@ -1765,6 +1791,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         ].filter(Boolean);
         currentAcceptedAnswer += `\n\n**Attachment note:** ${notices.join(' ')}`;
       }
+      if (providerStreamInterrupted) {
+        currentAcceptedAnswer +=
+          '\n\n**Response note:** The AI provider stream was interrupted. ' +
+          'This is a partial answer and may be incomplete.';
+      }
       const sourceMarkerCheckStep = unmatchedSourceMarkers.length > 0
         ? 'source_markers_unmatched'
         : /\[S\d+\]/.test(currentAcceptedAnswer)
@@ -1961,6 +1992,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           ...previousQuestions,
           ...(review.result.deliverComplete ? [] : currentQuestions),
           ...reviewGaps.map((gap) => `Review gap: ${gap}`),
+          ...(providerStreamInterrupted
+            ? ['The provider response was interrupted; the answer may be incomplete.']
+            : []),
         ];
         investigation = {
           ...investigation,
@@ -1978,13 +2012,17 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           stageId,
         );
         investigation = assessInvestigationCompletion(investigation, {
-          questionAddressed: review.result.deliverComplete,
+          questionAddressed:
+            review.result.deliverComplete && !providerStreamInterrupted,
           requiredDimensionsInvestigated:
             !workflowPlan.requiresTaskPlanning ||
             (taskUnderstanding !== undefined &&
               taskUnderstanding.source !== 'heuristic'),
           significantEvidenceGaps: [
             ...reviewGaps,
+            ...(providerStreamInterrupted
+              ? ['The provider response was interrupted; the answer may be incomplete.']
+              : []),
             ...(requiredEvidenceUnavailable
               ? ['Required external evidence was unavailable or only partially retrieved.']
               : []),
@@ -2027,7 +2065,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             investigation,
             investigationRevision,
           );
-          currentAcceptedAnswer += '\n\nThis is a preliminary answer; the investigation has not met its completion criteria.';
           await emitResearch(
             response,
             dependencies.persistence,
@@ -2679,6 +2716,19 @@ function workflowProgressFor(
   }
 }
 
+function isSafeAskFollowUpReference(
+  request: EdenRequest,
+  semantic: SemanticTaskPlan,
+): boolean {
+  if (!hasAskFollowUpCue(request.question) && !semantic.followUpTarget) {
+    return !semantic.clarificationRequired;
+  }
+  return !semantic.clarificationRequired &&
+    semantic.topicContinuity === 'continuing' &&
+    Boolean(semantic.followUpTarget) &&
+    semantic.followUpCandidates.length === 1;
+}
+
 export function isLowRiskSimpleAsk(
   request: EdenRequest,
   workflowPlan?: WorkflowPlan,
@@ -2686,28 +2736,231 @@ export function isLowRiskSimpleAsk(
   if (workflowPlan?.requiresTaskPlanning) return false;
   if (request.mode !== 'ask') return false;
   if (request.resumeInvestigationId) return false;
-  if (request.attachments?.length || request.context?.length || request.externalSources?.length || request.previousMessages?.length) {
+  if (
+    request.attachments?.length ||
+    request.externalSources?.length ||
+    request.bibleRetrievalFailed ||
+    request.researchRetrievalFailed ||
+    (request.bibleRetrievalStatus !== undefined &&
+      request.bibleRetrievalStatus !== 'not_requested' &&
+      request.bibleRetrievalStatus !== 'complete' &&
+      request.bibleRetrievalStatus !== 'partial')
+  ) {
     return false;
   }
   const question = request.question.trim();
   const wordCount = question.split(/\s+/).filter(Boolean).length;
   if (wordCount > 40) return false;
-  if (/\b(?:scripture|bible|passage|verse|chapter|book of|john|matthew|mark|luke|acts|genesis|exodus|leviticus|numbers|deuteronomy|joshua|judges|ruth|samuel|kings|chronicles|ezra|nehemiah|esther|job|psalm|proverb|ecclesiastes|isaiah|jeremiah|lamentations|ezekiel|daniel|hosea|joel|amos|obadiah|jonah|micah|nahum|habakkuk|zephaniah|haggai|zechariah|malachi|romans|corinthians|galatians|ephesians|philippians|colossians|thessalonians|timothy|titus|philemon|hebrews|james|peter|jude|revelation)\b/i.test(question)) {
-    return false;
-  }
-  if (/\b(?:god|jesus|christ|holy spirit|faith|sin|prayer|church|gospel|salvation|grace|saint|apostle|creation|heaven|hell|resurrection|trinity|baptism|covenant|worship|sermon|biblical|scriptural|spiritual)\b/i.test(question)) {
-    return false;
-  }
-  if (/\b(?:\d{1,2}:\d{1,2}(?:-\d{1,2})?|chapter\s+\d+|strong'?s?\s*#?\s*\d*[gh]\d+)\b/i.test(question)) {
-    return false;
-  }
   if (/\b(?:one sentence|one-sentence|exactly \d+ (?:lines?|sentences?|words?)|bullet|bullets|format|respond in|answer in)\b/i.test(question)) {
     return false;
   }
-  if (/\b(?:research|investigate|analy[sz]e|compare|history|historical|archaeolog(?:y|ical)|manuscript|chronology|chronological|source|sources|citation|cite|prove|study|Hebrew|Hebrew|Greek|Aramaic|Strong|theolog(?:y|ical)|doctrine|denomination|apologetics)\b/i.test(question)) {
-    return false;
-  }
+  const semantic = createSemanticTaskPlan(
+    request,
+    request.authoritativeInterpretation,
+    request.conversationState,
+  );
+  if (
+    !isSafeAskFollowUpReference(request, semantic) ||
+    semantic.clarificationRequired ||
+    requiresAskSemanticPlanning(request, semantic) ||
+    shouldRetrieveSources(
+      'ask',
+      semantic.resolvedQuestion,
+      workflowPlan?.requiresCurrentInformation,
+    )
+  ) return false;
+  if (
+    request.bibleRetrievalStatus === 'partial' &&
+    getRequiredAskPassages(request, semantic).length === 0
+  ) return false;
+  if (!hasSufficientAskScriptureContext(request, semantic)) return false;
   return true;
+}
+
+function getRequiredAskPassages(
+  request: EdenRequest,
+  semantic: SemanticTaskPlan,
+): string[] {
+  const followUpPassages = semantic.followUpTarget
+    ? request.conversationState?.activePassages ?? []
+    : [];
+  const historyPassages: string[] = [];
+  if (semantic.followUpTarget && followUpPassages.length === 0) {
+    const priorUserMessages = (request.previousMessages ?? [])
+      .filter((message) => message.role === 'user');
+    for (let index = priorUserMessages.length - 1; index >= 0; index--) {
+      const message = priorUserMessages[index]!.content;
+      const references = extractPassageTargets(message);
+      if (references.length > 0) {
+        historyPassages.push(...references);
+        break;
+      }
+      if (!/\b(?:this|that|here|above|same|it|they|them|those|these)\b/i.test(message)) {
+        break;
+      }
+    }
+  }
+  return [...new Set([
+    ...semantic.passageTargets,
+    ...extractPassageTargets(semantic.resolvedQuestion),
+    ...extractPassageTargets(semantic.followUpTarget ?? ''),
+    ...followUpPassages,
+    ...historyPassages,
+  ])];
+}
+
+function hasSufficientAskScriptureContext(
+  request: EdenRequest,
+  semantic: SemanticTaskPlan,
+): boolean {
+  const requiredPassages = getRequiredAskPassages(request, semantic);
+  const question = `${request.question}\n${semantic.resolvedQuestion}`;
+  const context = request.context ?? [];
+  const contextSelectionIncomplete = context.some((item) =>
+    /\bcontext selection\b/i.test(item.label) &&
+    /\b(?:omitted|omission(?:s)?|partial|unresolved|coverage may be partial)\b/i.test(
+      `${item.label}\n${item.content}`,
+    ),
+  );
+  if (
+    contextSelectionIncomplete ||
+    request.relevantScriptureContextIncomplete
+  ) return false;
+
+  const scriptureRequired = semantic.evidenceRequirements.includes('bible_context') ||
+    requiredPassages.length > 0 ||
+    /\b(?:bible|scripture|biblical|verse|passage|chapter)\b/i.test(question);
+  if (!scriptureRequired) return true;
+
+  const expectedTranslation = normalizeTranslation(request.translation ?? 'KJV');
+  const scriptureItems = context.filter((item) => {
+    if (
+      item.sourceType.toLowerCase() !== 'scripture' ||
+      !item.content.trim() ||
+      item.verified !== true ||
+      normalizeTranslation(item.translation ?? '') !== expectedTranslation
+    ) return false;
+    const evidence = item.evidence;
+    const sourceSpecific = evidence?.sourceSpecific;
+    return Boolean(
+      evidence &&
+      evidence.category === 'scripture' &&
+      evidence.retrieval.status === 'retrieved' &&
+      evidence.verification === 'locally_verified' &&
+      evidence.completeness === 'full_record' &&
+      evidence.provenance.sourceIdentity.trim() &&
+      evidence.provenance.sourceName.trim() &&
+      evidence.provenance.sourceIdentity === item.source &&
+      evidence.sourceSpecific.translation &&
+      normalizeTranslation(String(evidence.sourceSpecific.translation)) ===
+        expectedTranslation &&
+      sourceSpecific?.label === item.label &&
+      evidence.relatedPassages.length > 0 &&
+      evidence.limitations.length === 0 &&
+      evidence.conflicts.length === 0 &&
+      !/\b(?:content truncated|truncated excerpt|incomplete passage|partial passage)\b|\[\s*content omitted\s*\]|(?:\.{3}|…)\s*$/i.test(item.content)
+    );
+  });
+  if (scriptureItems.length === 0) return false;
+
+  if (requiredPassages.length > 0) {
+    return requiredPassages.every((target) =>
+      isPassageCovered(target, scriptureItems),
+    );
+  }
+
+  const topic = question.match(
+    /\b(?:about|concerning|regarding|on)\s+([^?.!]+)/i,
+  )?.[1] ?? question;
+  const stopWords = new Set([
+    'about', 'after', 'also', 'and', 'are', 'biblical', 'bible', 'does',
+    'from', 'have', 'into', 'just', 'scripture', 'should', 'that', 'their',
+    'there', 'these', 'they', 'this', 'those', 'through', 'what', 'when',
+    'where', 'which', 'while', 'with', 'would', 'your',
+  ]);
+  const topicTerms = topic.toLowerCase()
+    .match(/[a-z]+/g)
+    ?.map(normalizeTopicTerm)
+    .filter((term) => (term.length >= 4 || term === 'sin') && !stopWords.has(term)) ?? [];
+  if (topicTerms.length === 0) return false;
+  const suppliedText = scriptureItems.flatMap((item) => [
+    item.label,
+    item.subject ?? '',
+    item.content,
+    ...(item.evidence?.relatedEntities ?? []),
+  ]).join(' ').toLowerCase();
+  const suppliedTerms = new Set(
+    suppliedText.match(/[a-z]+/g)?.map(normalizeTopicTerm) ?? [],
+  );
+  return topicTerms.every((term) => suppliedTerms.has(term));
+}
+
+function normalizeTranslation(value: string): string {
+  const normalized = value.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return ['kjv', 'kingjamesversion', 'authorizedversion'].includes(normalized)
+    ? 'kjv'
+    : normalized;
+}
+
+function normalizeTopicTerm(value: string): string {
+  if (value.length > 7 && value.endsWith('ness')) return value.slice(0, -4);
+  if (value.length > 6 && value.endsWith('ing')) return value.slice(0, -3);
+  if (value.length > 5 && value.endsWith('ies')) return `${value.slice(0, -3)}y`;
+  if (value.length > 4 && value.endsWith('s')) return value.slice(0, -1);
+  return value;
+}
+
+function isPassageCovered(
+  target: string,
+  scriptureItems: NonNullable<EdenRequest['context']>,
+): boolean {
+  const targetReference = parsePassageReference(target);
+  if (!targetReference) return false;
+  const coverage = scriptureItems
+    .flatMap((item) => item.evidence?.relatedPassages ?? [])
+    .flatMap((reference) => extractPassageTargets(reference))
+    .map(parsePassageReference)
+    .filter((reference) =>
+      reference !== undefined &&
+      reference.book === targetReference.book &&
+      reference.chapter === targetReference.chapter,
+    );
+  if (targetReference.startVerse === undefined) return false;
+  let nextVerse = targetReference.startVerse;
+  const targetEnd = targetReference.endVerse ?? targetReference.startVerse;
+  for (const reference of coverage
+    .filter((item): item is NonNullable<typeof item> =>
+      item !== undefined && item.startVerse !== undefined,
+    )
+    .sort((left, right) => left.startVerse! - right.startVerse!)) {
+    if (reference.endVerse! < nextVerse) continue;
+    if (reference.startVerse! > nextVerse) return false;
+    nextVerse = Math.max(nextVerse, reference.endVerse! + 1);
+    if (nextVerse > targetEnd) return true;
+  }
+  return false;
+}
+
+function parsePassageReference(value: string): {
+  book: string;
+  chapter: number;
+  startVerse?: number;
+  endVerse?: number;
+} | undefined {
+  const match = value.trim().match(
+    /^(.+?)\s+(\d{1,3})(?::(\d{1,3})(?:[-–](\d{1,3}))?)?$/,
+  );
+  if (!match) return undefined;
+  return {
+    book: match[1]!.toLowerCase().replace(/[^a-z0-9]/g, ''),
+    chapter: Number(match[2]),
+    ...(match[3]
+      ? {
+          startVerse: Number(match[3]),
+          endVerse: Number(match[4] ?? match[3]),
+        }
+      : {}),
+  };
 }
 
 export function isLowRiskSimpleFollowUpAsk(
@@ -2721,12 +2974,12 @@ export function isLowRiskSimpleFollowUpAsk(
     request.resumeInvestigationId ||
     request.replaceSequenceNumber !== undefined ||
     request.attachments?.length ||
-    request.context?.length ||
     request.externalSources?.length ||
     request.bibleRetrievalFailed ||
     request.researchRetrievalFailed ||
     (request.bibleRetrievalStatus !== undefined &&
-      request.bibleRetrievalStatus !== 'not_requested')
+      request.bibleRetrievalStatus !== 'not_requested' &&
+      request.bibleRetrievalStatus !== 'complete')
   ) {
     return false;
   }
@@ -2735,20 +2988,18 @@ export function isLowRiskSimpleFollowUpAsk(
     .filter((message) => message.role === 'user');
   if (previousUserMessages.length === 0) return false;
 
-  const requestWithoutHistory = { ...request, previousMessages: [] };
-  if (!isLowRiskSimpleAsk(requestWithoutHistory, workflowPlan)) return false;
-
   const semantic = createSemanticTaskPlan(
     request,
     request.authoritativeInterpretation,
     request.conversationState,
   );
   if (
-    semantic.intent !== 'follow_up' ||
+    !isSafeAskFollowUpReference(request, semantic) ||
     !semantic.followUpTarget ||
     semantic.clarificationRequired ||
     semantic.requiresModelAssistance ||
     semantic.depth === 'deep' ||
+    requiresAskSemanticPlanning(request, semantic) ||
     semantic.topicContinuity !== 'continuing' ||
     shouldRetrieveSources(
       'ask',
@@ -2758,24 +3009,7 @@ export function isLowRiskSimpleFollowUpAsk(
   ) {
     return false;
   }
-
-  const priorSubjects = [
-    ...previousUserMessages.map((message) => message.content),
-    ...(request.conversationState
-      ? [
-        request.conversationState.activeSubject,
-        ...request.conversationState.activeEntities,
-        ...request.conversationState.relatedSubjects,
-      ]
-      : []),
-  ].filter((subject) => subject.trim().length > 0);
-
-  return priorSubjects.every((subject) =>
-    isLowRiskSimpleAsk(
-      { ...requestWithoutHistory, question: subject },
-      workflowPlan,
-    ),
-  );
+  return isLowRiskSimpleAsk(request, workflowPlan);
 }
 
 async function runAnswerReview(

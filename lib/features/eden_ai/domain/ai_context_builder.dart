@@ -790,6 +790,7 @@ class AIContextBuilder {
       protectedItems:
           existing.map(evidenceNormalizer.normalize).toList(growable: false),
     );
+    var relevantScriptureContextIncomplete = false;
     for (final item in evaluatedCandidates.keptItems) {
       final normalized = evidenceNormalizer.normalize(item);
       final key = _contextKey(normalized);
@@ -801,12 +802,39 @@ class AIContextBuilder {
         continue;
       }
       if (context.length >= plan.maxItems) {
+        if (request.mode == EdenAiMode.ask &&
+            normalized.sourceType == EdenAiSourceType.scripture) {
+          relevantScriptureContextIncomplete = true;
+        }
         omittedContextItems++;
         continue;
       }
       contextIndices[key] = context.length;
       context.add(normalized);
     }
+
+    final expectedScriptureContextKeys = <String>{
+      for (final item in request.context)
+        if (item.sourceType == EdenAiSourceType.scripture &&
+            item.label != 'Attached Bible reference' &&
+            item.label != 'Bible text not supplied' &&
+            item.content.trim().isNotEmpty)
+          _contextKey(evidenceNormalizer.normalize(item)),
+      for (final item in candidates)
+        if (item.sourceType == EdenAiSourceType.scripture &&
+            item.content.trim().isNotEmpty)
+          _contextKey(evidenceNormalizer.normalize(item)),
+    };
+    final retainedScriptureContextKeys = {
+      for (final item in context)
+        if (item.sourceType == EdenAiSourceType.scripture &&
+            item.content.trim().isNotEmpty)
+          _contextKey(item),
+    };
+    final askScriptureContextOmitted = request.mode == EdenAiMode.ask &&
+        expectedScriptureContextKeys
+            .difference(retainedScriptureContextKeys)
+            .isNotEmpty;
 
     final contextSelectionWarning = omittedContextItems > 0
         ? 'Context selection: some supplied or retrieved evidence was omitted '
@@ -833,6 +861,8 @@ class AIContextBuilder {
     } else if (retrievedItems.isEmpty) {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.empty;
     } else if (emptyRetrievals > 0) {
+      bibleRetrievalStatus = EdenAiBibleRetrievalStatus.partial;
+    } else if (askScriptureContextOmitted) {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.partial;
     } else {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.complete;
@@ -882,6 +912,9 @@ class AIContextBuilder {
       context: context,
       bibleRetrievalFailed: bibleRetrievalFailed,
       bibleRetrievalStatus: bibleRetrievalStatus,
+      relevantScriptureContextIncomplete:
+          relevantScriptureContextIncomplete ||
+              request.relevantScriptureContextIncomplete,
       researchRetrievalFailed: researchRetrievalFailed,
       conversationState: request.conversationState,
     );
@@ -946,6 +979,7 @@ class AIContextBuilder {
     List<EdenAiContextItem>? context,
     bool bibleRetrievalFailed = false,
     EdenAiBibleRetrievalStatus? bibleRetrievalStatus,
+    bool relevantScriptureContextIncomplete = false,
     bool researchRetrievalFailed = false,
     EdenConversationState? conversationState,
   }) =>
@@ -962,6 +996,8 @@ class AIContextBuilder {
         replaceSequenceNumber: request.replaceSequenceNumber,
         bibleRetrievalFailed: bibleRetrievalFailed,
         bibleRetrievalStatus: bibleRetrievalStatus,
+        relevantScriptureContextIncomplete:
+            relevantScriptureContextIncomplete,
         researchRetrievalFailed: researchRetrievalFailed,
         translation: translation,
         diagramRequest: request.diagramRequest,
@@ -978,6 +1014,15 @@ class AIContextBuilder {
     final explicitTranslation = _explicitTranslation(question);
     final requestedTranslation = explicitTranslation ?? selectedTranslation;
     if (requestedTranslation == null) {
+      if (_retriever is! BibleTranslationCatalog) {
+        return const _TranslationResolution();
+      }
+      final available =
+          await (_retriever as BibleTranslationCatalog).availableTranslations();
+      final kjv = _matchAvailableTranslation('KJV', available);
+      if (kjv != null) {
+        return const _TranslationResolution(name: 'KJV');
+      }
       return const _TranslationResolution();
     }
 

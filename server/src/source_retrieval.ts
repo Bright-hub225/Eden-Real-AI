@@ -171,7 +171,7 @@ const WRITING_REQUEST_PATTERN =
 const WRITING_EVIDENCE_PATTERN =
   /\b(research|source|citation|cite|histor(?:y|ical)|academic|scholarly|current|latest|evidence|bible|scripture|theolog|documentary|thesis|dissertation|verify|fact[- ]check)\b/i;
 const ASK_EVIDENCE_REQUEST_PATTERN =
-  /\b(?:historians?|historical(?:ly)?|primary sources?|source[- ]backed|with sources|with citations|cite(?: your| the)? sources|provide sources|according to (?:researchers|historians|scholars|studies)|what do (?:researchers|historians|scholars|studies) say|what does the evidence show|how do we know|back (?:this|that|it) up)\b/i;
+  /\b(?:historians?|historical(?:ly)?|historical research|primary sources?|source[- ]backed|with sources|with citations|cite(?: your| the)? sources|provide sources|external sources?|according to (?:researchers|historians|scholars|studies)|what do (?:researchers|historians|scholars|studies) say|what does the evidence show|how do we know|back (?:this|that|it) up|strong(?:'s)?\s*(?:#?\s*[gh]\d+|number|identifier|concordance|reference|definition)|lexicon|lemma|morpholog(?:y|ical)|original[- ]language|(?:greek|hebrew|aramaic)\s+(?:word|meaning|term|lemma|language|lexicon|morphology)|(?:word|term|lemma)\b.{0,60}\b(?:greek|hebrew|aramaic)|academic consensus|scholarly consensus|academic research|academic disagreements?|scholarly disagreements?|scholarly disagreement|(?:academics?|scholars?)\s+(?:differ|disagree|debate|contest)|(?:academics?|scholars?)\b.{0,80}\b(?:differ|disagree|debate|contest)|scholarly (?:views?|interpretations?|arguments?|research|analysis)|what do (?:biblical )?scholars? (?:disagree|debate|argue|say|think)|what does (?:historical )?research say|scholarly arguments?|disputed doctrine|(?:disputed|contested)\s+(?:theological|doctrinal|biblical)?\s*(?:claim|question|issue|doctrine|interpretation)|(?:claim|doctrine|interpretation)\b.{0,40}\b(?:disputed|contested|debated)|(?:different|competing|conflicting|divergent|main|major|various) interpretations?)\b/i;
 const ASK_CASUAL_GREETING_PATTERN =
   /^\s*(?:(?:hi|hello|hey)[,!\s]+)?(?:hi|hello|hey|good (?:morning|afternoon|evening)|how are you(?: doing)?(?: today)?|what(?:'s| is) up|how(?:'s| is) it going)[.!?]?\s*$/i;
 
@@ -193,6 +193,10 @@ export function shouldRetrieveSources(
   }
   if (requiresCurrentInformation) return true;
   if (mode === 'ask' && ASK_EVIDENCE_REQUEST_PATTERN.test(question)) return true;
+  if (mode === 'ask') {
+    return /\b(?:when did|when was|where did|biography|born|died|archaeolog(?:y|ical)|chronolog(?:y|ical)|manuscript|citation|cite|source|evidence|research|current|latest|recent|today|this year|20\d{2})\b/i.test(question) ||
+      /\b(who is|what is|what are)\b.{0,80}\b(president|prime minister|monarch|king|queen|leader|ceo|weather|stock price|exchange rate|population)\b/i.test(question);
+  }
   if (
     mode === 'study' &&
     /\b(?:manuscript|dead sea scrolls?|septuagint|masoretic|textual criticism|textual variant|doctrine|denomination|church history|patristic|church father)\b/i.test(question)

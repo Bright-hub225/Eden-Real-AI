@@ -10,9 +10,15 @@ import 'package:eden_bible/features/bible/domain/bible_retrieval_planner.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _FakeRetriever
-    implements BibleContextRetriever, TranslationAwareBibleContextRetriever {
+    implements
+        BibleContextRetriever,
+        TranslationAwareBibleContextRetriever,
+        BibleTranslationCatalog {
   final queries = <String>[];
   final limits = <int>[];
+
+  @override
+  Future<List<String>> availableTranslations() async => const ['KJV'];
 
   @override
   Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) =>
@@ -48,14 +54,63 @@ class _FakeRetriever
   }
 }
 
-class _UnavailableRetriever implements BibleContextRetriever {
+class _OverflowScriptureRetriever
+    implements
+        BibleContextRetriever,
+        TranslationAwareBibleContextRetriever,
+        BibleTranslationCatalog {
+  @override
+  Future<List<String>> availableTranslations() async => const ['KJV'];
+
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) =>
+      _result(query, 'KJV');
+
+  @override
+  Future<BibleRetrievalResult> retrieveForTranslation(
+    String query, {
+    required String translation,
+    int limit = 8,
+  }) =>
+      _result(query, translation);
+
+  Future<BibleRetrievalResult> _result(
+    String query,
+    String translation,
+  ) async =>
+      BibleRetrievalResult(
+        query: query,
+        referenceDetected: true,
+        items: [
+          for (var verse = 16; verse <= 18; verse++)
+            EdenAiContextItem(
+              sourceType: EdenAiSourceType.scripture,
+              label: 'John 3:$verse',
+              content: 'Verified verse $verse.',
+              translation: translation,
+              verified: true,
+              source: 'local Bible database',
+            ),
+        ],
+      );
+}
+
+class _UnavailableRetriever
+    implements BibleContextRetriever, BibleTranslationCatalog {
+  @override
+  Future<List<String>> availableTranslations() async => const ['KJV'];
+
   @override
   Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async {
     throw Exception('Local database is unavailable.');
   }
 }
 
-class _EmptyResultRetriever implements BibleContextRetriever {
+class _EmptyResultRetriever
+    implements BibleContextRetriever, BibleTranslationCatalog {
+  @override
+  Future<List<String>> availableTranslations() async => const ['KJV'];
+
   @override
   Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) async =>
       BibleRetrievalResult(
@@ -313,34 +368,45 @@ void main() {
       EdenAiBibleRetrievalStatus.notRequested,
     );
 
-    final unavailable = await AIContextBuilder(_FakeRetriever()).build(
+    final defaultKjv = await AIContextBuilder(_FakeRetriever()).build(
       const EdenAiRequest(
         mode: EdenAiMode.ask,
         userMessage: 'Explain Genesis 6:1.',
       ),
     );
     expect(
-      unavailable.request.bibleRetrievalStatus,
-      EdenAiBibleRetrievalStatus.unavailable,
+      defaultKjv.request.translation,
+      'KJV',
+    );
+    expect(
+      defaultKjv.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.complete,
+    );
+    expect(
+      defaultKjv.request.context.any(
+        (item) =>
+            item.sourceType == EdenAiSourceType.scripture &&
+            item.translation == 'KJV',
+      ),
+      isTrue,
     );
 
     final empty = await AIContextBuilder(_EmptyResultRetriever()).build(
       const EdenAiRequest(
         mode: EdenAiMode.ask,
         userMessage: 'Explain Genesis 6:1.',
-        translation: 'KJV',
       ),
     );
     expect(
       empty.request.bibleRetrievalStatus,
       EdenAiBibleRetrievalStatus.empty,
     );
+    expect(empty.request.translation, 'KJV');
 
     final failed = await AIContextBuilder(_UnavailableRetriever()).build(
       const EdenAiRequest(
         mode: EdenAiMode.ask,
         userMessage: 'Explain Genesis 6:1.',
-        translation: 'KJV',
       ),
     );
     expect(
@@ -377,7 +443,72 @@ void main() {
   });
 
   test(
-      'keeps supplied passage text when translation-specific retrieval is unavailable',
+    'Ask marks Scripture coverage partial when context selection drops verses',
+    () async {
+      final result = await AIContextBuilder(
+        _OverflowScriptureRetriever(),
+      ).build(
+        const EdenAiRequest(
+          mode: EdenAiMode.ask,
+          userMessage: 'Explain John 3:16.',
+          translation: 'KJV',
+        ),
+        maxItems: 2,
+      );
+
+      expect(
+        result.request.bibleRetrievalStatus,
+        EdenAiBibleRetrievalStatus.partial,
+      );
+      expect(result.request.relevantScriptureContextIncomplete, isTrue);
+      expect(result.request.context, hasLength(2));
+      expect(
+        result.request.context.any(
+          (item) => item.label == 'Context selection',
+        ),
+        isFalse,
+      );
+      expect(
+        result.request.toJson()['relevantScriptureContextIncomplete'],
+        isTrue,
+      );
+    },
+  );
+
+  test('unrelated omitted context does not mark Scripture evidence incomplete',
+      () async {
+    final result = await AIContextBuilder(_FakeRetriever()).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.ask,
+        userMessage: 'What is photosynthesis?',
+        context: [
+          EdenAiContextItem(
+            sourceType: EdenAiSourceType.scripture,
+            label: 'Genesis 1:1',
+            content: 'In the beginning God created the heaven and the earth.',
+            translation: 'KJV',
+          ),
+          EdenAiContextItem(
+            sourceType: EdenAiSourceType.scripture,
+            label: 'Psalm 23:1',
+            content: 'The Lord is my shepherd; I shall not want.',
+            translation: 'KJV',
+          ),
+        ],
+      ),
+      maxItems: 1,
+    );
+
+    expect(result.request.relevantScriptureContextIncomplete, isFalse);
+    expect(
+      result.request.toJson().containsKey(
+            'relevantScriptureContextIncomplete',
+          ),
+      isFalse,
+    );
+  });
+
+  test('keeps supplied passage text with the default KJV translation',
       () async {
     const passage =
         'Acts 13:10 [selected verse]: And said, O full of all subtilty and all mischief.';
@@ -400,8 +531,9 @@ void main() {
 
     expect(
       result.request.bibleRetrievalStatus,
-      EdenAiBibleRetrievalStatus.unavailable,
+      EdenAiBibleRetrievalStatus.complete,
     );
+    expect(result.request.translation, 'KJV');
     expect(
       result.request.context.any((item) => item.content == passage),
       isTrue,
@@ -1025,7 +1157,7 @@ void main() {
   });
 
   test(
-      'deep-research KJV records are not substituted for an unselected version',
+      'Research deep-research KJV records are used with the default KJV translation',
       () async {
     final research = _FakeResearchDataSource()
       ..deepResponses.add(const BibleResearchItem(
@@ -1038,20 +1170,21 @@ void main() {
       _FakeRetriever(),
       researchDataSource: research,
     ).build(const EdenAiRequest(
-      mode: EdenAiMode.study,
-      userMessage: 'Study John 3:16 in context',
+      mode: EdenAiMode.research,
+      userMessage: 'Investigate the historical evidence for John 3:16',
     ));
 
-    expect(result.request.translation, isNull);
+    expect(result.request.translation, 'KJV');
+    expect(research.deepQueries, isNotEmpty);
     expect(
       result.request.context.any((item) => item.content == 'KJV-only text'),
-      isFalse,
+      isTrue,
     );
     expect(
       result.request.context.any(
         (item) => item.label == 'Bible text not supplied',
       ),
-      isTrue,
+      isFalse,
     );
   });
 
@@ -1544,7 +1677,8 @@ void main() {
     );
   });
 
-  test('exact English occurrences are skipped when no translation is selected',
+  test(
+      'exact English occurrences default to KJV when no translation is selected',
       () async {
     final research = _FakeResearchDataSource();
     final result = await AIContextBuilder(
@@ -1555,14 +1689,12 @@ void main() {
       userMessage: 'Word study of love',
     ));
 
-    expect(research.englishWordLookups, isEmpty);
+    expect(research.englishWordLookups, ['love:KJV:8']);
     expect(result.request.researchRetrievalFailed, isFalse);
+    expect(result.request.translation, 'KJV');
     expect(
       result.evidencePackage.coverageWarnings,
-      contains(
-        contains(
-            'no Bible translation is selected; no version was substituted'),
-      ),
+      isNot(contains(contains('no Bible translation is selected'))),
     );
   });
 

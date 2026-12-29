@@ -742,6 +742,7 @@ class EdenAiRequest {
       this.replaceSequenceNumber,
       this.bibleRetrievalFailed = false,
       this.bibleRetrievalStatus,
+      this.relevantScriptureContextIncomplete = false,
       this.researchRetrievalFailed = false,
       this.translation,
       this.diagramRequest = false,
@@ -762,6 +763,7 @@ class EdenAiRequest {
   final int? replaceSequenceNumber;
   final bool bibleRetrievalFailed;
   final EdenAiBibleRetrievalStatus? bibleRetrievalStatus;
+  final bool relevantScriptureContextIncomplete;
   final bool researchRetrievalFailed;
   final String? translation;
   final bool diagramRequest;
@@ -785,6 +787,8 @@ class EdenAiRequest {
         if (bibleRetrievalFailed) 'bibleRetrievalFailed': true,
         if (bibleRetrievalStatus != null)
           'bibleRetrievalStatus': bibleRetrievalStatus!.apiValue,
+        if (relevantScriptureContextIncomplete)
+          'relevantScriptureContextIncomplete': true,
         if (researchRetrievalFailed) 'researchRetrievalFailed': true,
         if (translation != null) 'translation': translation,
         if (diagramRequest) 'diagramRequest': true,

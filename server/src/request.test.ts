@@ -101,6 +101,20 @@ describe('Eden request contract', () => {
     }
   });
 
+  it('parses the structured relevant-Scripture omission signal', () => {
+    const request = parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain John 3:16.',
+      relevantScriptureContextIncomplete: true,
+    });
+    expect(request.relevantScriptureContextIncomplete).toBe(true);
+    expect(() => parseEdenRequest({
+      mode: 'ask',
+      question: 'Explain John 3:16.',
+      relevantScriptureContextIncomplete: 'true',
+    })).toThrow('relevantScriptureContextIncomplete is invalid');
+  });
+
   it('accepts bounded structured conversation state', () => {
     const request = parseEdenRequest({
       mode: 'study',
@@ -269,7 +283,7 @@ describe('Eden request contract', () => {
   );
 
   it.each(Object.keys(EDEN_MODE_CONTRACTS))(
-    'includes Pishon Tech identity and model-disclosure rules in %s mode',
+    'identifies Eden AI and preserves model-disclosure rules in %s mode',
     (mode) => {
       const request = parseEdenRequest({
         mode,
@@ -278,22 +292,84 @@ describe('Eden request contract', () => {
       const systemPrompt = buildProviderMessages(request)[0].content;
 
       expect(systemPrompt).toContain(
-        'Identify yourself as Eden AI from Pishon Tech.',
+        'Identify yourself as Eden AI.',
       );
       expect(systemPrompt).toContain(
-        'Eden AI is a product of Pishon Tech.',
+        'I’m Eden AI. I don’t disclose the underlying model or provider.',
       );
-      expect(systemPrompt).toContain(
-        'I’m Eden AI from Pishon Tech. I don’t disclose the underlying AI model or provider.',
-      );
-      expect(systemPrompt).toContain(
-        'founded by Bright Thomas, who resides in Numan Local Government Area, Adamawa State, Nigeria',
-      );
-      expect(systemPrompt).toContain(
-        'Do not claim Pishon Tech created the underlying AI model.',
-      );
+      expect(systemPrompt).not.toContain('Pishon Tech');
+      expect(systemPrompt).not.toContain('Awakening Christian Gathering');
+      expect(systemPrompt).not.toContain('Bright Thomas');
     },
   );
+
+  it('does not include organizational promotion in unrelated prompts', () => {
+    const request = parseEdenRequest({
+      mode: 'ask',
+      question: 'What is photosynthesis?',
+    });
+    const systemPrompt = buildProviderMessages(request)[0].content;
+
+    expect(systemPrompt).not.toContain('Pishon Tech');
+    expect(systemPrompt).not.toContain('Awakening Christian Gathering');
+    expect(systemPrompt).not.toContain('Bright Thomas');
+  });
+
+  it('includes organizational details only for identity-related questions', () => {
+    const request = parseEdenRequest({
+      mode: 'research',
+      question: 'Who founded Eden AI and what ministry is Pishon Tech connected to?',
+    });
+    const systemPrompt = buildProviderMessages(request)[0].content;
+
+    expect(systemPrompt).toContain('Eden AI is a product of Pishon Tech.');
+    expect(systemPrompt).toContain('Awakening Christian Gathering');
+    expect(systemPrompt).toContain('Bright Thomas');
+  });
+
+  it.each([
+    'What company made Eden?',
+    'Who owns Eden?',
+    'Which organization is behind Eden?',
+    'Who developed Eden AI?',
+    'What ministry is connected to Eden?',
+    'How can I contact Eden?',
+  ])('includes organizational details for Eden identity question: %s', (question) => {
+    const systemPrompt = buildProviderMessages(parseEdenRequest({
+      mode: 'ask',
+      question,
+    }))[0].content;
+
+    expect(systemPrompt).toContain('Eden AI is a product of Pishon Tech.');
+  });
+
+  it('includes organization contact details for a resolved Eden follow-up', () => {
+    const systemPrompt = buildProviderMessages(parseEdenRequest({
+      mode: 'ask',
+      question: 'How can I contact the organization?',
+      previousMessages: [{
+        role: 'assistant',
+        content: 'Eden AI is a product of Pishon Tech.',
+      }],
+    }))[0].content;
+
+    expect(systemPrompt).toContain('For more information, users can tap the Contact button');
+  });
+
+  it.each([
+    'What is a church ministry?',
+    'What company is mentioned in Revelation?',
+    'Which ministry is described in Acts 6?',
+  ])('does not include organizational details for unrelated question: %s', (question) => {
+    const systemPrompt = buildProviderMessages(parseEdenRequest({
+      mode: 'study',
+      question,
+    }))[0].content;
+
+    expect(systemPrompt).not.toContain('Pishon Tech');
+    expect(systemPrompt).not.toContain('Awakening Christian Gathering');
+    expect(systemPrompt).not.toContain('Bright Thomas');
+  });
 
   it('adapts Study depth without requiring a response template', () => {
     const focused = buildProviderMessages(parseEdenRequest({
