@@ -1,4 +1,4 @@
-create table public.eden_ai_model_config (
+create table if not exists public.eden_ai_model_config (
   mode text primary key check (mode in ('ask', 'study', 'research', 'compare')),
   model text not null check (
     length(btrim(model)) between 1 and 200
@@ -11,7 +11,7 @@ create table public.eden_ai_model_config (
   updated_by uuid references public.profiles(id) on delete set null
 );
 
-create table public.eden_ai_model_config_audit (
+create table if not exists public.eden_ai_model_config_audit (
   id bigint generated always as identity primary key,
   mode text not null check (mode in ('ask', 'study', 'research', 'compare')),
   version integer not null check (version > 0),
@@ -53,6 +53,15 @@ declare
   next_version integer;
   old_snapshot jsonb;
 begin
+  if p_mode is null
+      or p_expected_version is null
+      or p_model is null
+      or p_enabled is null
+      or p_actor_id is null
+      or p_action is null then
+    raise exception 'invalid_model_configuration_update';
+  end if;
+
   if not exists (
     select 1
     from public.profiles
@@ -67,6 +76,10 @@ begin
       or p_action not in ('update', 'disable', 'rollback') then
     raise exception 'invalid_model_configuration_update';
   end if;
+
+  perform pg_advisory_xact_lock(
+    hashtextextended('eden_ai_model_config:' || p_mode, 0)
+  );
 
   select *
   into current_row

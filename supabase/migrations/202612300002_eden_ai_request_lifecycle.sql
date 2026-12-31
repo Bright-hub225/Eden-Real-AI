@@ -1,14 +1,39 @@
+-- Pre-application correction. If this version has already run anywhere, do not
+-- replay this amended file; ship a forward corrective migration instead.
 alter table public.ai_usage_events
   add column if not exists status text;
 
+do $$
+begin
+  if exists (
+    select 1
+    from pg_catalog.pg_attribute
+    where attrelid = 'public.ai_usage_events'::regclass
+      and attname = 'status'
+      and attnum > 0
+      and not attisdropped
+      and attnotnull
+  ) then
+    execute 'alter table public.ai_usage_events alter column status drop not null';
+  end if;
+end;
+$$;
+
+-- Historical rows without usage_status retain only evidence-supported outcomes.
 update public.ai_usage_events
-set status = 'failed'
-where status is null;
+set status = case
+  when success is true then 'completed'
+  when success is false and event_type = 'request_failed' then 'failed'
+  else null
+end
+where metadata ->> 'usage_status' is null
+  and status is distinct from case
+    when success is true then 'completed'
+    when success is false and event_type = 'request_failed' then 'failed'
+    else null
+  end;
 
-alter table public.ai_usage_events
-  alter column status set not null;
-
-create table public.eden_ai_request_lifecycle (
+create table if not exists public.eden_ai_request_lifecycle (
   user_id uuid not null references auth.users(id) on delete cascade,
   conversation_id uuid references public.ai_conversations(id) on delete cascade,
   request_id uuid not null,
@@ -34,10 +59,10 @@ create table public.eden_ai_request_lifecycle (
   primary key (user_id, request_id)
 );
 
-create index idx_eden_ai_request_lifecycle_conversation
+create index if not exists idx_eden_ai_request_lifecycle_conversation
   on public.eden_ai_request_lifecycle (user_id, conversation_id, updated_at desc);
 
-create index idx_eden_ai_request_lifecycle_stale
+create index if not exists idx_eden_ai_request_lifecycle_stale
   on public.eden_ai_request_lifecycle (status, updated_at)
   where status = 'in_progress';
 
@@ -64,8 +89,21 @@ declare
   inserted_count integer := 0;
   replay_answer_text text;
 begin
+  if p_user_id is null or p_request_id is null or p_mode is null then
+    raise exception 'invalid_request_claim';
+  end if;
+
   if p_mode not in ('ask', 'study', 'research', 'compare') then
     raise exception 'invalid_request_mode';
+  end if;
+
+  if p_conversation_id is not null and not exists (
+    select 1
+    from public.ai_conversations conversation
+    where conversation.id = p_conversation_id
+      and conversation.user_id = p_user_id
+  ) then
+    raise exception 'request_lifecycle_conversation_access_denied';
   end if;
 
   insert into public.eden_ai_request_lifecycle (
@@ -89,14 +127,24 @@ begin
   into lifecycle_row
   from public.eden_ai_request_lifecycle
   where user_id = p_user_id
-    and request_id = p_request_id;
+    and request_id = p_request_id
+  for update;
+
+  if not found then
+    raise exception 'request_lifecycle_claim_failed';
+  end if;
+  if lifecycle_row.mode <> p_mode then
+    raise exception 'request_lifecycle_mode_conflict';
+  end if;
 
   if lifecycle_row.answer_message_id is not null then
     select message.content
     into replay_answer_text
     from public.ai_messages message
       where message.id = lifecycle_row.answer_message_id
-        and message.user_id = p_user_id;
+        and message.user_id = p_user_id
+        and message.role = 'assistant'
+        and message.conversation_id is not distinct from lifecycle_row.conversation_id;
     if replay_answer_text is null then
       replay_answer_text := lifecycle_row.answer_text;
     end if;
@@ -144,8 +192,16 @@ security definer
 set search_path = pg_catalog, public
 as $$
 declare
+  lifecycle_row public.eden_ai_request_lifecycle%rowtype;
   updated_count integer := 0;
 begin
+  if p_user_id is null
+      or p_request_id is null
+      or p_status is null
+      or p_answer_status is null then
+    raise exception 'invalid_request_lifecycle_completion';
+  end if;
+
   if p_status not in (
     'completed',
     'partial',
@@ -156,6 +212,37 @@ begin
     'interrupted'
   ) then
     raise exception 'invalid_request_status';
+  end if;
+
+  select *
+  into lifecycle_row
+  from public.eden_ai_request_lifecycle
+  where user_id = p_user_id
+    and request_id = p_request_id
+  for update;
+  if not found then
+    raise exception 'request_lifecycle_completion_failed';
+  end if;
+
+  if lifecycle_row.status <> 'in_progress' then
+    if lifecycle_row.status = p_status
+        and lifecycle_row.answer_status is not distinct from p_answer_status
+        and lifecycle_row.answer_message_id is not distinct from p_answer_message_id
+        and lifecycle_row.answer_text is not distinct from p_answer_text then
+      return;
+    end if;
+    raise exception 'request_lifecycle_completion_failed';
+  end if;
+
+  if p_answer_message_id is not null and not exists (
+    select 1
+    from public.ai_messages message
+    where message.id = p_answer_message_id
+      and message.user_id = p_user_id
+      and message.role = 'assistant'
+      and message.conversation_id is not distinct from lifecycle_row.conversation_id
+  ) then
+    raise exception 'request_lifecycle_answer_access_denied';
   end if;
 
   update public.eden_ai_request_lifecycle
@@ -201,12 +288,22 @@ as $$
 declare
   updated_count integer := 0;
 begin
+  if p_user_id is null
+      or p_request_id is null
+      or p_conversation_id is null then
+    raise exception 'invalid_request_lifecycle_binding';
+  end if;
+
   update public.eden_ai_request_lifecycle lifecycle
   set conversation_id = p_conversation_id,
       updated_at = now()
   where lifecycle.user_id = p_user_id
     and lifecycle.request_id = p_request_id
     and lifecycle.status = 'in_progress'
+    and (
+      lifecycle.conversation_id is null
+      or lifecycle.conversation_id = p_conversation_id
+    )
     and exists (
       select 1
       from public.ai_conversations conversation
@@ -237,6 +334,10 @@ as $$
 declare
   updated_count integer := 0;
 begin
+  if p_user_id is null or p_request_id is null then
+    raise exception 'invalid_request_lifecycle_provider_mark';
+  end if;
+
   update public.eden_ai_request_lifecycle
   set provider_started_at = coalesce(provider_started_at, now()),
       provider_outcome_uncertain = true,
@@ -268,12 +369,17 @@ as $$
 declare
   recovery_status text;
 begin
+  if p_user_id is null or p_request_id is null then
+    raise exception 'invalid_request_lifecycle_recovery';
+  end if;
+
   update public.eden_ai_request_lifecycle
   set status = case
         when provider_started_at is null then 'failed'
         else 'interrupted'
       end,
       answer_status = 'failed',
+      provider_outcome_uncertain = provider_started_at is not null,
       completed_at = null,
       updated_at = now()
   where user_id = p_user_id
