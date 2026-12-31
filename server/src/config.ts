@@ -1,12 +1,47 @@
+export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+export const NVIDIA_NEMOTRON_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+
+const DEFAULT_MODELS = {
+  ask: 'google/gemini-2.5-flash-lite',
+  study: 'openai/gpt-5-mini',
+  research: 'deepseek/deepseek-v3.2',
+  compare: 'openai/gpt-5-mini',
+  review: 'openai/gpt-5-mini',
+} as const;
+
+export type OpenRouterModels = {
+  ask: string;
+  study: string;
+  research: string;
+  compare: string;
+  review: string;
+};
+
+export type EdenMode = keyof Pick<OpenRouterModels, 'ask' | 'study' | 'research' | 'compare'>;
+
+export type OpenRouterOutputTokenLimits = {
+  planning: number;
+  review: number;
+  correction: number;
+  answer: Record<EdenMode, number>;
+};
+
+export const PROVIDER_CALL_LIMITS: Readonly<Record<EdenMode, number>> = {
+  ask: 8,
+  study: 14,
+  research: 20,
+  compare: 6,
+};
+
 export type GatewayConfig = {
   port: number;
   supabaseUrl: string;
   supabaseServiceRoleKey: string;
-  openAiApiKey: string;
-  openAiModel: string;
-  openAiBaseUrl: string;
-  openAiReviewModel?: string;
-  openAiReviewTimeoutMs?: number;
+  openRouterApiKey: string;
+  openRouterModels: OpenRouterModels;
+  providerCallLimits: Readonly<Record<EdenMode, number>>;
+  openRouterOutputTokenLimits: OpenRouterOutputTokenLimits;
+  openRouterReviewTimeoutMs?: number;
   maxConcurrentRequests?: number;
   maxConcurrentRequestsPerUser?: number;
   requestsPerMinutePerUser?: number;
@@ -15,7 +50,18 @@ export type GatewayConfig = {
   tavilyBaseUrl?: string;
 };
 
-export const NVIDIA_NEMOTRON_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
+export function isNemotronModel(model: string): boolean {
+  return /^nvidia\/nemotron-/i.test(model.trim());
+}
+
+export function isValidModelIdentifier(model: string): boolean {
+  return model.length <= 200 &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(model);
+}
+
+export function isValidOpenRouterModelId(model: string): boolean {
+  return isValidModelIdentifier(model) && !isNemotronModel(model);
+}
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig {
   const required = (name: string): string => {
@@ -24,12 +70,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     return value;
   };
 
-  const openAiBaseUrl = parseHttpUrl(required('OPENAI_BASE_URL'), 'OPENAI_BASE_URL').replace(/\/+$/, '');
-  const openAiModel = resolveProviderModel(openAiBaseUrl, required('OPENAI_MODEL'));
-  const configuredReviewModel = env.OPENAI_REVIEW_MODEL?.trim();
-  const openAiReviewTimeoutMs = parseOptionalPositiveInteger(
-    env.OPENAI_REVIEW_TIMEOUT_MS,
-    'OPENAI_REVIEW_TIMEOUT_MS',
+  const openRouterReviewTimeoutMs = parseOptionalPositiveInteger(
+    env.OPENROUTER_REVIEW_TIMEOUT_MS,
+    'OPENROUTER_REVIEW_TIMEOUT_MS',
     30000,
     1000,
     120000,
@@ -55,21 +98,45 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
     1,
     10000,
   );
+  const outputTokenLimit = (
+    name: string,
+    defaultValue: number,
+  ): number => parseOptionalPositiveInteger(
+    env[name],
+    name,
+    defaultValue,
+    16,
+    16384,
+  )!;
 
   return {
     port: parsePort(required('PORT')),
     supabaseUrl: parseHttpUrl(required('SUPABASE_URL'), 'SUPABASE_URL', true),
     supabaseServiceRoleKey: required('SUPABASE_SERVICE_ROLE_KEY'),
-    openAiApiKey: required('OPENAI_API_KEY'),
-    openAiModel,
-    openAiReviewModel: configuredReviewModel
-      ? resolveProviderModel(openAiBaseUrl, configuredReviewModel)
-      : undefined,
-    openAiReviewTimeoutMs,
+    openRouterApiKey: required('OPENROUTER_API_KEY'),
+    openRouterModels: {
+      ask: readModel(env, 'OPENROUTER_MODEL_ASK', DEFAULT_MODELS.ask),
+      study: readModel(env, 'OPENROUTER_MODEL_STUDY', DEFAULT_MODELS.study),
+      research: readModel(env, 'OPENROUTER_MODEL_RESEARCH', DEFAULT_MODELS.research),
+      compare: readModel(env, 'OPENROUTER_MODEL_COMPARE', DEFAULT_MODELS.compare),
+      review: readModel(env, 'OPENROUTER_MODEL_REVIEW', DEFAULT_MODELS.review),
+    },
+    providerCallLimits: PROVIDER_CALL_LIMITS,
+    openRouterOutputTokenLimits: {
+      planning: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_PLANNING', 1200),
+      review: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_REVIEW', 3000),
+      correction: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_CORRECTION', 5000),
+      answer: {
+        ask: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_ASK', 4096),
+        study: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_STUDY', 8192),
+        research: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_RESEARCH', 8192),
+        compare: outputTokenLimit('OPENROUTER_MAX_OUTPUT_TOKENS_COMPARE', 6144),
+      },
+    },
+    openRouterReviewTimeoutMs,
     maxConcurrentRequests,
     maxConcurrentRequestsPerUser,
     requestsPerMinutePerUser,
-    openAiBaseUrl,
     edenAllowedOrigin: parseAllowedOrigin(required('EDEN_ALLOWED_ORIGIN')),
     tavilyApiKey: env.TAVILY_API_KEY?.trim() || undefined,
     tavilyBaseUrl: parseHttpUrl(
@@ -79,21 +146,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GatewayConfig 
   };
 }
 
-export function resolveProviderModel(baseUrl: string, model: string): string {
-  const configuredModel = model.trim();
-
-  if (
-    isNvidiaProvider(baseUrl)
-    && configuredModel === `${NVIDIA_NEMOTRON_MODEL}:free`
-  ) {
-    return NVIDIA_NEMOTRON_MODEL;
+function readModel(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  defaultValue: string,
+): string {
+  const model = env[name]?.trim() || defaultValue;
+  if (!isValidOpenRouterModelId(model)) {
+    throw new Error(`${name} must be a valid OpenRouter model ID and cannot select Nemotron`);
   }
-
-  return configuredModel;
-}
-
-export function isNvidiaProvider(baseUrl: string): boolean {
-  return new URL(baseUrl).hostname.toLowerCase() === 'integrate.api.nvidia.com';
+  return model;
 }
 
 function parsePort(value: string): number {

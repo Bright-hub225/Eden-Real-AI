@@ -976,7 +976,9 @@ class _ConversationList extends StatelessWidget {
               diagramSpec: diagramSpec,
               onStartNewWithMemory: () => onStartNewWithMemory(message),
               onRetry: message.status == EdenAiMessageStatus.failed ||
-                      message.status == EdenAiMessageStatus.incomplete
+                      message.status == EdenAiMessageStatus.incomplete ||
+                      message.status == EdenAiMessageStatus.partial ||
+                      message.status == EdenAiMessageStatus.fallback
                   ? onRetry
                   : null);
         });
@@ -1433,12 +1435,18 @@ class _MessageBubbleState extends State<_MessageBubble> {
                     ),
                   if (message.status == EdenAiMessageStatus.failed ||
                       message.status == EdenAiMessageStatus.incomplete ||
+                      message.status == EdenAiMessageStatus.partial ||
+                      message.status == EdenAiMessageStatus.fallback ||
                       message.status == EdenAiMessageStatus.cancelled)
                     Row(children: [
                       Expanded(
                         child: Text(switch (message.status) {
                           EdenAiMessageStatus.incomplete =>
                             'This answer may be incomplete.',
+                          EdenAiMessageStatus.partial =>
+                            'This answer is partial and may be incomplete.',
+                          EdenAiMessageStatus.fallback =>
+                            'This limited fallback is not fully researched or reviewed.',
                           EdenAiMessageStatus.cancelled =>
                             'This response was stopped.',
                           _ => 'Could not complete this response.',

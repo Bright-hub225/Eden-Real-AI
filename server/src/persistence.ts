@@ -4,14 +4,21 @@ import type { GatewayConfig } from './config.js';
 import type { EdenRequest } from './request.js';
 import { parseInvestigationState, type InvestigationState } from './investigation.js';
 import { measureRequestStage } from './performance_telemetry.js';
+import {
+  ModelConfigurationConflictError,
+  type ModelConfigurationAuditRecord,
+  type ModelConfigurationChange,
+  type ModelConfigurationStore,
+} from './model_config.js';
+import type { EdenMode } from './request.js';
 
 export type UsageRecord = {
   userId: string;
   requestId: string;
   conversationId: string | null;
   model: string;
-  provider: string;
-  status: 'completed' | 'failed';
+  provider: 'openrouter';
+  status: 'completed' | 'partial' | 'fallback' | 'failed' | 'cancelled' | 'timed_out' | 'interrupted';
   latencyMs: number;
   inputTokens: number | null;
   inputTokensComplete: boolean;
@@ -20,6 +27,37 @@ export type UsageRecord = {
   errorCode?: UsageErrorCode;
   failureStage?: string;
   diagnosticCode?: string;
+  providerCalls?: ProviderCallUsage[];
+};
+
+export type ProviderCallUsage = {
+  provider: 'openrouter';
+  stage: string;
+  model: string;
+  status: 'completed' | 'failed' | 'timed_out';
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens?: number | null;
+  costUsd?: number | null;
+};
+
+export type RequestLifecycleStatus =
+  | 'in_progress'
+  | 'completed'
+  | 'partial'
+  | 'fallback'
+  | 'failed'
+  | 'cancelled'
+  | 'timed_out'
+  | 'interrupted';
+
+export type RequestLifecycleClaim = {
+  status: RequestLifecycleStatus;
+  claimed: boolean;
+  conversationId?: string;
+  answerStatus?: string;
+  answerMessageId?: string;
+  answerText?: string;
 };
 
 export type UsageErrorCode =
@@ -29,6 +67,7 @@ export type UsageErrorCode =
   | 'provider_empty_response'
   | 'provider_timeout'
   | 'provider_request_failed'
+  | 'provider_call_budget_exhausted'
   | 'database_persistence_error'
   | 'request_validation_error'
   | 'access_denied'
@@ -55,7 +94,9 @@ export function buildUsageEventPayload(record: UsageRecord): Record<string, unkn
     : null;
   const totalTokens = totalTokensWhenComplete(inputTokens, outputTokens);
   const success = record.status === 'completed';
-  const errorCode = success
+  const completedWithoutFailure = record.status === 'partial' ||
+    record.status === 'fallback';
+  const errorCode = success || completedWithoutFailure
     ? null
     : isUsageErrorCode(record.errorCode)
       ? record.errorCode
@@ -69,6 +110,7 @@ export function buildUsageEventPayload(record: UsageRecord): Record<string, unkn
     input_tokens: inputTokens,
     output_tokens: outputTokens,
     total_tokens: totalTokens,
+    status: record.status,
     latency_ms: isPostgresInteger(record.latencyMs) ? record.latencyMs : null,
     success,
     error_code: errorCode,
@@ -76,6 +118,7 @@ export function buildUsageEventPayload(record: UsageRecord): Record<string, unkn
       schema_version: 1,
       request_id: record.requestId,
       provider: record.provider,
+      usage_status: record.status,
       input_tokens_complete: inputTokens !== null,
       output_tokens_complete: outputTokens !== null,
       total_tokens_complete: totalTokens !== null,
@@ -86,8 +129,32 @@ export function buildUsageEventPayload(record: UsageRecord): Record<string, unkn
       ...(record.diagnosticCode && isSafeDiagnosticLabel(record.diagnosticCode)
         ? { diagnostic_code: record.diagnosticCode }
         : {}),
+      ...(record.providerCalls
+        ? {
+            provider_calls: record.providerCalls.map((call) => ({
+              provider: call.provider,
+              stage: call.stage,
+              model: call.model,
+              status: call.status,
+              input_tokens: isPostgresInteger(call.inputTokens)
+                ? call.inputTokens
+                : null,
+              output_tokens: isPostgresInteger(call.outputTokens)
+                ? call.outputTokens
+                : null,
+              total_tokens: isPostgresInteger(call.totalTokens ?? null)
+                ? call.totalTokens ?? null
+                : null,
+              cost_usd: isValidCostUsd(call.costUsd) ? call.costUsd : null,
+            })),
+          }
+        : {}),
     },
   };
+}
+
+function isValidCostUsd(value: number | null | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
 export function isPostgresInteger(value: number | null): value is number {
@@ -191,6 +258,29 @@ export class AccessDeniedError extends Error {
 
 export interface GatewayPersistence {
   resolveConversation(userId: string, request: EdenRequest): Promise<string | null>;
+  deleteConversationIfEmpty?(userId: string, conversationId: string): Promise<void>;
+  claimRequestLifecycle?(
+    userId: string,
+    requestId: string,
+    mode: EdenMode,
+  ): Promise<RequestLifecycleClaim>;
+  bindRequestLifecycleConversation?(
+    userId: string,
+    requestId: string,
+    conversationId: string,
+  ): Promise<void>;
+  markRequestLifecycleProviderStarted?(
+    userId: string,
+    requestId: string,
+  ): Promise<void>;
+  completeRequestLifecycle?(
+    userId: string,
+    requestId: string,
+    status: RequestLifecycleStatus,
+    answerStatus: string,
+    answerMessageId: string | null,
+    answerText: string | null,
+  ): Promise<void>;
   saveMessage(userId: string, conversationId: string, role: 'user' | 'assistant', content: string, metadata?: Record<string, unknown>): Promise<string>;
   replaceMessageTurn(userId: string, conversationId: string, userSequenceNumber: number, question: string, answer: string, mode: string, model: string): Promise<void>;
   saveCitation(userId: string, messageId: string, citation: PersistedCitation): Promise<void>;
@@ -248,11 +338,143 @@ export class InvestigationRevisionConflictError extends Error {
   }
 }
 
-export class SupabasePersistence implements GatewayPersistence {
+export class SupabasePersistence implements GatewayPersistence, ModelConfigurationStore {
   private readonly client: SupabaseClient;
 
-  constructor(config: GatewayConfig) {
+  constructor(config: Pick<GatewayConfig, 'supabaseUrl' | 'supabaseServiceRoleKey'>) {
     this.client = createClient(config.supabaseUrl, config.supabaseServiceRoleKey, { auth: { autoRefreshToken: false, persistSession: false } });
+  }
+
+  async listModelConfigurations(): Promise<unknown[]> {
+    const { data, error } = await this.client
+      .from('eden_ai_model_config')
+      .select('mode, model, enabled, version, updated_at');
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'select',
+        'eden_ai_model_config',
+        'Model configuration lookup failed',
+      );
+    }
+    return data ?? [];
+  }
+
+  async getLatestModelConfigurationAudit(mode: EdenMode): Promise<unknown | null> {
+    const { data, error } = await this.client
+      .from('eden_ai_model_config_audit')
+      .select('new_config')
+      .eq('mode', mode)
+      .order('version', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'select',
+        'eden_ai_model_config_audit',
+        'Last-known-good model configuration lookup failed',
+      );
+    }
+    return data ?? null;
+  }
+
+  async getModelConfigurationHistory(
+    mode: EdenMode,
+  ): Promise<ModelConfigurationAuditRecord[]> {
+    const { data, error } = await this.client
+      .from('eden_ai_model_config_audit')
+      .select('mode, version, action, actor_id, changed_at, old_config, new_config')
+      .eq('mode', mode)
+      .order('version', { ascending: false })
+      .limit(100);
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'select',
+        'eden_ai_model_config_audit',
+        'Model configuration history lookup failed',
+      );
+    }
+    if (!Array.isArray(data)) {
+      throw new SupabasePersistenceError(
+        'Model configuration history returned an invalid result',
+        { operation: 'select', table: 'eden_ai_model_config_audit' },
+      );
+    }
+    return data.map((row) => {
+      if (
+        row.mode !== mode ||
+        !Number.isInteger(row.version) ||
+        !['update', 'disable', 'rollback'].includes(row.action) ||
+        typeof row.actor_id !== 'string' ||
+        typeof row.changed_at !== 'string' ||
+        !isRecord(row.new_config)
+      ) {
+        throw new SupabasePersistenceError(
+          'Model configuration history contains an invalid record',
+          { operation: 'select', table: 'eden_ai_model_config_audit' },
+        );
+      }
+      return {
+        mode,
+        version: row.version as number,
+        action: row.action as ModelConfigurationAuditRecord['action'],
+        actorId: row.actor_id,
+        changedAt: row.changed_at,
+        oldConfig: row.old_config,
+        newConfig: row.new_config,
+      };
+    });
+  }
+
+  async isAdministrator(userId: string): Promise<boolean> {
+    const { data, error } = await this.client
+      .from('profiles')
+      .select('role')
+      .eq('id', userId)
+      .maybeSingle();
+    if (error) {
+      throw wrapSupabaseError(error, 'select', 'profiles', 'Administrator lookup failed');
+    }
+    return data?.role === 'admin';
+  }
+
+  async applyModelConfiguration(
+    mode: EdenMode,
+    expectedVersion: number,
+    change: ModelConfigurationChange,
+    actorId: string,
+    action: 'update' | 'disable' | 'rollback',
+  ): Promise<unknown> {
+    const { data, error } = await this.client.rpc('apply_eden_ai_model_config', {
+      p_mode: mode,
+      p_expected_version: expectedVersion,
+      p_model: change.model,
+      p_enabled: change.enabled,
+      p_actor_id: actorId,
+      p_action: action,
+    });
+    if (error) {
+      if (error.message?.includes('eden_ai_model_config_version_conflict')) {
+        throw new ModelConfigurationConflictError();
+      }
+      throw wrapSupabaseError(
+        error,
+        'rpc',
+        'eden_ai_model_config',
+        'Model configuration update failed',
+        'apply_eden_ai_model_config',
+      );
+    }
+    const row = Array.isArray(data) ? data[0] : data;
+    if (!isRecord(row)) {
+      throw new SupabasePersistenceError(
+        'Model configuration update returned an invalid result',
+        { operation: 'rpc', table: 'eden_ai_model_config', routine: 'apply_eden_ai_model_config' },
+      );
+    }
+    return row;
   }
 
   async resolveConversation(userId: string, request: EdenRequest): Promise<string | null> {
@@ -263,10 +485,162 @@ export class SupabasePersistence implements GatewayPersistence {
       if (!data) throw new AccessDeniedError();
       return data.id as string;
     }
+
     const { data, error } = await this.client.from('ai_conversations').insert({ user_id: userId, title: request.question.slice(0, 80), mode: request.mode, is_incognito: false }).select('id').single();
     if (error) throw wrapSupabaseError(error, 'insert', 'ai_conversations', 'Conversation creation failed');
     if (!data) throw new SupabasePersistenceError('Conversation creation failed', { operation: 'insert', table: 'ai_conversations', errorMessage: 'No conversation data returned' });
     return data.id as string;
+  }
+
+  async deleteConversationIfEmpty(
+    userId: string,
+    conversationId: string,
+  ): Promise<void> {
+    const { count, error: countError } = await this.client
+      .from('ai_messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('conversation_id', conversationId)
+      .eq('user_id', userId);
+    if (countError) {
+      throw wrapSupabaseError(
+        countError,
+        'select',
+        'ai_messages',
+        'Conversation cleanup lookup failed',
+      );
+    }
+    if ((count ?? 0) > 0) return;
+    const { error } = await this.client
+      .from('ai_conversations')
+      .delete()
+      .eq('id', conversationId)
+      .eq('user_id', userId);
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'delete',
+        'ai_conversations',
+        'Empty conversation cleanup failed',
+      );
+    }
+  }
+
+  async claimRequestLifecycle(
+    userId: string,
+    requestId: string,
+    mode: EdenMode,
+  ): Promise<RequestLifecycleClaim> {
+    const { data, error } = await this.client.rpc('claim_eden_ai_request', {
+      p_user_id: userId,
+      p_conversation_id: null,
+      p_request_id: requestId,
+      p_mode: mode,
+    });
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'rpc',
+        'eden_ai_request_lifecycle',
+        'Request lifecycle claim failed',
+      );
+    }
+    if (!isRecord(data)) {
+      throw new SupabasePersistenceError(
+        'Request lifecycle claim returned an invalid result',
+        { operation: 'rpc', table: 'eden_ai_request_lifecycle' },
+      );
+    }
+    const status = data.status;
+    if (typeof status !== 'string' ||
+        !['in_progress', 'completed', 'partial', 'fallback', 'failed', 'cancelled', 'timed_out', 'interrupted'].includes(status)) {
+      throw new SupabasePersistenceError(
+        'Request lifecycle claim returned an invalid state',
+        { operation: 'rpc', table: 'eden_ai_request_lifecycle' },
+      );
+    }
+    return {
+      status: status as RequestLifecycleStatus,
+      claimed: data.claimed === true,
+      ...(typeof data.conversation_id === 'string'
+        ? { conversationId: data.conversation_id }
+        : {}),
+      ...(typeof data.answer_status === 'string'
+        ? { answerStatus: data.answer_status }
+        : {}),
+      ...(typeof data.answer_message_id === 'string'
+        ? { answerMessageId: data.answer_message_id }
+        : {}),
+      ...(typeof data.answer_text === 'string'
+        ? { answerText: data.answer_text }
+        : {}),
+    };
+  }
+
+  async bindRequestLifecycleConversation(
+    userId: string,
+    requestId: string,
+    conversationId: string,
+  ): Promise<void> {
+    const { error } = await this.client.rpc('bind_eden_ai_request_conversation', {
+      p_user_id: userId,
+      p_request_id: requestId,
+      p_conversation_id: conversationId,
+    });
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'rpc',
+        'eden_ai_request_lifecycle',
+        'Request lifecycle conversation binding failed',
+      );
+    }
+  }
+
+  async markRequestLifecycleProviderStarted(
+    userId: string,
+    requestId: string,
+  ): Promise<void> {
+    const { error } = await this.client.rpc(
+      'mark_eden_ai_request_provider_started',
+      {
+        p_user_id: userId,
+        p_request_id: requestId,
+      },
+    );
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'rpc',
+        'eden_ai_request_lifecycle',
+        'Request lifecycle provider-start update failed',
+      );
+    }
+  }
+
+  async completeRequestLifecycle(
+    userId: string,
+    requestId: string,
+    status: RequestLifecycleStatus,
+    answerStatus: string,
+    answerMessageId: string | null,
+    answerText: string | null,
+  ): Promise<void> {
+    const { error } = await this.client.rpc('complete_eden_ai_request', {
+      p_user_id: userId,
+      p_request_id: requestId,
+      p_status: status,
+      p_answer_status: answerStatus,
+      p_answer_message_id: answerMessageId,
+      p_answer_text: answerText,
+    });
+    if (error) {
+      throw wrapSupabaseError(
+        error,
+        'rpc',
+        'eden_ai_request_lifecycle',
+        'Request lifecycle update failed',
+      );
+    }
   }
 
   async saveMessage(userId: string, conversationId: string, role: 'user' | 'assistant', content: string, metadata: Record<string, unknown> = {}): Promise<string> {
@@ -285,7 +659,26 @@ export class SupabasePersistence implements GatewayPersistence {
         metadata,
       }).select('id').single(),
     );
-    if (error) throw wrapSupabaseError(error, 'insert', 'ai_messages', 'Message persistence failed');
+    if (error) {
+      const requestId = metadata.requestId;
+      if (error.code === '23505' &&
+          role === 'user' &&
+          typeof requestId === 'string' &&
+          requestId.length > 0) {
+        const { data: existing, error: lookupError } = await this.client
+          .from('ai_messages')
+          .select('id')
+          .eq('conversation_id', conversationId)
+          .eq('user_id', userId)
+          .eq('role', 'user')
+          .contains('metadata', { requestId })
+          .maybeSingle();
+        if (!lookupError && existing && typeof existing.id === 'string') {
+          return existing.id;
+        }
+      }
+      throw wrapSupabaseError(error, 'insert', 'ai_messages', 'Message persistence failed');
+    }
     if (!data) throw new SupabasePersistenceError('Message persistence failed', { operation: 'insert', table: 'ai_messages', errorMessage: 'No message data returned' });
     await measureRequestStage(
       'persistence.conversation_touch',

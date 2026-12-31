@@ -521,6 +521,7 @@ class EdenAiConversationRepository {
     required int userSequenceNumber,
     required String question,
     required String answer,
+    required String answerStatus,
   }) async {
     final database = await _databaseService.open();
     await database.transaction((transaction) async {
@@ -550,6 +551,7 @@ class EdenAiConversationRepository {
         role: 'assistant',
         content: answer,
         sequenceNumber: userSequenceNumber + 1,
+        status: answerStatus,
       );
     });
     _memoryHistoryCache = null;
@@ -563,10 +565,11 @@ class EdenAiConversationRepository {
     required String role,
     required String content,
     required int sequenceNumber,
+    String status = 'complete',
   }) async {
     final values = {
       'content': content,
-      'status': 'complete',
+      'status': status,
       'sequence_number': sequenceNumber,
     };
     final updated = await transaction.update(

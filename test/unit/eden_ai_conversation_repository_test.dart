@@ -207,6 +207,7 @@ void main() {
       userSequenceNumber: 1,
       question: 'Edited question',
       answer: 'Revised answer',
+      answerStatus: 'complete',
     );
 
     final messages = await repository.getMessages('chat-1');

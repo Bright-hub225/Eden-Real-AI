@@ -21,7 +21,15 @@ import '../domain/eden_ai_sources.dart';
 import '../domain/eden_ai_study_context.dart';
 import '../../study/data/user_study_repository.dart';
 
-enum EdenAiMessageStatus { complete, streaming, failed, incomplete, cancelled }
+enum EdenAiMessageStatus {
+  complete,
+  streaming,
+  failed,
+  incomplete,
+  partial,
+  fallback,
+  cancelled,
+}
 
 final _longTermMemoryRequestPattern = RegExp(
   r'\b(?:what do you remember about me|what do i (?:like|love|enjoy|prefer|want|hope|plan|aspire)|what (?:have|did) i (?:tell|told|say|said|ask|asked)|what are my (?:interests?|preferences?|goals?|plans?|study topics?)|do you remember (?:me|my)|remember what i|what was i (?:studying|working on|reading))\b',
@@ -437,9 +445,18 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
             : null,
         diagramRequest: isDiagram,
         supportingContext: supportingContext,
-        status: row['status'] == 'failed'
-            ? EdenAiMessageStatus.failed
-            : EdenAiMessageStatus.complete,
+        status: switch (decoded.sourceBundle?.answerStatus) {
+          EdenAiAnswerStatus.partial => EdenAiMessageStatus.partial,
+          EdenAiAnswerStatus.fallback => EdenAiMessageStatus.fallback,
+          EdenAiAnswerStatus.failed => EdenAiMessageStatus.failed,
+          _ => row['status'] == 'failed'
+              ? EdenAiMessageStatus.failed
+              : row['status'] == 'partial'
+                  ? EdenAiMessageStatus.partial
+                  : row['status'] == 'fallback'
+                      ? EdenAiMessageStatus.fallback
+              : EdenAiMessageStatus.complete,
+        },
       ));
     }
     return messages;
@@ -1028,6 +1045,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
               conversationState: conversationState,
               trace: trace,
               persistenceStatus: event.persistenceStatus,
+              answerStatus: event.answerStatus,
             );
           } else if (event is EdenAiError) {
             throw switch (event.outcome) {
@@ -1273,6 +1291,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
     EdenConversationState? conversationState,
     required EdenAiPerformanceTrace trace,
     required EdenAiPersistenceStatus persistenceStatus,
+    required EdenAiAnswerStatus answerStatus,
   }) async {
     final messages = [...state.messages];
     final index = messages.lastIndexWhere((message) => message.id == messageId);
@@ -1340,7 +1359,12 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
           'evidenceCount': verified.length,
         });
     final completed = messages[index].copyWith(
-      status: EdenAiMessageStatus.complete,
+      status: switch (answerStatus) {
+        EdenAiAnswerStatus.complete => EdenAiMessageStatus.complete,
+        EdenAiAnswerStatus.partial => EdenAiMessageStatus.partial,
+        EdenAiAnswerStatus.fallback => EdenAiMessageStatus.fallback,
+        EdenAiAnswerStatus.failed => EdenAiMessageStatus.failed,
+      },
       isProvisional: false,
       citations: verified,
       sourceBundle: sourceBundle,
@@ -1380,6 +1404,12 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
               question: question,
               answer: sourceBundle?.attachToStoredAnswer(completed.text) ??
                   completed.text,
+              answerStatus: switch (answerStatus) {
+                EdenAiAnswerStatus.complete => 'complete',
+                EdenAiAnswerStatus.partial => 'partial',
+                EdenAiAnswerStatus.fallback => 'fallback',
+                EdenAiAnswerStatus.failed => 'failed',
+              },
             ),
           );
         } else {
@@ -1391,7 +1421,12 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
               role: 'assistant',
               content: sourceBundle?.attachToStoredAnswer(completed.text) ??
                   completed.text,
-              status: 'complete',
+              status: switch (answerStatus) {
+                EdenAiAnswerStatus.complete => 'complete',
+                EdenAiAnswerStatus.partial => 'partial',
+                EdenAiAnswerStatus.fallback => 'fallback',
+                EdenAiAnswerStatus.failed => 'failed',
+              },
             ),
           );
         }

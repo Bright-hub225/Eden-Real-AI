@@ -41,6 +41,58 @@ describe('OpenAI-compatible stream parser', () => {
     ]);
   });
 
+  it('captures OpenRouter total tokens and an actual zero-cost usage value', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"cost":0}}\n\n',
+        ));
+        controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+    const events: ProviderStreamEvent[] = [];
+
+    for await (const event of parseOpenAiStream(body)) events.push(event);
+
+    expect(events).toContainEqual({
+      type: 'usage',
+      inputTokens: 4,
+      outputTokens: 2,
+      totalTokens: 6,
+      costUsd: 0,
+    });
+  });
+
+  it('preserves final partial text and usage while classifying a length finish as incomplete', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'data: {"choices":[{"delta":{"content":"Partial answer"},"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12,"cost":0.0002}}\n\n',
+        ));
+        controller.close();
+      },
+    });
+    const iterator = parseOpenAiStream(body)[Symbol.asyncIterator]();
+
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: { type: 'token', text: 'Partial answer' },
+    });
+    await expect(iterator.next()).resolves.toMatchObject({
+      value: {
+        type: 'usage',
+        inputTokens: 5,
+        outputTokens: 7,
+        totalTokens: 12,
+        costUsd: 0.0002,
+      },
+    });
+    await expect(iterator.next()).rejects.toMatchObject({
+      name: 'ProviderIncompleteResponseError',
+      reason: 'length',
+    });
+  });
+
   it('stops reading and cancels the body as soon as DONE arrives', async () => {
     let bodyCancelled = false;
     const body = new ReadableStream<Uint8Array>({
@@ -119,7 +171,6 @@ describe('OpenAI-compatible stream parser', () => {
           {
             apiKey: 'test-api-key',
             model: 'test-model',
-            baseUrl: 'https://provider.example.test/v1',
           },
           new AbortController().signal,
         ),
@@ -179,7 +230,6 @@ describe('OpenAI-compatible stream parser', () => {
             {
               apiKey: 'test-api-key',
               model: 'test-model',
-              baseUrl: 'https://provider.example.test/v1',
             },
             new AbortController().signal,
           ),
@@ -240,7 +290,6 @@ describe('OpenAI-compatible stream parser', () => {
           {
             apiKey: 'test-api-key',
             model: 'test-model',
-            baseUrl: 'https://provider.example.test/v1',
           },
           abortController.signal,
         ),
@@ -265,47 +314,27 @@ describe('OpenAI-compatible stream parser', () => {
     expect(completion.success).toBe(false);
   });
 
-  it('sends the documented NVIDIA model to the exact authenticated streaming endpoint', async () => {
-    const messages = [{ role: 'user' as const, content: 'Say hello.' }];
-    let requestUrl = '';
-    let requestInit: RequestInit | undefined;
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
-      requestUrl = String(input);
-      requestInit = init;
-      return new Response(
-        'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-        {
-          status: 200,
-          headers: { 'content-type': 'text/event-stream' },
-        },
-      );
-    });
+  it('never routes a Nemotron model directly to NVIDIA or another provider', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
 
-    const events = await streamProviderAnswer(
-      messages,
+    await expect(streamProviderAnswer(
+      [{ role: 'user', content: 'Say hello.' }],
       {
-        apiKey: 'nvidia-test-key',
+        apiKey: 'openrouter-test-key',
         model: NVIDIA_NEMOTRON_MODEL,
-        baseUrl: 'https://integrate.api.nvidia.com/v1/',
       },
       new AbortController().signal,
-    );
-    await collectProviderEvents(events);
+    )).rejects.toMatchObject({
+      name: 'ProviderRequestError',
+      provider: 'openrouter',
+      errorName: 'ConfigurationError',
+    });
 
-    expect(requestUrl).toBe('https://integrate.api.nvidia.com/v1/chat/completions');
-    expect(requestInit?.method).toBe('POST');
-    expect(requestInit?.headers).toEqual({
-      authorization: 'Bearer nvidia-test-key',
-      'content-type': 'application/json',
-    });
-    expect(JSON.parse(String(requestInit?.body))).toEqual({
-      model: NVIDIA_NEMOTRON_MODEL,
-      messages,
-      stream: true,
-    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('keeps OpenRouter model names and stream options isolated from NVIDIA', async () => {
+  it('pins streaming requests to OpenRouter and uses the GPT-5 mini token limit field', async () => {
     const messages = [{ role: 'user' as const, content: 'Say hello.' }];
     let requestUrl = '';
     let requestInit: RequestInit | undefined;
@@ -325,18 +354,56 @@ describe('OpenAI-compatible stream parser', () => {
       messages,
       {
         apiKey: 'openrouter-test-key',
-        model: 'meta-llama/llama-3.3-70b-instruct:free',
-        baseUrl: 'https://openrouter.ai/api/v1/',
+        model: 'openai/gpt-5-mini',
+        maxTokens: 4321,
       },
       new AbortController().signal,
     );
     await collectProviderEvents(events);
 
     expect(requestUrl).toBe('https://openrouter.ai/api/v1/chat/completions');
+    expect(requestInit?.headers).toEqual({
+      authorization: 'Bearer openrouter-test-key',
+      'content-type': 'application/json',
+      'x-openrouter-title': 'Eden Bible',
+    });
     expect(JSON.parse(String(requestInit?.body))).toEqual({
-      model: 'meta-llama/llama-3.3-70b-instruct:free',
+      model: 'openai/gpt-5-mini',
       messages,
       stream: true,
+      provider: {
+        allow_fallbacks: false,
+        require_parameters: true,
+      },
+      max_completion_tokens: 4321,
+      stream_options: { include_usage: true },
+    });
+  });
+
+  it('uses max_tokens for non-GPT-5 OpenRouter models', async () => {
+    let requestInit: RequestInit | undefined;
+    vi.stubGlobal('fetch', async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requestInit = init;
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    });
+
+    const events = await streamProviderAnswer(
+      [{ role: 'user', content: 'Say hello.' }],
+      {
+        apiKey: 'openrouter-test-key',
+        model: 'deepseek/deepseek-v3.2',
+        maxTokens: 789,
+      },
+      new AbortController().signal,
+    );
+    await collectProviderEvents(events);
+
+    expect(JSON.parse(String(requestInit?.body))).toMatchObject({
+      model: 'deepseek/deepseek-v3.2',
+      max_tokens: 789,
       stream_options: { include_usage: true },
     });
   });
@@ -355,7 +422,6 @@ describe('OpenAI-compatible stream parser', () => {
       {
         apiKey: 'test-api-key',
         model: 'meta-llama/llama-3.3-70b-instruct:free',
-        baseUrl: 'https://openrouter.ai/api/v1',
       },
       new AbortController().signal,
     );
@@ -490,7 +556,6 @@ describe('OpenAI-compatible stream parser', () => {
       {
         apiKey: 'test-api-key',
         model: 'meta-llama/llama-3.3-70b-instruct:free',
-        baseUrl: 'https://openrouter.ai/api/v1',
       },
       new AbortController().signal,
     );
@@ -519,14 +584,13 @@ describe('OpenAI-compatible stream parser', () => {
       {
         apiKey: 'test-api-key',
         model: 'meta-llama/llama-3.3-70b-instruct:free',
-        baseUrl: 'https://openrouter.ai/api/v1',
       },
       new AbortController().signal,
     ).catch((caught) => caught);
 
     expect(error).toBeInstanceOf(ProviderRequestError);
     expect(error).toMatchObject({
-      provider: 'openai-compatible',
+      provider: 'openrouter',
       baseUrl: 'https://openrouter.ai/api/v1',
       model: 'meta-llama/llama-3.3-70b-instruct:free',
       status: 401,

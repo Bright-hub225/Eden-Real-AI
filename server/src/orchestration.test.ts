@@ -3,6 +3,7 @@ import {
   createWorkflowPlan,
   buildTaskPlanningMessages,
   ExecutionBudget,
+  ProviderCallBudgetExceededError,
   parseTaskUnderstanding,
   planResearchFollowUp,
   planTaskUnderstanding,
@@ -641,17 +642,54 @@ describe('Eden workflow orchestration', () => {
       providerConfig,
       new AbortController().signal,
     );
-    const budget = new ExecutionBudget(plan);
+    const budget = new ExecutionBudget(5);
 
     expect(result).toMatchObject({
       status: 'fallback',
       fallbackReason: 'invalid_output',
       usage: { inputTokens: 10, outputTokens: 4 },
     });
-    for (let index = 0; index < 30; index++) {
-      budget.claimProviderCall(`provider-stage-${index}`);
-    }
-    expect(budget.usage.providerCalls).toBe(30);
+    budget.claimProviderCall('task_understanding');
+    budget.claimProviderCall('answer_generation');
+    budget.claimProviderCall('answer_review');
+    budget.claimProviderCall('answer_correction');
+    budget.claimProviderCall('answer_re_review');
+    expect(budget.usage.providerCalls).toBe(5);
+    expect(() => budget.claimProviderCall('answer_review'))
+      .toThrow(ProviderCallBudgetExceededError);
+    expect(budget.usage.providerCalls).toBe(5);
+  });
+
+  it('counts every provider attempt, including retries, against one request budget', () => {
+    const budget = new ExecutionBudget(5);
+
+    budget.claimProviderCall('answer_generation');
+    budget.claimProviderCall('answer_generation');
+
+    expect(budget.usage.providerCalls).toBe(2);
+    expect(() => budget.claimProviderCall('answer_generation'))
+      .toThrow(ProviderCallBudgetExceededError);
+    expect(budget.usage.providerCalls).toBe(2);
+  });
+
+  it('enforces concurrent provider claims without exceeding the reserved budget', async () => {
+    const budget = new ExecutionBudget(8);
+    const attempts = await Promise.allSettled(
+      Array.from({ length: 12 }, () =>
+        Promise.resolve().then(() =>
+          budget.claimProviderCall('investigation_action_planning'),
+        ),
+      ),
+    );
+    const admitted = attempts.filter((attempt) => attempt.status === 'fulfilled');
+
+    expect(admitted).toHaveLength(4);
+    expect(budget.usage.providerCalls).toBe(4);
+    budget.claimProviderCall('answer_generation');
+    budget.claimProviderCall('answer_review');
+    budget.claimProviderCall('answer_correction');
+    budget.claimProviderCall('answer_re_review');
+    expect(budget.usage.providerCalls).toBe(8);
   });
 
   it('tracks retrieval operations without limiting meaningful searches or rounds', () => {
@@ -659,7 +697,7 @@ describe('Eden workflow orchestration', () => {
       mode: 'research',
       question: 'Compare the historical development of baptism across the early church and medieval period.',
     }));
-    const budget = new ExecutionBudget(plan);
+    const budget = new ExecutionBudget(20);
 
     budget.claimSearchRound(2);
     budget.claimSearchRound(1);

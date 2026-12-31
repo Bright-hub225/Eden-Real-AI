@@ -1,4 +1,4 @@
-package com.example.eden_bible
+package org.awakeningchristian.edenbible
 
 import android.app.Activity
 import android.content.Intent

@@ -3,17 +3,25 @@ import {
   currentProviderStage,
   recordRequestStage,
 } from './performance_telemetry.js';
-import { isNvidiaProvider } from './config.js';
+import {
+  isNemotronModel,
+  OPENROUTER_BASE_URL,
+} from './config.js';
 
 export type ChatMessage = { role: 'system' | 'user' | 'assistant'; content: string };
 export type ProviderStreamEvent =
   | { type: 'token'; text: string }
-  | { type: 'usage'; inputTokens: number | null; outputTokens: number | null };
+  | {
+      type: 'usage';
+      inputTokens: number | null;
+      outputTokens: number | null;
+      totalTokens?: number | null;
+      costUsd?: number | null;
+    };
 
 type ProviderConfig = {
   apiKey: string;
   model: string;
-  baseUrl: string;
   timeoutMs?: number;
   maxTokens?: number;
   reasoningEffort?: 'none' | 'medium' | 'high';
@@ -21,7 +29,7 @@ type ProviderConfig = {
 export const PROVIDER_TIMEOUT_MS = 120000;
 
 export class ProviderRequestError extends Error {
-  readonly provider = 'openai-compatible';
+  readonly provider = 'openrouter';
   readonly status?: number;
   readonly baseUrl: string;
   readonly model: string;
@@ -52,36 +60,35 @@ export class ProviderRequestError extends Error {
 }
 
 export class ProviderEmptyResponseError extends Error {
-  readonly provider = 'openai-compatible';
+  readonly provider = 'openrouter';
   readonly baseUrl: string;
   readonly model: string;
   readonly hasApiKey: boolean;
 
-  constructor(baseUrl: string, model: string, hasApiKey: boolean) {
+  constructor(model: string, hasApiKey: boolean) {
     super('AI provider returned an empty response');
     this.name = 'ProviderEmptyResponseError';
-    this.baseUrl = baseUrl;
+    this.baseUrl = OPENROUTER_BASE_URL;
     this.model = model;
     this.hasApiKey = hasApiKey;
   }
 }
 
 export class ProviderIncompleteResponseError extends Error {
-  readonly provider = 'openai-compatible';
+  readonly provider = 'openrouter';
   readonly baseUrl: string;
   readonly model: string;
   readonly hasApiKey: boolean;
   readonly reason: string;
 
   constructor(
-    baseUrl: string,
     model: string,
     hasApiKey: boolean,
     reason: string,
   ) {
     super('AI provider response ended before completion');
     this.name = 'ProviderIncompleteResponseError';
-    this.baseUrl = baseUrl;
+    this.baseUrl = OPENROUTER_BASE_URL;
     this.model = model;
     this.hasApiKey = hasApiKey;
     this.reason = /^[A-Za-z0-9_-]{1,40}$/.test(reason)
@@ -90,37 +97,43 @@ export class ProviderIncompleteResponseError extends Error {
   }
 }
 
+export async function validateOpenRouterModel(
+  apiKey: string,
+  model: string,
+): Promise<void> {
+  const events = await streamProviderAnswer(
+    [
+      { role: 'system', content: 'Reply briefly with OK.' },
+      { role: 'user', content: 'Validate this server-side model configuration.' },
+    ],
+    {
+      apiKey,
+      model,
+      timeoutMs: 20000,
+      maxTokens: 16,
+    },
+    AbortSignal.timeout(25000),
+  );
+  let receivedText = false;
+  for await (const event of events) {
+    if (event.type === 'token' && event.text.trim().length > 0) {
+      receivedText = true;
+    }
+  }
+  if (!receivedText) {
+    throw new ProviderEmptyResponseError(model, apiKey.trim().length > 0);
+  }
+}
+
 export async function streamProviderAnswer(
   messages: ChatMessage[],
   config: ProviderConfig,
   signal: AbortSignal,
 ): Promise<AsyncIterable<ProviderStreamEvent>> {
-  const baseUrl = config.baseUrl.trim().replace(/\/+$/, '');
+  const baseUrl = OPENROUTER_BASE_URL;
   const model = config.model.trim();
   const apiKey = config.apiKey.trim();
   const hasApiKey = apiKey.length > 0;
-
-  if (!baseUrl) {
-    throw new ProviderRequestError('Provider base URL is missing', {
-      baseUrl,
-      model,
-      hasApiKey,
-      errorName: 'ConfigurationError',
-      errorMessage: 'Provider base URL is missing',
-    });
-  }
-
-  try {
-    new URL(baseUrl);
-  } catch {
-    throw new ProviderRequestError('Provider base URL is invalid', {
-      baseUrl,
-      model,
-      hasApiKey,
-      errorName: 'ConfigurationError',
-      errorMessage: 'Provider base URL is invalid',
-    });
-  }
 
   if (!model) {
     throw new ProviderRequestError('Provider model is missing', {
@@ -129,6 +142,16 @@ export async function streamProviderAnswer(
       hasApiKey,
       errorName: 'ConfigurationError',
       errorMessage: 'Provider model is missing',
+    });
+  }
+
+  if (isNemotronModel(model)) {
+    throw new ProviderRequestError('Nemotron cannot be selected as an OpenRouter primary model', {
+      baseUrl,
+      model,
+      hasApiKey,
+      errorName: 'ConfigurationError',
+      errorMessage: 'Nemotron cannot be selected as an OpenRouter primary model',
     });
   }
 
@@ -152,6 +175,7 @@ export async function streamProviderAnswer(
   const providerRequestStartedAt = performance.now();
   const providerStage = currentProviderStage();
   recordRequestStage('provider_request_started', undefined, {
+    provider: 'openrouter',
     ...(providerStage ? { providerStage } : {}),
     model,
   });
@@ -163,18 +187,25 @@ export async function streamProviderAnswer(
       headers: {
         authorization: `Bearer ${apiKey}`,
         'content-type': 'application/json',
+        'x-openrouter-title': 'Eden Bible',
       },
       body: JSON.stringify({
         model,
         messages,
         stream: true,
-        ...(isNvidiaProvider(baseUrl) && config.maxTokens
-          ? { max_tokens: config.maxTokens }
-          : {}),
-        ...(isNvidiaProvider(baseUrl) && config.reasoningEffort
+        provider: {
+          allow_fallbacks: false,
+          require_parameters: true,
+        },
+        ...(config.maxTokens && /^openai\/gpt-5(?:-|$)/i.test(model)
+          ? { max_completion_tokens: config.maxTokens }
+          : config.maxTokens
+            ? { max_tokens: config.maxTokens }
+            : {}),
+        ...(config.reasoningEffort
           ? { reasoning_effort: config.reasoningEffort }
           : {}),
-        ...(!isNvidiaProvider(baseUrl) ? { stream_options: { include_usage: true } } : {}),
+        stream_options: { include_usage: true },
       }),
     });
   } catch (error) {
@@ -191,6 +222,7 @@ export async function streamProviderAnswer(
     'provider_response_headers_received',
     responseHeadersAt - providerRequestStartedAt,
     {
+      provider: 'openrouter',
       ...(providerStage ? { providerStage } : {}),
       httpStatus: response.status,
     },
@@ -223,7 +255,6 @@ export async function streamProviderAnswer(
       for await (const event of parseOpenAiStream(
         response.body!,
         (reason) => new ProviderIncompleteResponseError(
-          baseUrl,
           model,
           hasApiKey,
           reason,
@@ -238,14 +269,14 @@ export async function streamProviderAnswer(
             recordRequestStage(
               'provider_first_text_token',
               firstTextTokenAt - providerRequestStartedAt,
-              providerStage ? { providerStage } : {},
+              { provider: 'openrouter', ...(providerStage ? { providerStage } : {}) },
             );
           }
         }
         yield event;
       }
       if (!sawToken) {
-        throw new ProviderEmptyResponseError(baseUrl, model, hasApiKey);
+        throw new ProviderEmptyResponseError(model, hasApiKey);
       }
       completed = true;
     } finally {
@@ -253,13 +284,14 @@ export async function streamProviderAnswer(
         recordRequestStage(
           'provider_last_text_token',
           lastTextTokenAt - providerRequestStartedAt,
-          providerStage ? { providerStage } : {},
+          { provider: 'openrouter', ...(providerStage ? { providerStage } : {}) },
         );
       }
       recordRequestStage(
         'provider_stream_completed',
         performance.now() - streamStartedAt,
         {
+          provider: 'openrouter',
           ...(providerStage ? { providerStage } : {}),
           success: completed,
         },
@@ -271,7 +303,7 @@ export async function streamProviderAnswer(
 export async function* parseOpenAiStream(
   body: ReadableStream<Uint8Array>,
   incompleteError: (reason: string) => Error = (reason) =>
-    new ProviderIncompleteResponseError('', '', false, reason),
+    new ProviderIncompleteResponseError('', false, reason),
 ): AsyncIterable<ProviderStreamEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -382,9 +414,10 @@ function* parseOpenAiEvent(
     ? firstChoice as Record<string, unknown>
     : undefined;
   const finishReason = choice?.finish_reason;
-  if (typeof finishReason === 'string' && finishReason !== 'stop') {
-    throw incompleteError(finishReason);
-  }
+  const incompleteFinishReason =
+    typeof finishReason === 'string' && finishReason !== 'stop'
+      ? finishReason
+      : undefined;
   const delta = choice?.delta && typeof choice.delta === 'object' && !Array.isArray(choice.delta)
     ? choice.delta as Record<string, unknown>
     : undefined;
@@ -395,11 +428,31 @@ function* parseOpenAiEvent(
   if (text) yield { type: 'token', text };
 
   const usage = record.usage;
-  if (usage && typeof usage === 'object' && !Array.isArray(usage)) yield {
-    type: 'usage',
-    inputTokens: typeof (usage as Record<string, unknown>).prompt_tokens === 'number' ? (usage as Record<string, unknown>).prompt_tokens as number : null,
-    outputTokens: typeof (usage as Record<string, unknown>).completion_tokens === 'number' ? (usage as Record<string, unknown>).completion_tokens as number : null,
-  };
+  if (usage && typeof usage === 'object' && !Array.isArray(usage)) {
+    const usageRecord = usage as Record<string, unknown>;
+    const totalTokens = readTokenCount(usageRecord.total_tokens);
+    const costUsd = readCostUsd(usageRecord.cost);
+    yield {
+      type: 'usage',
+      inputTokens: readTokenCount(usageRecord.prompt_tokens),
+      outputTokens: readTokenCount(usageRecord.completion_tokens),
+      ...(totalTokens === null ? {} : { totalTokens }),
+      ...(costUsd === null ? {} : { costUsd }),
+    };
+  }
+  if (incompleteFinishReason) throw incompleteError(incompleteFinishReason);
+}
+
+function readTokenCount(value: unknown): number | null {
+  return Number.isSafeInteger(value) && (value as number) >= 0
+    ? value as number
+    : null;
+}
+
+function readCostUsd(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
 }
 
 function extractProviderText(value: unknown): string {

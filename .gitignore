@@ -56,3 +56,4 @@ assets/database/EDEN_BIBLE_FINAL_RESEARCH_1.0.db
 
 # Local database backups may contain private records.
 /database-backups/
+/backups/

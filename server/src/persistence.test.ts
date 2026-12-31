@@ -11,13 +11,8 @@ import { createInvestigation } from './investigation.js';
 describe('Supabase persistence', () => {
   it('creates a distinct investigation session for each new request', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     let inserted: Record<string, unknown> | undefined;
     (persistence as any).client = {
@@ -67,13 +62,8 @@ describe('Supabase persistence', () => {
 
   it('rejects research sessions for conversations owned by another user', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const tables: string[] = [];
     (persistence as any).client = {
@@ -104,13 +94,8 @@ describe('Supabase persistence', () => {
 
   it('loads a versioned investigation checkpoint scoped to its owner', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const state = createInvestigation({
       id: 'session-1',
@@ -153,13 +138,8 @@ describe('Supabase persistence', () => {
 
   it('saves checkpoint and idempotent items atomically with a revision', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const state = createInvestigation({
       id: 'session-1',
@@ -205,13 +185,8 @@ describe('Supabase persistence', () => {
 
   it('rejects a stale investigation revision without overwriting newer state', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     (persistence as any).client = {
       rpc: async () => ({
@@ -251,13 +226,8 @@ describe('Supabase persistence', () => {
 
   it('finalizes the checkpoint and Research session through one validated RPC', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const state = {
       ...createInvestigation({
@@ -307,13 +277,8 @@ describe('Supabase persistence', () => {
 
   it('propagates stale finalization revisions instead of treating them as success', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const state = {
       ...createInvestigation({
@@ -341,13 +306,8 @@ describe('Supabase persistence', () => {
 
   it('uses the production ai_conversations schema when creating a conversation', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
 
     let insertedPayload: Record<string, unknown> | undefined;
@@ -386,13 +346,8 @@ describe('Supabase persistence', () => {
 
   it('does not persist incognito conversations or research sessions', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     let databaseCalls = 0;
     (persistence as any).client = {
@@ -415,13 +370,8 @@ describe('Supabase persistence', () => {
 
   it('looks up an existing conversation scoped to its owner', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const filters: Array<[string, string]> = [];
     (persistence as any).client = {
@@ -465,13 +415,8 @@ describe('Supabase persistence', () => {
 
   it('persists ai_citations with the production columns and verified conversation ID', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
 
     let insertedCitation: Record<string, unknown> | undefined;
@@ -563,13 +508,8 @@ describe('Supabase persistence', () => {
 
   it('does not insert a citation without a verified conversation ID', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
 
     let citationInsertAttempted = false;
@@ -611,13 +551,8 @@ describe('Supabase persistence', () => {
 
   it('persists research events with the production schema fields', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     let insertedEvent: Record<string, unknown> | undefined;
     (persistence as any).client = {
@@ -663,13 +598,8 @@ describe('Supabase persistence', () => {
 
   it('does not insert research events for a session not owned by the user', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const tables: string[] = [];
     (persistence as any).client = {
@@ -700,13 +630,8 @@ describe('Supabase persistence', () => {
 
   it('persists successful usage in the production schema without supplying an ID', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
 
     let insertedUsage: Record<string, unknown> | undefined;
@@ -733,13 +658,30 @@ describe('Supabase persistence', () => {
       requestId: 'request-1',
       conversationId: 'conversation-1',
       model: 'openai/gpt-oss-20b',
-      provider: 'openai-compatible',
-      status: 'completed',
+      provider: 'openrouter',
+      status: 'partial',
       latencyMs: 100,
       inputTokens: 12,
       inputTokensComplete: true,
       outputTokens: 8,
       outputTokensComplete: true,
+      providerCalls: [{
+        provider: 'openrouter',
+        stage: 'answer_review',
+        model: 'openai/gpt-5-mini',
+        status: 'completed',
+        inputTokens: 6,
+        outputTokens: 3,
+        totalTokens: 9,
+        costUsd: 0,
+      }, {
+        provider: 'openrouter',
+        stage: 'answer_generation',
+        model: 'google/gemini-2.5-flash-lite',
+        status: 'completed',
+        inputTokens: 10,
+        outputTokens: 5,
+      }],
     });
 
     expect(insertedUsage).toEqual({
@@ -750,17 +692,38 @@ describe('Supabase persistence', () => {
       input_tokens: 12,
       output_tokens: 8,
       total_tokens: 20,
+      status: 'partial',
       latency_ms: 100,
-      success: true,
+      success: false,
       error_code: null,
       metadata: {
         schema_version: 1,
         request_id: 'request-1',
-        provider: 'openai-compatible',
+        provider: 'openrouter',
+        usage_status: 'partial',
         input_tokens_complete: true,
         output_tokens_complete: true,
         total_tokens_complete: true,
         latency_scope: 'full_request',
+        provider_calls: [{
+          provider: 'openrouter',
+          stage: 'answer_review',
+          model: 'openai/gpt-5-mini',
+          status: 'completed',
+          input_tokens: 6,
+          output_tokens: 3,
+          total_tokens: 9,
+          cost_usd: 0,
+        }, {
+          provider: 'openrouter',
+          stage: 'answer_generation',
+          model: 'google/gemini-2.5-flash-lite',
+          status: 'completed',
+          input_tokens: 10,
+          output_tokens: 5,
+          total_tokens: null,
+          cost_usd: null,
+        }],
       },
     });
     expect(insertedUsage).not.toHaveProperty('id');
@@ -768,13 +731,8 @@ describe('Supabase persistence', () => {
 
   it('persists failed usage with a stable error code and safe metadata', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     let insertedUsage: Record<string, unknown> | undefined;
     (persistence as any).client = {
@@ -794,7 +752,7 @@ describe('Supabase persistence', () => {
       requestId: 'request-2',
       conversationId: null,
       model: 'test-model',
-      provider: 'openai-compatible',
+      provider: 'openrouter',
       status: 'failed',
       latencyMs: 120,
       inputTokens: null,
@@ -814,13 +772,14 @@ describe('Supabase persistence', () => {
       input_tokens: null,
       output_tokens: null,
       total_tokens: null,
+      status: 'failed',
       latency_ms: 120,
       success: false,
       error_code: 'provider_http_5xx',
       metadata: {
         schema_version: 1,
         request_id: 'request-2',
-        provider: 'openai-compatible',
+        provider: 'openrouter',
         input_tokens_complete: false,
         output_tokens_complete: false,
         total_tokens_complete: false,
@@ -836,13 +795,8 @@ describe('Supabase persistence', () => {
 
   it('does not report incomplete, invalid, or overflowing token totals', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const payloads: Array<Record<string, unknown>> = [];
     (persistence as any).client = {
@@ -858,7 +812,7 @@ describe('Supabase persistence', () => {
       requestId: 'request-3',
       conversationId: null,
       model: 'test-model',
-      provider: 'openai-compatible',
+      provider: 'openrouter',
       status: 'completed',
       latencyMs: 100,
       inputTokens: 12,
@@ -914,13 +868,8 @@ describe('Supabase persistence', () => {
 
   it('reports Supabase usage insert errors without sending legacy columns', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     let submittedPayload: Record<string, unknown> | undefined;
     (persistence as any).client = {
@@ -946,7 +895,7 @@ describe('Supabase persistence', () => {
       requestId: 'request-1',
       conversationId: null,
       model: 'test-model',
-      provider: 'openai-compatible',
+      provider: 'openrouter',
       status: 'completed',
       latencyMs: 100,
       inputTokens: null,
@@ -966,7 +915,7 @@ describe('Supabase persistence', () => {
       model_name: 'test-model',
       success: true,
       metadata: {
-        provider: 'openai-compatible',
+        provider: 'openrouter',
       },
     });
     expect(submittedPayload).not.toHaveProperty('id');
@@ -979,13 +928,8 @@ describe('Supabase persistence', () => {
 
   it('assigns sequence_number for user and assistant messages using the existing conversation history', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
 
     const insertCalls: Array<Record<string, unknown>> = [];
@@ -1084,13 +1028,8 @@ describe('Supabase persistence', () => {
 
   it('rejects message persistence when the int4 sequence range is exhausted', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     let insertCalled = false;
     (persistence as any).client = {
@@ -1129,13 +1068,8 @@ describe('Supabase persistence', () => {
 
   it('replaces a saved message turn through the atomic database operation', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'test-model',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
     const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
     (persistence as any).client = {
@@ -1171,13 +1105,8 @@ describe('Supabase persistence', () => {
 
   it('preserves the underlying ai_conversations insert failure details', async () => {
     const persistence = new SupabasePersistence({
-      port: 3000,
       supabaseUrl: 'https://example.supabase.co',
       supabaseServiceRoleKey: 'service-role-key',
-      openAiApiKey: 'provider-key',
-      openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
-      openAiBaseUrl: 'https://openrouter.ai/api/v1',
-      edenAllowedOrigin: 'https://example.com',
     });
 
     (persistence as any).client = {

@@ -5,6 +5,7 @@ import {
   isLowRiskSimpleFollowUpAsk,
 } from './index.js';
 import type { GatewayConfig } from './config.js';
+import { RuntimeModelConfiguration } from './model_config.js';
 import {
   InvestigationRevisionConflictError,
   SupabasePersistenceError,
@@ -41,9 +42,31 @@ const config: GatewayConfig = {
   port: 0,
   supabaseUrl: 'https://supabase.example.test',
   supabaseServiceRoleKey: 'service-role-key',
-  openAiApiKey: 'provider-key',
-  openAiModel: 'meta-llama/llama-3.3-70b-instruct:free',
-  openAiBaseUrl: 'https://openrouter.ai/api/v1',
+  openRouterApiKey: 'provider-key',
+  openRouterModels: {
+    ask: 'google/gemini-2.5-flash-lite',
+    study: 'openai/gpt-5-mini',
+    research: 'deepseek/deepseek-v3.2',
+    compare: 'openai/gpt-5-mini',
+    review: 'openai/gpt-5-mini-review',
+  },
+  providerCallLimits: {
+    ask: 8,
+    study: 14,
+    research: 20,
+    compare: 6,
+  },
+  openRouterOutputTokenLimits: {
+    planning: 1200,
+    review: 3000,
+    correction: 5000,
+    answer: {
+      ask: 4096,
+      study: 8192,
+      research: 8192,
+      compare: 6144,
+    },
+  },
   edenAllowedOrigin: '*',
 };
 
@@ -823,6 +846,168 @@ describe('Eden gateway mode streaming', () => {
       event.step === 'investigation_checkpoint_saved',
     )).toBe(false);
     expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('keeps environment OpenRouter model selection authoritative over database Nemotron settings', async () => {
+    const modelConfiguration = new RuntimeModelConfiguration('legacy-model', {
+      listModelConfigurations: async () => [{
+        mode: 'ask',
+        model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+        enabled: true,
+        version: 1,
+        updated_at: null,
+      }],
+      getLatestModelConfigurationAudit: async () => null,
+      getModelConfigurationHistory: async () => [],
+      isAdministrator: async () => false,
+      applyModelConfiguration: async () => {
+        throw new Error('Unexpected model configuration update');
+      },
+    });
+    await modelConfiguration.refresh();
+
+    const providerModels: string[] = [];
+    const usageRecords: UsageRecord[] = [];
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        recordUsage: async (record) => { usageRecords.push(record); },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      modelConfiguration,
+      provider: async (messages, providerConfig) => {
+        providerModels.push(providerConfig.model);
+        return isReviewCall(messages)
+          ? successfulReviewEvents()
+          : providerEvents(
+            'answer',
+            'The sky appears blue because shorter blue wavelengths scatter more strongly.',
+          );
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Why does the sky appear blue?',
+        incognito: true,
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect((await response.text()).trim().endsWith('{"type":"completed"}')).toBe(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    expect(modelConfiguration.snapshot('ask').model).toContain('nvidia/nemotron-');
+    expect(providerModels).toEqual([config.openRouterModels.ask]);
+    expect(usageRecords[0]).toMatchObject({
+      provider: 'openrouter',
+      providerCalls: [{
+        provider: 'openrouter',
+        stage: 'answer_generation',
+        model: config.openRouterModels.ask,
+        status: 'completed',
+      }],
+    });
+  });
+
+  it('keeps generation on the environment model after an admin model is validated and saved', async () => {
+    const adminModel = 'openai/gpt-5-mini-admin-check';
+    const modelConfiguration = new RuntimeModelConfiguration(
+      config.openRouterModels.ask,
+      {
+        listModelConfigurations: async () => [],
+        getLatestModelConfigurationAudit: async () => null,
+        getModelConfigurationHistory: async () => [],
+        isAdministrator: async () => true,
+        applyModelConfiguration: async (mode, _expectedVersion, change) => ({
+          mode,
+          model: change.model,
+          enabled: change.enabled,
+          version: 1,
+          updated_at: null,
+        }),
+      },
+      async () => undefined,
+    );
+    await modelConfiguration.update(
+      'ask',
+      0,
+      { model: adminModel, enabled: true },
+      'admin-1',
+    );
+    const providerModels: string[] = [];
+    server = createGatewayServer(config, {
+      persistence: createPersistence(),
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      modelConfiguration,
+      provider: async (_messages, providerConfig) => {
+        providerModels.push(providerConfig.model);
+        return providerEvents('answer', 'The environment-selected model answered.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Why does the sky appear blue?',
+        incognito: true,
+      }),
+    });
+
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(modelConfiguration.snapshot('ask').model).toBe(adminModel);
+    expect(providerModels).toEqual([config.openRouterModels.ask]);
+  });
+
+  it('honors the database disabled flag as a kill switch without calling a provider', async () => {
+    const modelConfiguration = new RuntimeModelConfiguration('legacy-model', {
+      listModelConfigurations: async () => [{
+        mode: 'ask',
+        model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+        enabled: false,
+        version: 1,
+        updated_at: null,
+      }],
+      getLatestModelConfigurationAudit: async () => null,
+      getModelConfigurationHistory: async () => [],
+      isAdministrator: async () => false,
+      applyModelConfiguration: async () => {
+        throw new Error('Unexpected model configuration update');
+      },
+    });
+    await modelConfiguration.refresh();
+    const provider = vi.fn(async () => providerEvents('answer', 'Must not be used.'));
+    server = createGatewayServer(config, {
+      persistence: createPersistence(),
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      modelConfiguration,
+      provider,
+    });
+
+    await listen(server);
+    const response = await fetch(`http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'ask',
+        question: 'Why does the sky appear blue?',
+        incognito: true,
+      }),
+    });
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({
+      errorCode: 'model_configuration',
+      error: 'AI is disabled for this mode',
+    });
+    expect(provider).not.toHaveBeenCalled();
   });
 
   it('retains investigation setup when complete-status Scripture context is unrelated', async () => {
@@ -1694,6 +1879,11 @@ describe('Eden gateway mode streaming', () => {
 
   it('uses a bounded planning call for complex requests and accounts for both calls', async () => {
     const calls: Array<Array<{ role: string; content: string }>> = [];
+    const providerModels: Array<{
+      stage: string;
+      model: string;
+      maxTokens: number | undefined;
+    }> = [];
     const usageRecords: UsageRecord[] = [];
     const taskPlan = JSON.stringify({
       taskCategory: 'historical_research',
@@ -1717,12 +1907,22 @@ describe('Eden gateway mode streaming', () => {
         },
       },
       authenticate: async () => ({ id: 'user-1', claims: {} }),
-      provider: async (messages) => {
+      provider: async (messages, providerConfig) => {
         if (isReviewCall(messages)) {
           calls.push(messages);
+          providerModels.push({
+            stage: 'answer_review',
+            model: providerConfig.model,
+            maxTokens: providerConfig.maxTokens,
+          });
           return successfulReviewEvents();
         }
         calls.push(messages);
+        providerModels.push({
+          stage: calls.length === 1 ? 'task_understanding' : 'answer_generation',
+          model: providerConfig.model,
+          maxTokens: providerConfig.maxTokens,
+        });
         return calls.length === 1
           ? providerEvents('planning', taskPlan)
           : providerEvents('answer', 'A structured response.');
@@ -1745,6 +1945,23 @@ describe('Eden gateway mode streaming', () => {
     expect(calls[0]?.[0]?.content).toContain('make a concise execution plan');
     expect(calls[1]?.[0]?.content).toContain('"taskCategory":"historical_research"');
     expect(calls[2]?.[0]?.content).toContain('Evaluate the draft against the user request');
+    expect(providerModels).toEqual([
+      {
+        stage: 'task_understanding',
+        model: config.openRouterModels.study,
+        maxTokens: config.openRouterOutputTokenLimits.planning,
+      },
+      {
+        stage: 'answer_generation',
+        model: config.openRouterModels.study,
+        maxTokens: config.openRouterOutputTokenLimits.answer.study,
+      },
+      {
+        stage: 'answer_review',
+        model: config.openRouterModels.review,
+        maxTokens: config.openRouterOutputTokenLimits.review,
+      },
+    ]);
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'task_planning_completed',
@@ -1753,8 +1970,8 @@ describe('Eden gateway mode streaming', () => {
     expect(usageRecords).toContainEqual(expect.objectContaining({
       userId: 'user-1',
       conversationId: 'conversation-1',
-      model: config.openAiModel,
-      provider: 'openai-compatible',
+      model: config.openRouterModels.research,
+      provider: 'openrouter',
       status: 'completed',
       inputTokens: 30,
       inputTokensComplete: true,
@@ -1795,16 +2012,32 @@ describe('Eden gateway mode streaming', () => {
       outputTokens: null,
       outputTokensComplete: false,
     });
+    expect(usageRecords[0]?.providerCalls?.length).toBeGreaterThan(0);
+    expect(usageRecords[0]?.providerCalls).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        provider: 'openrouter',
+        model: config.openRouterModels.ask,
+        totalTokens: null,
+        costUsd: null,
+      }),
+    ]));
   });
 
   it('performs one bounded correction and re-review before streaming the answer', async () => {
     const calls: string[] = [];
+    const providerModels: Array<{
+      stage: string;
+      model: string;
+      maxTokens: number | undefined;
+    }> = [];
     const reviewedDrafts: string[] = [];
     let storedAnswer = '';
     let assistantSaveCount = 0;
+    const usageRecords: UsageRecord[] = [];
     server = createGatewayServer(config, {
       persistence: {
         ...createPersistence(),
+        recordUsage: async (record) => { usageRecords.push(record); },
         saveMessage: async (_userId, _conversationId, role, content) => {
           if (role === 'assistant') {
             assistantSaveCount += 1;
@@ -1814,9 +2047,14 @@ describe('Eden gateway mode streaming', () => {
         },
       },
       authenticate: async () => ({ id: 'user-1', claims: {} }),
-      provider: async (messages) => {
+      provider: async (messages, providerConfig) => {
         if (isReviewCall(messages)) {
           calls.push('review');
+          providerModels.push({
+            stage: 'answer_review',
+            model: providerConfig.model,
+            maxTokens: providerConfig.maxTokens,
+          });
           reviewedDrafts.push(
             (JSON.parse(messages[1]?.content ?? '{}') as { draft: string }).draft,
           );
@@ -1836,11 +2074,21 @@ describe('Eden gateway mode streaming', () => {
         }
         if (isCorrectionCall(messages)) {
           calls.push('correction');
+          providerModels.push({
+            stage: 'answer_correction',
+            model: providerConfig.model,
+            maxTokens: providerConfig.maxTokens,
+          });
           expect((JSON.parse(messages[1]?.content ?? '{}') as { draft: string }).draft)
             .toBe('An incomplete answer.');
           return providerEvents('correction', 'A corrected, balanced answer.');
         }
         calls.push('generation');
+        providerModels.push({
+          stage: 'answer_generation',
+          model: providerConfig.model,
+          maxTokens: providerConfig.maxTokens,
+        });
         return providerEvents('answer', 'An incomplete answer.');
       },
     });
@@ -1869,12 +2117,53 @@ describe('Eden gateway mode streaming', () => {
       'An incomplete answer.',
       'A corrected, balanced answer.',
     ]);
+    expect(providerModels).toEqual([
+      {
+        stage: 'answer_generation',
+        model: config.openRouterModels.ask,
+        maxTokens: config.openRouterOutputTokenLimits.answer.ask,
+      },
+      {
+        stage: 'answer_review',
+        model: config.openRouterModels.review,
+        maxTokens: config.openRouterOutputTokenLimits.review,
+      },
+      {
+        stage: 'answer_correction',
+        model: config.openRouterModels.review,
+        maxTokens: config.openRouterOutputTokenLimits.correction,
+      },
+      {
+        stage: 'answer_review',
+        model: config.openRouterModels.review,
+        maxTokens: config.openRouterOutputTokenLimits.review,
+      },
+    ]);
     expect(assistantSaveCount).toBe(1);
     expect(persistedVisibleAnswer(storedAnswer))
       .toBe('A corrected, balanced answer.');
     expect(reviewCompleteIndices).toHaveLength(2);
     expect(tokenIndex).toBeGreaterThan(reviewCompleteIndices[1]!);
     expect(events.at(-1)).toEqual({ type: 'completed' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(usageRecords[0]?.providerCalls).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        stage: 'answer_generation',
+        model: config.openRouterModels.ask,
+      }),
+      expect.objectContaining({
+        stage: 'answer_review',
+        model: config.openRouterModels.review,
+      }),
+      expect.objectContaining({
+        stage: 'answer_correction',
+        model: config.openRouterModels.review,
+      }),
+      expect.objectContaining({
+        stage: 'answer_re_review',
+        model: config.openRouterModels.review,
+      }),
+    ]));
   });
 
   it.each(['malformed', 'unavailable', 'incomplete', 'limited'] as const)(
@@ -3008,15 +3297,124 @@ describe('Eden gateway mode streaming', () => {
 
     expect(revisionCallCount).toBe(3);
     expect(reviewCount).toBe(4);
-    expect(actionPlanningCount).toBe(5);
+    expect(actionPlanningCount).toBe(4);
     expect(requestedQueries.filter((query) =>
-      query.includes('primary-source evidence gap'))).toHaveLength(4);
+      query.includes('primary-source evidence gap'))).toHaveLength(3);
     expect(finalAnswer).toContain(originalAnswer);
     expect(finalAnswer).not.toContain('Unaccepted Research candidate');
     expect(finalAnswer).not.toContain('This is a preliminary answer');
     expect(tokenEvents).toHaveLength(1);
     expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
     expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('preserves a usable Research answer when the provider-call budget blocks optional gap planning', async () => {
+    const clientFetch = globalThis.fetch.bind(globalThis);
+    const researchConfig: GatewayConfig = {
+      ...config,
+      tavilyApiKey: 'search-key',
+      tavilyBaseUrl: 'https://search.example.test',
+      providerCallLimits: { ...config.providerCallLimits, research: 7 },
+    };
+    const taskPlan = JSON.stringify({
+      taskCategory: 'historical_research',
+      objective: 'Investigate the historical question using primary evidence',
+      subject: 'Historical evidence',
+      deliverable: 'research_report',
+      audience: 'academic',
+      style: 'academic',
+      requiredEvidence: ['historical_sources'],
+      requiresCurrentInformation: false,
+      subQuestions: ['What does the primary evidence establish?'],
+      searchQueries: [],
+      confidence: 0.9,
+      complexity: 3,
+    });
+    const usableAnswer = 'The available evidence supports this preliminary conclusion.';
+    const calls: string[] = [];
+    const usageRecords: UsageRecord[] = [];
+    let storedAnswer = '';
+    vi.stubGlobal('fetch', async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      if (String(input).endsWith('/search')) {
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }
+      return clientFetch(input, init);
+    });
+    server = createGatewayServer(researchConfig, {
+      persistence: {
+        ...createPersistence(),
+        recordUsage: async (record) => { usageRecords.push(record); },
+        startResearch: async () => 'research-session-1',
+        saveMessage: async (_userId, _conversationId, role, content) => {
+          if (role === 'assistant') storedAnswer = content;
+          return 'message-1';
+        },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        const prompt = messages[0]?.content ?? '';
+        if (isReviewCall(messages)) {
+          calls.push('review');
+          return providerEvents('review', JSON.stringify({
+            claims: [],
+            dimensions: [
+              { name: 'intent_satisfaction', status: 'met', explanation: 'The answer addresses the question.' },
+              { name: 'completeness', status: 'missed', explanation: 'Additional evidence could improve confidence.' },
+            ],
+            deficiencies: ['Further primary evidence would improve confidence.'],
+            correctiveAction: null,
+            retryJustified: false,
+            deliverComplete: false,
+          }));
+        }
+        if (prompt.includes('Classify the request and make a concise execution plan')) {
+          calls.push('task_understanding');
+          return providerEvents('planning', taskPlan);
+        }
+        if (prompt.includes('Identify the single best next material')) {
+          calls.push('investigation_action_planning');
+          return providerEvents('action-plan', '{"action":null}');
+        }
+        calls.push('answer_generation');
+        return providerEvents('answer', usableAnswer);
+      },
+    });
+
+    await listen(server);
+    const response = await clientFetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'research',
+          question: 'Investigate the historical evidence for this event.',
+        }),
+      },
+    );
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const finalAnswer = events.filter((event) => event.type === 'token')
+      .map((event) => event.text).join('');
+
+    expect(response.status).toBe(200);
+    expect(calls).toEqual([
+      'task_understanding',
+      'investigation_action_planning',
+      'answer_generation',
+      'review',
+    ]);
+    expect(finalAnswer).toContain(usableAnswer);
+    expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(usageRecords[0]?.providerCalls).toHaveLength(4);
   });
 
   it.each([
@@ -3068,6 +3466,8 @@ describe('Eden gateway mode streaming', () => {
       let storedAnswer = '';
       let assistantSaveCount = 0;
       let revisionCallCount = 0;
+      const providerModels: Array<{ stage: string; model: string }> = [];
+      const usageRecords: UsageRecord[] = [];
       const originalAnswer =
         'The original research answer before the evidence-gap revision.';
       const candidateAnswer = candidateReviewOutcome === 'invalid-marker'
@@ -3098,6 +3498,7 @@ describe('Eden gateway mode streaming', () => {
       server = createGatewayServer(researchConfig, {
         persistence: {
           ...createPersistence(),
+          recordUsage: async (record) => { usageRecords.push(record); },
           startResearch: async () => 'research-session-1',
           saveMessage: async (_userId, _conversationId, role, content) => {
             if (role === 'assistant') {
@@ -3108,9 +3509,13 @@ describe('Eden gateway mode streaming', () => {
           },
         },
         authenticate: async () => ({ id: 'user-1', claims: {} }),
-        provider: async (messages) => {
+        provider: async (messages, providerConfig) => {
           const prompt = messages[0]?.content ?? '';
           if (isReviewCall(messages)) {
+            providerModels.push({
+              stage: 'answer_review',
+              model: providerConfig.model,
+            });
             reviewCount += 1;
             if (reviewCount === 1) return incompleteReviewEvents();
             switch (candidateReviewOutcome) {
@@ -3128,19 +3533,37 @@ describe('Eden gateway mode streaming', () => {
             }
           }
           if (isCorrectionCall(messages)) {
+            providerModels.push({
+              stage: 'answer_correction',
+              model: providerConfig.model,
+            });
             revisionCallCount += 1;
             revisionPrompts.push(messages[1]?.content ?? '');
             return providerEvents('revision', candidateAnswer);
           }
           if (prompt.includes('Classify the request and make a concise execution plan')) {
+            providerModels.push({
+              stage: 'task_understanding',
+              model: providerConfig.model,
+            });
             return providerEvents('planning', taskPlan);
           }
           if (prompt.includes('Identify the single best next material')) {
             actionPlanningCount += 1;
+            providerModels.push({
+              stage: actionPlanningCount === 1
+                ? 'investigation_action_planning'
+                : 'review_gap_action_planning',
+              model: providerConfig.model,
+            });
             return actionPlanningCount === 1
               ? providerEvents('action-plan', '{"action":null}')
               : providerEvents('action-plan', gapAction);
           }
+          providerModels.push({
+            stage: 'answer_generation',
+            model: providerConfig.model,
+          });
           return providerEvents(
             'answer',
             originalAnswer,
@@ -3178,6 +3601,23 @@ describe('Eden gateway mode streaming', () => {
       expect(revisionCallCount).toBe(1);
       expect(reviewCount).toBe(2);
       expect(revisionPrompts[0]).toContain(primaryEvidence);
+      expect(providerModels.find((call) => call.stage === 'answer_generation')?.model)
+        .toBe(researchConfig.openRouterModels.research);
+      expect(providerModels.find((call) => call.stage === 'task_understanding')?.model)
+        .toBe(researchConfig.openRouterModels.research);
+      expect(providerModels.find((call) =>
+        call.stage === 'investigation_action_planning')?.model)
+        .toBe(researchConfig.openRouterModels.research);
+      expect(providerModels.filter((call) =>
+        call.stage === 'answer_review' ||
+        call.stage === 'answer_correction' ||
+        call.stage === 'review_gap_action_planning',
+      ).length).toBeGreaterThan(0);
+      expect(providerModels.filter((call) =>
+        call.stage === 'answer_review' ||
+        call.stage === 'answer_correction' ||
+        call.stage === 'review_gap_action_planning',
+      ).every((call) => call.model === researchConfig.openRouterModels.review)).toBe(true);
       expect(actionPlanningCount).toBe(
         candidateReviewOutcome === 'pass' ||
             candidateReviewOutcome === 'unavailable'
@@ -3205,6 +3645,37 @@ describe('Eden gateway mode streaming', () => {
       }
       expect(events.filter((event) => event.type === 'token')).toHaveLength(1);
       expect(events.at(-1)).toEqual({ type: 'completed' });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(usageRecords[0]?.providerCalls).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          stage: 'answer_generation',
+          model: researchConfig.openRouterModels.research,
+        }),
+        expect.objectContaining({
+          stage: 'task_understanding',
+          model: researchConfig.openRouterModels.research,
+        }),
+        expect.objectContaining({
+          stage: 'investigation_action_planning',
+          model: researchConfig.openRouterModels.research,
+        }),
+        expect.objectContaining({
+          stage: 'answer_review',
+          model: researchConfig.openRouterModels.review,
+        }),
+        expect.objectContaining({
+          stage: 'review_gap_action_planning',
+          model: researchConfig.openRouterModels.review,
+        }),
+        expect.objectContaining({
+          stage: 'review_gap_answer_revision',
+          model: researchConfig.openRouterModels.review,
+        }),
+        expect.objectContaining({
+          stage: 'answer_re_review',
+          model: researchConfig.openRouterModels.review,
+        }),
+      ]));
     },
   );
 
@@ -3795,7 +4266,7 @@ describe('Eden gateway mode streaming', () => {
     expect(replacedTurns[0]?.[4]).toContain('EDEN_AI_SOURCE_BUNDLE_V1:');
     expect(replacedTurns[0]?.slice(5)).toEqual([
       'ask',
-      config.openAiModel,
+      config.openRouterModels.ask,
     ]);
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
@@ -3862,8 +4333,7 @@ describe('Eden gateway mode streaming', () => {
       provider: async () => (async function* () {
         yield { type: 'token', text: 'Partial answer.' } as const;
         throw new ProviderIncompleteResponseError(
-          config.openAiBaseUrl,
-          config.openAiModel,
+          config.openRouterModels.ask,
           true,
           'length',
         );

@@ -269,6 +269,7 @@ class _FakeConversationRepository extends EdenAiConversationRepository {
     required int userSequenceNumber,
     required String question,
     required String answer,
+    required String answerStatus,
   }) async {
     replacedTurns.add({
       'userMessageId': userMessageId,
@@ -277,6 +278,7 @@ class _FakeConversationRepository extends EdenAiConversationRepository {
       'userSequenceNumber': userSequenceNumber,
       'question': question,
       'answer': answer,
+      'answerStatus': answerStatus,
     });
   }
 }

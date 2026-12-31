@@ -87,9 +87,11 @@ class EdenAiSourcesAvailable extends EdenAiStreamEvent {
 class EdenAiCompleted extends EdenAiStreamEvent {
   const EdenAiCompleted({
     this.persistenceStatus = EdenAiPersistenceStatus.notReported,
+    this.answerStatus = EdenAiAnswerStatus.complete,
   });
 
   final EdenAiPersistenceStatus persistenceStatus;
+  final EdenAiAnswerStatus answerStatus;
 }
 
 class EdenAiError extends EdenAiStreamEvent {
@@ -97,11 +99,13 @@ class EdenAiError extends EdenAiStreamEvent {
     this.message, {
     this.stage,
     this.outcome = EdenAiTerminalOutcome.failed,
+    this.answerStatus = EdenAiAnswerStatus.failed,
   });
 
   final String message;
   final String? stage;
   final EdenAiTerminalOutcome outcome;
+  final EdenAiAnswerStatus answerStatus;
 }
 
 class UnconfiguredEdenAiGateway implements EdenAiGateway {

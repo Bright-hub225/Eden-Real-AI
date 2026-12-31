@@ -103,7 +103,7 @@ export type TaskUnderstanding = {
 export type ResearchGapResult = {
   action: InvestigationActionDraft | null;
   status: 'planned' | 'fallback';
-  fallbackReason?: 'invalid_output' | 'provider_failure' | 'output_limit';
+  fallbackReason?: 'invalid_output' | 'provider_failure' | 'output_limit' | 'call_budget_exhausted';
   usage?: { inputTokens: number | null; outputTokens: number | null };
 };
 
@@ -124,7 +124,7 @@ type PlanningStatus = 'skipped' | 'planned' | 'fallback';
 export type TaskPlanningResult = {
   understanding: TaskUnderstanding;
   status: PlanningStatus;
-  fallbackReason?: 'invalid_output' | 'provider_failure' | 'output_limit' | 'low_confidence';
+  fallbackReason?: 'invalid_output' | 'provider_failure' | 'output_limit' | 'low_confidence' | 'call_budget_exhausted';
   usage?: { inputTokens: number | null; outputTokens: number | null };
 };
 
@@ -679,9 +679,17 @@ export async function planTaskUnderstanding(
       return { understanding: fallback, status: 'fallback', fallbackReason: 'low_confidence', usage };
     }
     return { understanding, status: 'planned', usage };
-  } catch {
+  } catch (error) {
     if (signal.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error('Task planning was cancelled');
+    }
+    if (error instanceof ProviderCallBudgetExceededError) {
+      return {
+        understanding: fallback,
+        status: 'fallback',
+        fallbackReason: 'call_budget_exhausted',
+        usage: { inputTokens, outputTokens },
+      };
     }
     return {
       understanding: fallback,
@@ -774,9 +782,17 @@ export async function planResearchFollowUp(
     return parsed !== undefined
       ? { action: parsed, status: 'planned', usage }
       : { action: null, status: 'fallback', fallbackReason: 'invalid_output', usage };
-  } catch {
+  } catch (error) {
     if (signal.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error('Research gap analysis was cancelled');
+    }
+    if (error instanceof ProviderCallBudgetExceededError) {
+      return {
+        action: null,
+        status: 'fallback',
+        fallbackReason: 'call_budget_exhausted',
+        usage: { inputTokens, outputTokens },
+      };
     }
     return {
       action: null,
@@ -794,9 +810,17 @@ export class ExecutionBudget {
   private searchRounds = 0;
   private searchQueries = 0;
 
-  constructor(_plan?: WorkflowPlan) {}
+  constructor(private readonly maxProviderCalls = 20) {
+    if (!Number.isSafeInteger(maxProviderCalls) || maxProviderCalls < 1) {
+      throw new RangeError('Provider call budget must be a positive integer.');
+    }
+  }
 
-  claimProviderCall(_stage: string): void {
+  claimProviderCall(stage: string): void {
+    const reservedAfterCall = reservedProviderCallsAfter(stage);
+    if (this.providerCalls + 1 + reservedAfterCall > this.maxProviderCalls) {
+      throw new ProviderCallBudgetExceededError(stage, this.maxProviderCalls);
+    }
     this.providerCalls += 1;
   }
 
@@ -815,6 +839,26 @@ export class ExecutionBudget {
       searchQueries: this.searchQueries,
     };
   }
+}
+
+export class ProviderCallBudgetExceededError extends Error {
+  readonly stage: string;
+  readonly maximumCalls: number;
+
+  constructor(stage: string, maximumCalls: number) {
+    super(`Provider call budget exhausted before ${stage}`);
+    this.name = 'ProviderCallBudgetExceededError';
+    this.stage = stage;
+    this.maximumCalls = maximumCalls;
+  }
+}
+
+function reservedProviderCallsAfter(stage: string): number {
+  if (stage === 'answer_generation') return 3;
+  if (stage === 'answer_review' || stage === 'review_gap_action_planning') return 2;
+  if (stage === 'answer_correction' || stage === 'review_gap_answer_revision') return 1;
+  if (stage === 'answer_re_review') return 0;
+  return 4;
 }
 
 export function createAuthoritativeConversationState(

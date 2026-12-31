@@ -2,11 +2,16 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { AuthenticationError, verifySupabaseToken } from './auth.js';
-import type { GatewayConfig } from './config.js';
+import { OPENROUTER_BASE_URL, type GatewayConfig } from './config.js';
 import { ProviderEmptyResponseError, ProviderIncompleteResponseError, ProviderRequestError, streamProviderAnswer, type ProviderStreamEvent } from './provider.js';
-import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenRequest } from './request.js';
+import { handleAdminModelConfigurationRequest } from './admin_model_config.js';
+import {
+  ModelConfigurationDisabledError,
+  RuntimeModelConfiguration,
+} from './model_config.js';
+import { buildProviderMessages, parseEdenRequest, RequestValidationError, type EdenMode, type EdenRequest } from './request.js';
 import { extractUploadedDocuments } from './document_extraction.js';
-import { AccessDeniedError, createRequestId, InvestigationRevisionConflictError, isPostgresInteger, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type UsageErrorCode, type UsageRecord } from './persistence.js';
+import { AccessDeniedError, createRequestId, InvestigationRevisionConflictError, isPostgresInteger, SupabasePersistenceError, type GatewayPersistence, type InvestigationItem, type ProviderCallUsage, type RequestLifecycleStatus, type UsageErrorCode, type UsageRecord } from './persistence.js';
 import {
   findUnmatchedSourceMarkers,
   mergeSourceLookups,
@@ -25,6 +30,7 @@ import {
   studyRetrievalQuestion,
   createAuthoritativeRequestUnderstanding,
   createAuthoritativeConversationState,
+  ProviderCallBudgetExceededError,
   type WorkflowPlan,
 } from './orchestration.js';
 import {
@@ -79,13 +85,47 @@ import {
 
 const MAX_BODY_BYTES = 15 * 1024 * 1024;
 const MAX_WORKFLOW_DURATION_MS = 300_000;
+const RESEARCH_ANSWER_TIMEOUT_MS = 60_000;
+const RESEARCH_ACTION_PLANNING_TIMEOUT_MS = 30_000;
 // Permit several evidence-driven revisions without letting the gap loop dominate a request.
 const MAX_RESEARCH_REVISION_ITERATIONS = 3;
+
+type ProviderStage =
+  | 'task_understanding'
+  | 'investigation_action_planning'
+  | 'answer_generation'
+  | 'answer_review'
+  | 'answer_correction'
+  | 'answer_re_review'
+  | 'review_gap_action_planning'
+  | 'review_gap_answer_revision';
+
+function outputTokenLimitFor(
+  stage: ProviderStage,
+  mode: EdenMode,
+  limits: GatewayConfig['openRouterOutputTokenLimits'],
+): number {
+  switch (stage) {
+    case 'task_understanding':
+    case 'investigation_action_planning':
+    case 'review_gap_action_planning':
+      return limits.planning;
+    case 'answer_review':
+    case 'answer_re_review':
+      return limits.review;
+    case 'answer_correction':
+    case 'review_gap_answer_revision':
+      return limits.correction;
+    case 'answer_generation':
+      return limits.answer[mode];
+  }
+}
 
 export type GatewayDependencies = {
   persistence: GatewayPersistence;
   provider?: typeof streamProviderAnswer;
   authenticate?: typeof verifySupabaseToken;
+  modelConfiguration?: RuntimeModelConfiguration;
   scheduleWorkflowTimeout?: (
     callback: () => void,
     delayMs: number,
@@ -95,59 +135,12 @@ export type GatewayDependencies = {
 export function createGatewayServer(config: GatewayConfig, gatewayDependencies: GatewayDependencies) {
   const provider = gatewayDependencies.provider ?? streamProviderAnswer;
   const authenticate = gatewayDependencies.authenticate ?? verifySupabaseToken;
+  const modelConfiguration = gatewayDependencies.modelConfiguration ??
+    new RuntimeModelConfiguration(config.openRouterModels);
   const dependencies: GatewayDependencies = {
     ...gatewayDependencies,
     persistence: instrumentPersistence(gatewayDependencies.persistence),
   };
-  const providerForStage = (
-    stage: string,
-    usage: RequestUsageAccumulator,
-  ): typeof streamProviderAnswer =>
-    (messages, providerConfig, signal) =>
-      withProviderStage(stage, async () => {
-        const usageCall = usage.beginCall();
-        let stream: AsyncIterable<ProviderStreamEvent>;
-        try {
-          stream = await provider(messages, providerConfig, signal);
-        } catch (error) {
-          const timedOut = error instanceof ProviderRequestError &&
-            (error.errorName === 'TimeoutError' ||
-              error.errorName === 'AbortError');
-          usageCall.finish(false, timedOut ? 'timeout' : 'failure');
-          recordRequestStage('provider_model_call_failed', undefined, {
-            providerStage: stage,
-            providerModel: providerConfig.model,
-            stageStatus: timedOut ? 'timed_out' : 'failed',
-            ...(error instanceof ProviderRequestError && error.status
-              ? { providerHttpStatus: error.status }
-              : {}),
-          });
-          throw error;
-        }
-        return (async function* (): AsyncIterable<ProviderStreamEvent> {
-          let completed = false;
-          try {
-            for await (const event of stream) {
-              if (event.type === 'usage') usageCall.add(event.inputTokens, event.outputTokens);
-              yield event;
-            }
-            completed = true;
-          } finally {
-            usageCall.finish(completed, completed ? 'success' : 'failure');
-            recordRequestStage(
-              completed
-                ? 'provider_model_call_succeeded'
-                : 'provider_model_call_failed',
-              undefined,
-              {
-                providerStage: stage,
-                providerModel: providerConfig.model,
-                stageStatus: completed ? 'succeeded' : 'failed',
-              },
-            );
-          }
-        })();
-      });
   const limiter = new InMemoryRateLimiter({
     maxConcurrentRequests: config.maxConcurrentRequests,
     maxConcurrentRequestsPerUser: config.maxConcurrentRequestsPerUser ?? 2,
@@ -157,9 +150,35 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     setCors(response, config.edenAllowedOrigin);
     if (request.method === 'OPTIONS') return response.end();
     if (request.method === 'GET' && request.url === '/health') return writeJson(response, 200, { status: 'ok' });
+    if (request.url?.startsWith('/api/admin/ai-config')) {
+      void handleAdminModelConfigurationRequest(request, response, {
+        authenticate: (authorization) => authenticate(authorization, config),
+        modelConfiguration,
+      }).then((handled) => {
+        if (!handled && !response.headersSent && !response.writableEnded) {
+          writeJson(response, 404, { error: 'Not found' });
+        }
+      }).catch((error) => {
+        console.error(JSON.stringify({
+          type: 'admin_model_configuration_handler_failed',
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        }));
+        if (!response.headersSent && !response.writableEnded) {
+          writeJson(response, 502, { error: 'Model configuration service unavailable' });
+        }
+      });
+      return;
+    }
     if (request.method !== 'POST' || request.url !== '/api/eden-ai/stream') return writeJson(response, 404, { error: 'Not found' });
 
     const clientRequestId = getClientRequestId(request);
+    if (hasMalformedClientRequestId(request)) {
+      writeJson(response, 400, {
+        error: 'Invalid x-eden-request-id',
+        errorCode: 'invalid_request_id',
+      });
+      return;
+    }
     const requestId = clientRequestId ?? createRequestId();
     const telemetry = new RequestPerformanceTelemetry(requestId);
     const requestUsage = new RequestUsageAccumulator();
@@ -168,6 +187,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     const requestMonotonicStartedAt = performance.now();
     let userId: string | undefined;
     let edenRequest: EdenRequest | undefined;
+    let requestModel = config.openRouterModels.ask;
     let conversationId: string | null = null;
     let researchSessionId: string | null = null;
     let investigation: InvestigationState | undefined;
@@ -188,12 +208,19 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     let providerSetupMs: number | null = null;
     let reviewStatus: string | undefined;
     let firstTokenMs: number | null = null;
+    let firstMeaningfulTextMs: number | null = null;
+    let visibleTextLength = 0;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     let failureStage = 'authentication';
     let terminalEventSent = false;
     let acceptedAnswer: string | undefined;
     let finalAnswerDelivered = false;
     let answerPersistenceStatus = 'unknown';
+    let answerStatus: 'complete' | 'partial' | 'fallback' | 'failed' = 'complete';
+    let requestLifecycleClaimed = false;
+    let requestLifecycleStatus: RequestLifecycleStatus = 'in_progress';
+    let requestLifecycleCompletionFailed = false;
+    let providerLifecycleMarked = false;
     let researchPersistenceStatus = 'not_required';
     let citationPersistenceFailed = false;
     const sendTerminalEvent = (event: Record<string, unknown>): boolean => {
@@ -204,6 +231,81 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       terminalEventSent = true;
       response.end();
       return true;
+    };
+    const writeAnswerText = (
+      eventType: 'token' | 'draft_token',
+      text: string,
+    ): boolean => {
+      const responseWritable = !response.destroyed && !response.writableEnded;
+      const shouldRecordFirstToken =
+        responseWritable && firstTokenMs === null && text.trim().length > 0;
+      const needsDrain = writeEvent(response, { type: eventType, text });
+      if (shouldRecordFirstToken) {
+        firstTokenMs = Math.round(
+          performance.now() - requestMonotonicStartedAt,
+        );
+        recordRequestStage('backend_first_answer_token_emitted', undefined, {
+          mode: edenRequest?.mode,
+          stage: eventType,
+        });
+      }
+      if (responseWritable &&
+          firstMeaningfulTextMs === null &&
+          text.trim().length > 0) {
+        visibleTextLength += text.length;
+        if (visibleTextLength >= 24 ||
+            /[.!?][\s"'”’)\]]*$/.test(text)) {
+          firstMeaningfulTextMs = Math.round(
+            performance.now() - requestMonotonicStartedAt,
+          );
+          recordRequestStage('backend_first_meaningful_text_emitted', undefined, {
+            mode: edenRequest?.mode,
+            stage: eventType,
+          });
+        }
+      }
+      return needsDrain;
+    };
+    const updateRequestLifecycle = async (
+      status: RequestLifecycleStatus,
+      answerStatusValue: string,
+      answerMessageId: string | null,
+      answerText: string | null,
+    ): Promise<void> => {
+      if (!requestLifecycleClaimed ||
+          !dependencies.persistence.completeRequestLifecycle) return;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          await dependencies.persistence.completeRequestLifecycle(
+            userId!,
+            requestId,
+            status,
+            answerStatusValue,
+            answerMessageId,
+            answerText,
+          );
+          requestLifecycleStatus = status;
+          return;
+        } catch (error) {
+          lastError = error;
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+        }
+      }
+      console.error(JSON.stringify({
+        type: 'request_lifecycle_update_failed',
+        requestId,
+        status,
+        errorName: lastError instanceof Error
+          ? lastError.name
+          : 'UnknownError',
+      }));
+      requestLifecycleCompletionFailed = true;
+      throw lastError instanceof Error
+        ? lastError
+        : new Error('Request lifecycle completion failed');
     };
 
     return withRequestPerformanceTelemetry(telemetry, async () => {
@@ -232,6 +334,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         async () => parseEdenRequest(await readJson(request)),
       );
       if (!edenRequest) throw new Error('Request validation did not produce an Eden request');
+      const requestModelConfiguration = modelConfiguration.snapshot(edenRequest.mode);
+      if (!requestModelConfiguration.enabled) {
+        throw new ModelConfigurationDisabledError();
+      }
+      requestModel = config.openRouterModels[edenRequest.mode];
       answerPersistenceStatus = edenRequest.incognito ? 'not_required' : 'unknown';
       const deterministicPlanningStartedAt = performance.now();
       let workflowPlan = createWorkflowPlan(edenRequest);
@@ -240,7 +347,94 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         performance.now() - deterministicPlanningStartedAt,
         { mode: workflowPlan.mode, complexity: workflowPlan.complexity },
       );
-      let workflowBudget = new ExecutionBudget(workflowPlan);
+      let workflowBudget = new ExecutionBudget(config.providerCallLimits[edenRequest.mode]);
+      const providerForStage = (
+        stage: ProviderStage,
+        usage: RequestUsageAccumulator,
+      ): typeof streamProviderAnswer =>
+        (messages, providerConfig, signal) =>
+          withProviderStage(stage, async () => {
+            if (requestLifecycleClaimed &&
+                !providerLifecycleMarked &&
+                dependencies.persistence.markRequestLifecycleProviderStarted) {
+              await dependencies.persistence.markRequestLifecycleProviderStarted(
+                userId!,
+                requestId,
+              );
+              providerLifecycleMarked = true;
+            }
+            try {
+              workflowBudget.claimProviderCall(stage);
+            } catch (error) {
+              if (error instanceof ProviderCallBudgetExceededError) {
+                recordRequestStage('provider_call_budget_rejected', undefined, {
+                  providerStage: stage,
+                  maximumCalls: error.maximumCalls,
+                });
+              }
+              throw error;
+            }
+            const stageTokenLimit = outputTokenLimitFor(
+              stage,
+              edenRequest!.mode,
+              config.openRouterOutputTokenLimits,
+            );
+            const boundedProviderConfig = {
+              ...providerConfig,
+              maxTokens: Math.min(providerConfig.maxTokens ?? stageTokenLimit, stageTokenLimit),
+            };
+            const usageCall = usage.beginCall(stage, boundedProviderConfig.model);
+            let stream: AsyncIterable<ProviderStreamEvent>;
+            try {
+              stream = await provider(messages, boundedProviderConfig, signal);
+            } catch (error) {
+              const timedOut = error instanceof ProviderRequestError &&
+                (error.errorName === 'TimeoutError' ||
+                  error.errorName === 'AbortError');
+              usageCall.finish(false, timedOut ? 'timeout' : 'failure');
+              recordRequestStage('provider_model_call_failed', undefined, {
+                provider: 'openrouter',
+                providerStage: stage,
+                providerModel: boundedProviderConfig.model,
+                stageStatus: timedOut ? 'timed_out' : 'failed',
+                ...(error instanceof ProviderRequestError && error.status
+                  ? { providerHttpStatus: error.status }
+                  : {}),
+              });
+              throw error;
+            }
+            return (async function* (): AsyncIterable<ProviderStreamEvent> {
+              let completed = false;
+              try {
+                for await (const event of stream) {
+                  if (event.type === 'usage') {
+                    usageCall.add(
+                      event.inputTokens,
+                      event.outputTokens,
+                      event.totalTokens,
+                      event.costUsd,
+                    );
+                  }
+                  yield event;
+                }
+                completed = true;
+              } finally {
+                usageCall.finish(completed, completed ? 'success' : 'failure');
+                recordRequestStage(
+                  completed
+                    ? 'provider_model_call_succeeded'
+                    : 'provider_model_call_failed',
+                  undefined,
+                  {
+                    provider: 'openrouter',
+                    providerStage: stage,
+                    providerModel: boundedProviderConfig.model,
+                    stageStatus: completed ? 'succeeded' : 'failed',
+                  },
+                );
+              }
+            })();
+          });
       workflowTimeout = (gatewayDependencies.scheduleWorkflowTimeout ?? setTimeout)(() => {
         workflowTimedOut = true;
         abort.abort(new Error('Eden AI workflow time budget exceeded'));
@@ -319,6 +513,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       }
       failureStage = 'conversation_setup';
 
+      const lowRiskDirectAsk = isLowRiskSimpleAsk(edenRequest, workflowPlan) ||
+        isLowRiskSimpleFollowUpAsk(edenRequest, workflowPlan);
       let sourceLookupStartedAt: number | undefined;
       let sourceLookupPromise: ReturnType<typeof retrieveSources> | undefined;
       const startSourceLookup = (
@@ -371,85 +567,195 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           },
         );
       };
-      if (!workflowPlan.requiresTaskPlanning &&
+      if (!lowRiskDirectAsk &&
+          !workflowPlan.requiresTaskPlanning &&
           !edenRequest.resumeInvestigationId) {
         failureStage = 'source_retrieval';
         sourceLookupPromise = startSourceLookup();
         failureStage = 'conversation_setup';
+      } else if (lowRiskDirectAsk) {
+        sourceLookupPromise = Promise.resolve<Awaited<ReturnType<typeof retrieveSources>>>({
+          status: 'not_requested',
+          sources: [],
+        });
+        recordRequestStage('low_risk_ask_fast_path_selected', undefined, {
+          mode: edenRequest.mode,
+          status: 'source_planning_skipped',
+        });
       }
       const setupStartedAt = performance.now();
       const persistenceStartedAt = Date.now();
-      conversationId = await dependencies.persistence.resolveConversation(
-        userId,
-        edenRequest!,
-      );
       const canSkipInvestigationSetup =
         edenRequest.mode === 'ask' &&
         !edenRequest.resumeInvestigationId &&
-        (
-          isLowRiskSimpleAsk(edenRequest, workflowPlan) ||
-          isLowRiskSimpleFollowUpAsk(edenRequest, workflowPlan)
-        );
+        lowRiskDirectAsk;
       const shouldInitializeInvestigation = !canSkipInvestigationSetup;
-      researchSessionId = shouldInitializeInvestigation
-        ? await dependencies.persistence.startResearch(
+      if (dependencies.persistence.claimRequestLifecycle) {
+        const lifecycleClaim = await dependencies.persistence.claimRequestLifecycle(
           userId,
-          edenRequest,
-          conversationId,
-        )
-        : null;
-      researchPersistenceStatus = researchSessionId ? 'saved' : 'not_required';
-      if (researchSessionId) {
-        const checkpoint = await dependencies.persistence.loadInvestigation(
-          userId,
-          researchSessionId,
+          requestId,
+          edenRequest.mode,
         );
-        if (edenRequest.resumeInvestigationId) {
-          if (!checkpoint ||
-              checkpoint.state.id !== edenRequest.resumeInvestigationId) {
-            throw new AccessDeniedError();
+        requestLifecycleClaimed = lifecycleClaim.claimed;
+        requestLifecycleStatus = lifecycleClaim.status;
+        if (!lifecycleClaim.claimed) {
+          if (edenRequest.conversationId &&
+              lifecycleClaim.conversationId &&
+              edenRequest.conversationId !== lifecycleClaim.conversationId) {
+            sendTerminalEvent({
+              type: 'error',
+              answerStatus: 'failed',
+              outcome: 'failed',
+              message: 'This request ID is already bound to a different conversation.',
+              stage: 'request_idempotency_conflict',
+            });
+            return;
           }
-          if (checkpoint.state.mode !== edenRequest.mode) {
-            throw new RequestValidationError(
-              'Resume requests must match the saved investigation mode.',
-            );
+          if (lifecycleClaim.status === 'completed' ||
+              lifecycleClaim.status === 'partial' ||
+              lifecycleClaim.status === 'fallback') {
+            const replayText = lifecycleClaim.answerText?.trim();
+            if (!replayText) {
+              sendTerminalEvent({
+                type: 'error',
+                answerStatus: 'failed',
+                outcome: 'failed',
+                message: 'The previous Eden AI request has no replayable answer.',
+                stage: 'request_idempotency',
+              });
+              return;
+            }
+            if (lifecycleClaim.conversationId) {
+              writeEvent(response, {
+                type: 'conversation',
+                id: lifecycleClaim.conversationId,
+              });
+            }
+            writeEvent(response, {
+              type: edenRequest.mode === 'ask' ? 'token' : 'final_answer',
+              text: replayText,
+            });
+            sendTerminalEvent({
+              type: 'completed',
+              answerStatus: lifecycleClaim.status === 'fallback'
+                ? 'fallback'
+                : lifecycleClaim.status === 'partial'
+                  ? 'partial'
+                  : lifecycleClaim.answerStatus ?? 'complete',
+              persistenceStatus: 'saved',
+            });
+            return;
           }
-          edenRequest.question = checkpoint.state.originalQuestion;
-          workflowPlan = createWorkflowPlan(edenRequest);
-          workflowBudget = new ExecutionBudget(workflowPlan);
+          const alreadyProcessing = lifecycleClaim.status === 'in_progress';
+          sendTerminalEvent({
+            type: 'error',
+            answerStatus: 'failed',
+            outcome: alreadyProcessing ? 'failed' : 'incomplete',
+            message: alreadyProcessing
+              ? 'Eden AI is already processing this request.'
+              : 'Eden AI cannot safely retry this interrupted request.',
+            stage: 'request_idempotency',
+          });
+          return;
         }
-        investigationRevision = checkpoint?.revision ?? 0;
-        investigation = prepareInvestigationForContinuation(
-          checkpoint?.state ?? createInvestigation({
-          id: researchSessionId,
-          originalQuestion: edenRequest.question,
-          mode: edenRequest.mode,
-          now: new Date().toISOString(),
-          }),
-          new Date().toISOString(),
-          Boolean(edenRequest.resumeInvestigationId),
-        );
-        investigationStageId = requestId;
-        investigation = beginInvestigationStage(investigation, {
-          id: investigationStageId,
-          purpose: `${edenRequest.mode} request: ${edenRequest.question}`,
-        });
-        investigationRevision = await persistInvestigation(
-          dependencies.persistence,
+      }
+      conversationId = await dependencies.persistence.resolveConversation(
+        userId,
+        edenRequest,
+      );
+      if (conversationId &&
+          requestLifecycleClaimed &&
+          dependencies.persistence.bindRequestLifecycleConversation) {
+        await dependencies.persistence.bindRequestLifecycleConversation(
           userId,
-          researchSessionId,
-          investigation,
-          investigationRevision,
+          requestId,
+          conversationId,
         );
       }
+      if (!lowRiskDirectAsk) {
+        researchSessionId = shouldInitializeInvestigation
+          ? await dependencies.persistence.startResearch(
+            userId,
+            edenRequest,
+            conversationId,
+          )
+          : null;
+        researchPersistenceStatus = researchSessionId ? 'saved' : 'not_required';
+        if (researchSessionId) {
+          const checkpoint = await dependencies.persistence.loadInvestigation(
+            userId,
+            researchSessionId,
+          );
+          if (edenRequest.resumeInvestigationId) {
+            if (!checkpoint ||
+                checkpoint.state.id !== edenRequest.resumeInvestigationId) {
+              throw new AccessDeniedError();
+            }
+            if (checkpoint.state.mode !== edenRequest.mode) {
+              throw new RequestValidationError(
+                'Resume requests must match the saved investigation mode.',
+              );
+            }
+            edenRequest.question = checkpoint.state.originalQuestion;
+            workflowPlan = createWorkflowPlan(edenRequest);
+            workflowBudget = new ExecutionBudget(
+              config.providerCallLimits[edenRequest.mode],
+            );
+          }
+          investigationRevision = checkpoint?.revision ?? 0;
+          investigation = prepareInvestigationForContinuation(
+            checkpoint?.state ?? createInvestigation({
+            id: researchSessionId,
+            originalQuestion: edenRequest.question,
+            mode: edenRequest.mode,
+            now: new Date().toISOString(),
+            }),
+            new Date().toISOString(),
+            Boolean(edenRequest.resumeInvestigationId),
+          );
+          investigationStageId = requestId;
+          investigation = beginInvestigationStage(investigation, {
+            id: investigationStageId,
+            purpose: `${edenRequest.mode} request: ${edenRequest.question}`,
+          });
+          investigationRevision = await persistInvestigation(
+            dependencies.persistence,
+            userId,
+            researchSessionId,
+            investigation,
+            investigationRevision,
+          );
+        }
+      }
       if (conversationId && edenRequest.replaceSequenceNumber === undefined) {
-        await dependencies.persistence.saveMessage(
-          userId,
-          conversationId,
-          'user',
-          edenRequest.question,
-          { mode: edenRequest.mode },
-        );
+        try {
+          await dependencies.persistence.saveMessage(
+            userId,
+            conversationId,
+            'user',
+            edenRequest.question,
+            { mode: edenRequest.mode, requestId },
+          );
+        } catch (error) {
+          if (!edenRequest.conversationId &&
+              dependencies.persistence.deleteConversationIfEmpty) {
+            try {
+              await dependencies.persistence.deleteConversationIfEmpty(
+                userId,
+                conversationId,
+              );
+            } catch (cleanupError) {
+              console.error(JSON.stringify({
+                type: 'conversation_cleanup_failed',
+                requestId,
+                errorName: cleanupError instanceof Error
+                  ? cleanupError.name
+                  : 'UnknownError',
+              }));
+            }
+          }
+          throw error;
+        }
       }
       persistenceSetupMs = Date.now() - persistenceStartedAt;
       recordRequestStage(
@@ -465,7 +771,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               : 'new',
         },
       );
-      recordRequestStage('backend_persistence_setup_completed', persistenceSetupMs);
+      recordRequestStage(
+        'backend_persistence_setup_completed',
+        persistenceSetupMs,
+      );
 
       const planningEventWrites: Promise<void>[] = [];
       let taskUnderstanding: Awaited<ReturnType<typeof planTaskUnderstanding>>['understanding'] | undefined;
@@ -488,7 +797,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           { mode: workflowPlan.mode, complexity: workflowPlan.complexity },
           requestId,
         ));
-        workflowBudget.claimProviderCall('task_understanding');
         const planning = await measureRequestStage(
           'task_understanding_planning',
           () => planTaskUnderstanding(
@@ -496,9 +804,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             workflowPlan,
             providerForStage('task_understanding', requestUsage),
             {
-              apiKey: config.openAiApiKey,
-              model: config.openAiModel,
-              baseUrl: config.openAiBaseUrl,
+              apiKey: config.openRouterApiKey,
+              model: requestModel,
               timeoutMs: 15000,
             },
             abort.signal,
@@ -630,6 +937,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
         sendTerminalEvent({
           type: 'error',
+          answerStatus: 'failed',
           outcome: workflowTimedOut ? 'incomplete' : 'cancelled',
           message: workflowTimedOut
             ? 'Eden AI stopped before completing the answer.'
@@ -655,7 +963,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       const isWritingTask = taskCategory === 'writing' ||
         taskCategory === 'editing';
       const shouldPlanProgressively = !isWritingTask && (
-        edenRequest.mode === 'research' ||
+        (edenRequest.mode === 'research' &&
+          sourceLookup.status !== 'not_configured' &&
+          sourceLookup.status !== 'failed' &&
+          sourceLookup.status !== 'no_results') ||
         (edenRequest.mode === 'study' && edenRequest.depth === 'deep') ||
         (edenRequest.mode === 'ask' &&
           shouldRetrieveSources(
@@ -717,9 +1028,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               sourceLookup.sources,
               providerForStage('investigation_action_planning', requestUsage),
               {
-                apiKey: config.openAiApiKey,
-                model: config.openAiModel,
-                baseUrl: config.openAiBaseUrl,
+                apiKey: config.openRouterApiKey,
+                model: requestModel,
+                timeoutMs: edenRequest!.mode === 'research'
+                  ? RESEARCH_ACTION_PLANNING_TIMEOUT_MS
+                  : undefined,
               },
               abort.signal,
               investigation,
@@ -935,6 +1248,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
         sendTerminalEvent({
           type: 'error',
+          answerStatus: 'failed',
           outcome: workflowTimedOut ? 'incomplete' : 'cancelled',
           message: workflowTimedOut
             ? 'Eden AI stopped before completing the answer.'
@@ -1049,7 +1363,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         emitResearch(response, dependencies.persistence, userId, researchSessionId, 'context_processed', { count: edenRequest.context?.length ?? 0 }, requestId),
         emitResearch(response, dependencies.persistence, userId, researchSessionId, 'generation_started', {}, requestId),
       ];
-      workflowBudget.claimProviderCall('answer_generation');
       if (investigation && investigationStageId) {
         investigation = markEvidenceSelected(
           investigation,
@@ -1071,11 +1384,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         mode: edenRequest.mode,
         providerStage: 'answer_generation',
       });
-      const lowRiskDirectAsk = isLowRiskSimpleAsk(edenRequest, workflowPlan) ||
-        isLowRiskSimpleFollowUpAsk(edenRequest, workflowPlan);
       const streamSimpleAskLive = lowRiskDirectAsk;
       const streamProvisionalAnswer = !streamSimpleAskLive;
-      const tokens = await measureRequestStage(
+      const providerStreamPromise = measureRequestStage(
         'provider_request_setup',
         () => providerForStage('answer_generation', requestUsage)(
           buildProviderMessages(
@@ -1084,19 +1395,21 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             investigationMemory,
           ),
           {
-            apiKey: config.openAiApiKey,
-            model: config.openAiModel,
-            baseUrl: config.openAiBaseUrl,
+            apiKey: config.openRouterApiKey,
+            model: requestModel,
+            timeoutMs: edenRequest!.mode === 'research'
+              ? RESEARCH_ANSWER_TIMEOUT_MS
+              : undefined,
           },
           abort.signal,
         ),
         { mode: edenRequest.mode, providerStage: 'answer_generation' },
       );
+      const tokens = await providerStreamPromise;
       const providerStreamReadyAt = Date.now();
       providerSetupMs = providerStreamReadyAt - generationStartedAt;
 
       let generatedAnswer = '';
-      let provisionalAnswerStarted = false;
       let liveAnswerStreamed = false;
       let providerStreamInterrupted = false;
       try {
@@ -1104,17 +1417,13 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           if (event.type === 'token') {
             generatedAnswer += event.text;
             if (streamSimpleAskLive) {
-              if (!writeEvent(response, { type: 'token', text: event.text })) {
+              if (!writeAnswerText('token', event.text)) {
                 await waitForResponseDrain(response, abort.signal);
               }
               if (event.text.length > 0) liveAnswerStreamed = true;
             } else if (streamProvisionalAnswer) {
-              if (!writeEvent(response, { type: 'draft_token', text: event.text })) {
+              if (!writeAnswerText('draft_token', event.text)) {
                 await waitForResponseDrain(response, abort.signal);
-              }
-              if (!provisionalAnswerStarted && event.text.length > 0) {
-                provisionalAnswerStarted = true;
-                recordRequestStage('backend_first_provisional_token_emitted');
               }
             }
           }
@@ -1123,12 +1432,25 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         if (
           abort.signal.aborted ||
           response.destroyed ||
-          response.writableEnded ||
-          generatedAnswer.trim().length === 0
+          response.writableEnded
         ) {
           throw error;
         }
-        providerStreamInterrupted = true;
+        if (generatedAnswer.trim().length === 0 &&
+            edenRequest.mode === 'research') {
+          providerStreamInterrupted = true;
+          answerStatus = 'fallback';
+          generatedAnswer = buildDeterministicResearchFallback(
+            edenRequest,
+            sourceLookup,
+            investigation,
+          );
+        } else if (generatedAnswer.trim().length > 0) {
+          providerStreamInterrupted = true;
+          answerStatus = 'partial';
+        } else {
+          throw error;
+        }
         console.warn(JSON.stringify({
           type: 'provider_generation_partial',
           requestId,
@@ -1140,7 +1462,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       const originalAnswer = generatedAnswer;
       let currentAcceptedAnswer = originalAnswer;
       if (originalAnswer.trim().length === 0) {
-        throw new ProviderEmptyResponseError(config.openAiBaseUrl, config.openAiModel, config.openAiApiKey.trim().length > 0);
+        throw new ProviderEmptyResponseError(requestModel, config.openRouterApiKey.trim().length > 0);
       }
       let evidence = buildEvidenceLedger(edenRequest!, sourceLookup.sources);
       const answerReviewPlan = taskUnderstanding
@@ -1162,20 +1484,41 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         findStudyFormatViolations(edenRequest!, currentAcceptedAnswer);
       failureStage = 'answer_review';
       recordRequestStage('initial_answer_review_started');
-      await emitResearch(
-        response,
-        dependencies.persistence,
-        userId,
-        researchSessionId,
-        'answer_review_started',
-        { evidenceCount: evidence.length },
-        requestId,
-      );
       if (!lowRiskDirectAsk) {
-        workflowBudget.claimProviderCall('answer_review');
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'answer_review_started',
+          { evidenceCount: evidence.length },
+          requestId,
+        );
+      }
+      if (!lowRiskDirectAsk &&
+          !(edenRequest.mode === 'research' && providerStreamInterrupted)) {
       }
       let review: Awaited<ReturnType<typeof runAnswerReview>>;
-      if (lowRiskDirectAsk) {
+      if (edenRequest.mode === 'research' && providerStreamInterrupted) {
+        review = {
+          result: {
+            available: false,
+            status: 'unavailable',
+            claims: [],
+            dimensions: [],
+            deficiencies: ['The provider answer stream was interrupted, so independent review was not possible.'],
+            retryJustified: false,
+            deliverComplete: false,
+          },
+          usage: { inputTokens: null, outputTokens: null },
+        };
+        recordRequestStage('initial_answer_review_completed', 0, {
+          mode: edenRequest.mode,
+          providerStage: 'answer_review',
+          success: false,
+          status: 'skipped_provider_stream_interrupted',
+        });
+      } else if (lowRiskDirectAsk) {
         review = {
           result: {
             available: false,
@@ -1208,11 +1551,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             evidence,
             currentAcceptedAnswer,
             {
-              apiKey: config.openAiApiKey,
-              model: config.openAiReviewModel ?? config.openAiModel,
-              baseUrl: config.openAiBaseUrl,
-              timeoutMs: config.openAiReviewTimeoutMs,
-              maxTokens: 3000,
+              apiKey: config.openRouterApiKey,
+              model: config.openRouterModels.review,
+              timeoutMs: config.openRouterReviewTimeoutMs,
               reasoningEffort: 'none',
             },
             abort.signal,
@@ -1225,15 +1566,17 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         );
       }
       reviewStatus = review.result.status;
-      await emitResearch(
-        response,
-        dependencies.persistence,
-        userId,
-        researchSessionId,
-        review.result.available ? 'answer_review_completed' : 'answer_review_unavailable',
-        { status: review.result.status, claimCount: review.result.claims.length },
-        requestId,
-      );
+      if (!lowRiskDirectAsk) {
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          review.result.available ? 'answer_review_completed' : 'answer_review_unavailable',
+          { status: review.result.status, claimCount: review.result.claims.length },
+          requestId,
+        );
+      }
       const shouldCorrect = review.result.retryJustified ||
         unknownMarkers.length > 0 ||
         askFormatViolations.length > 0 ||
@@ -1241,7 +1584,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         researchFormatViolations.length > 0 ||
         studyFormatViolations.length > 0;
       let candidateNotAccepted = false;
-      if (shouldCorrect) {
+      if (shouldCorrect &&
+          !(edenRequest.mode === 'research' && providerStreamInterrupted)) {
         failureStage = 'answer_correction';
         const correctionReview = withCorrectionIssue(
           review.result,
@@ -1261,7 +1605,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           requestId,
         );
         recordRequestStage('answer_correction_started');
-        workflowBudget.claimProviderCall('answer_correction');
         const corrected = await measureRequestStage(
           'answer_correction_completed',
           () => runAnswerCorrection(
@@ -1273,9 +1616,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               evidence,
             ),
             {
-              apiKey: config.openAiApiKey,
-              model: config.openAiModel,
-              baseUrl: config.openAiBaseUrl,
+              apiKey: config.openRouterApiKey,
+              model: config.openRouterModels.review,
             },
             abort.signal,
             requestId,
@@ -1303,7 +1645,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             { evidenceCount: evidence.length, correctionReview: true },
             requestId,
           );
-          workflowBudget.claimProviderCall('answer_re_review');
           recordRequestStage('answer_re_review_started');
           const candidateReview = await measureRequestStage(
             'answer_re_review_completed',
@@ -1318,9 +1659,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               evidence,
               candidateAnswer,
               {
-                apiKey: config.openAiApiKey,
-                model: config.openAiModel,
-                baseUrl: config.openAiBaseUrl,
+                apiKey: config.openRouterApiKey,
+                model: config.openRouterModels.review,
               },
               abort.signal,
               requestId,
@@ -1406,6 +1746,10 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               claim.status === 'unsupported' ||
               claim.status === 'contradicted'))
         ) {
+          if (researchRevisionIterations >= MAX_RESEARCH_REVISION_ITERATIONS) {
+            researchRevisionLimitReached = true;
+            break;
+          }
           const reviewDeficiencies = [
             ...review.result.deficiencies,
             ...review.result.claims
@@ -1423,9 +1767,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               sourceLookup.sources,
               providerForStage('review_gap_action_planning', requestUsage),
               {
-                apiKey: config.openAiApiKey,
-                model: config.openAiModel,
-                baseUrl: config.openAiBaseUrl,
+                apiKey: config.openRouterApiKey,
+                model: config.openRouterModels.review,
+                timeoutMs: edenRequest!.mode === 'research'
+                  ? RESEARCH_ACTION_PLANNING_TIMEOUT_MS
+                  : undefined,
               },
               abort.signal,
               investigation,
@@ -1540,10 +1886,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             break;
           }
           previousEvidenceCount = sourceLookup.sources.length;
-          if (researchRevisionIterations >= MAX_RESEARCH_REVISION_ITERATIONS) {
-            researchRevisionLimitReached = true;
-            break;
-          }
           researchRevisionIterations += 1;
           await emitResearch(
             response,
@@ -1562,7 +1904,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             [],
             [],
           );
-          workflowBudget.claimProviderCall('review_gap_answer_revision');
           recordRequestStage('review_gap_answer_revision_started');
           const revision = await measureRequestStage(
             'review_gap_answer_revision_completed',
@@ -1575,9 +1916,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
                 evidence,
               ),
               {
-                apiKey: config.openAiApiKey,
-                model: config.openAiModel,
-                baseUrl: config.openAiBaseUrl,
+                apiKey: config.openRouterApiKey,
+                model: config.openRouterModels.review,
               },
               abort.signal,
               requestId,
@@ -1609,9 +1949,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
                 evidence,
                 candidateAnswer,
                 {
-                  apiKey: config.openAiApiKey,
-                  model: config.openAiModel,
-                  baseUrl: config.openAiBaseUrl,
+                  apiKey: config.openRouterApiKey,
+                  model: config.openRouterModels.review,
                 },
                 abort.signal,
                 requestId,
@@ -1691,9 +2030,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
                 evidence,
                 currentAcceptedAnswer,
                 {
-                  apiKey: config.openAiApiKey,
-                  model: config.openAiModel,
-                  baseUrl: config.openAiBaseUrl,
+                  apiKey: config.openRouterApiKey,
+                  model: config.openRouterModels.review,
                 },
                 abort.signal,
                 requestId,
@@ -2103,9 +2441,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         if (currentAcceptedAnswer.length === 0) {
           failureStage = 'provider_generation';
           throw new ProviderEmptyResponseError(
-            config.openAiBaseUrl,
-            config.openAiModel,
-            config.openAiApiKey.trim().length > 0,
+            requestModel,
+            config.openRouterApiKey.trim().length > 0,
           );
         }
       }
@@ -2138,7 +2475,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           selectedFinalAnswer,
           sourceLookup,
           review.result,
+          answerStatus,
         );
+        let assistantMessageId: string | null = null;
         if (edenRequest.replaceSequenceNumber !== undefined) {
           await dependencies.persistence.replaceMessageTurn(
             userId,
@@ -2147,19 +2486,20 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             edenRequest.question,
             storedAnswer,
             edenRequest.mode,
-            config.openAiModel,
+            requestModel,
           );
           answerPersistenceStatus = 'saved';
         } else {
-          const assistantMessageId = await dependencies.persistence.saveMessage(
+          assistantMessageId = await dependencies.persistence.saveMessage(
             userId,
             conversationId,
             'assistant',
             storedAnswer,
             {
-              model: config.openAiModel,
+              model: requestModel,
               sources: sourceLookup.sources.map(({ excerpt: _excerpt, ...source }) => source),
               sourceLookupStatus: sourceLookup.status,
+              answerStatus,
               ...(sourceLookup.checkedAt ? { sourcesCheckedAt: sourceLookup.checkedAt } : {}),
             },
           );
@@ -2183,6 +2523,29 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             }));
           }
         }
+        await updateRequestLifecycle(
+          answerStatus === 'fallback'
+            ? 'fallback'
+            : answerStatus === 'partial'
+              ? 'partial'
+              : 'completed',
+          answerStatus,
+          assistantMessageId,
+          edenRequest.replaceSequenceNumber !== undefined
+            ? storedAnswer
+            : null,
+        );
+      } else if (requestLifecycleClaimed) {
+        await updateRequestLifecycle(
+          answerStatus === 'fallback'
+            ? 'fallback'
+            : answerStatus === 'partial'
+              ? 'partial'
+              : 'completed',
+          answerStatus,
+          null,
+          selectedFinalAnswer,
+        );
       }
       try {
         await Promise.all(researchEventWrites);
@@ -2235,35 +2598,44 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           }));
         }
       }
+      recordRequestStage('backend_answer_persistence_completed', undefined, {
+        mode: edenRequest.mode,
+        status: answerPersistenceStatus,
+      });
       // Usage events are telemetry, not part of answer or Research-state durability.
-      try {
-        await recordUsage(dependencies.persistence, {
+      // They are explicitly caught so a slow or failed telemetry insert cannot
+      // delay the terminal completion event or create an unhandled promise.
+      await withUsageWriteTimeout(
+        recordUsage(dependencies.persistence, {
           userId,
           requestId,
           conversationId,
-          model: config.openAiModel,
-          provider: 'openai-compatible',
-          status: 'completed',
+          model: requestModel,
+          provider: 'openrouter',
+          status: answerStatus === 'complete'
+            ? 'completed'
+            : answerStatus,
           latencyMs: Date.now() - startedAt,
           inputTokens: requestUsage.inputTokens,
           inputTokensComplete: requestUsage.inputTokensComplete,
           outputTokens: requestUsage.outputTokens,
           outputTokensComplete: requestUsage.outputTokensComplete,
-        });
-      } catch (error) {
+          providerCalls: requestUsage.providerCalls,
+        }),
+      ).catch((error) => {
         const details = error instanceof SupabasePersistenceError
           ? persistenceErrorLogFields(error)
           : { errorName: error instanceof Error ? error.name : 'UnknownError' };
         console.error(JSON.stringify({
           type: 'usage_persistence_failure',
           requestId,
+          phase: 'completed_request_telemetry',
           ...details,
         }));
-      }
+      });
       failureStage = 'response_delivery';
-      if (firstTokenMs === null) firstTokenMs = Date.now() - startedAt;
       tokenCount = 1;
-      console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openai-compatible', model: config.openAiModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs }));
+      console.info(JSON.stringify({ requestId, mode: edenRequest.mode, provider: 'openrouter', model: requestModel, providerReturnedContent: true, tokenCount, status: 'completed', latencyMs: Date.now() - startedAt, persistenceSetupMs, sourceLookupMs, preProviderMs, providerSetupMs, firstTokenMs, firstMeaningfulTextMs }));
       if (investigationStatus === 'completed' &&
           investigationToFinalize &&
           researchPersistenceStatus === 'saved' &&
@@ -2287,28 +2659,32 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           requestId,
         );
       }
-      await emitResearch(
-        response,
-        dependencies.persistence,
-        userId,
-        researchSessionId,
-        'generation_completed',
-        {
-          status: researchPersistenceStatus === 'failed'
-            ? 'partially_completed'
-            : investigationStatus ?? 'in_progress',
-          investigationStatus: researchPersistenceStatus === 'failed'
-            ? 'partially_completed'
-            : investigationStatus ?? 'in_progress',
-          answerGenerationIsNotInvestigationCompletion: true,
-        },
-        requestId,
-      );
+      if (!lowRiskDirectAsk) {
+        await emitResearch(
+          response,
+          dependencies.persistence,
+          userId,
+          researchSessionId,
+          'generation_completed',
+          {
+            answerStatus,
+            status: researchPersistenceStatus === 'failed'
+              ? 'partially_completed'
+              : investigationStatus ?? 'in_progress',
+            investigationStatus: researchPersistenceStatus === 'failed'
+              ? 'partially_completed'
+              : investigationStatus ?? 'in_progress',
+            answerGenerationIsNotInvestigationCompletion: true,
+          },
+          requestId,
+        );
+      }
       requestStatus.value = answerPersistenceStatus === 'unknown'
         ? 'completed_with_persistence_warning'
         : 'completed';
       const terminalDelivered = sendTerminalEvent({
         type: 'completed',
+        answerStatus,
         ...(answerPersistenceStatus !== 'saved' &&
                 answerPersistenceStatus !== 'not_required'
             ? {'persistenceStatus': answerPersistenceStatus}
@@ -2330,9 +2706,93 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
     } catch (error) {
       const completeAnswerAvailable = acceptedAnswer !== undefined &&
         finalAnswerDelivered;
+      if (requestLifecycleCompletionFailed && completeAnswerAvailable) {
+        requestLifecycleStatus = 'interrupted';
+        if (userId) {
+          await safeRecordFailure(
+            dependencies.persistence,
+            userId,
+            requestId,
+            conversationId,
+            requestModel,
+            Date.now() - startedAt,
+            error,
+            failureStage,
+            requestUsage,
+            'interrupted',
+          );
+        }
+        if (!response.destroyed && !response.writableEnded) {
+          sendTerminalEvent({
+            type: 'completed',
+            answerStatus,
+            persistenceStatus: 'not_saved',
+            stage: 'request_idempotency',
+          });
+        }
+        requestStatus.value = 'completed_with_persistence_warning';
+        recordRequestStage('request_lifecycle_completion_failed', undefined, {
+          status: requestLifecycleStatus,
+        });
+        return;
+      }
+      if (requestLifecycleClaimed &&
+          requestLifecycleStatus === 'in_progress') {
+        await updateRequestLifecycle(
+          'interrupted',
+          answerStatus,
+          null,
+          acceptedAnswer ?? null,
+        );
+      }
+      if (completeAnswerAvailable &&
+          failureStage === 'response_persistence') {
+        requestLifecycleStatus = 'interrupted';
+        if (userId) {
+          await safeRecordFailure(
+            dependencies.persistence,
+            userId,
+            requestId,
+            conversationId,
+            requestModel,
+            Date.now() - startedAt,
+            error,
+            failureStage,
+            requestUsage,
+            'interrupted',
+          );
+        }
+        if (!response.destroyed && !response.writableEnded) {
+          sendTerminalEvent({
+            type: 'completed',
+            answerStatus,
+            persistenceStatus: 'not_saved',
+            stage: failureStage,
+          });
+        }
+        requestStatus.value = 'completed_with_persistence_warning';
+        recordRequestStage('post_answer_persistence_failed', undefined, {
+          status: 'interrupted',
+        });
+        return;
+      }
       if (completeAnswerAvailable &&
           !response.destroyed &&
           !response.writableEnded) {
+        if (userId) {
+          await safeRecordFailure(
+            dependencies.persistence,
+            userId,
+            requestId,
+            conversationId,
+            requestModel,
+            Date.now() - startedAt,
+            error,
+            failureStage,
+            requestUsage,
+            'interrupted',
+          );
+        }
         requestStatus.value = answerPersistenceStatus === 'unknown'
           ? 'completed_with_persistence_warning'
           : 'completed';
@@ -2351,6 +2811,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               researchSessionId,
               'generation_completed',
               {
+                answerStatus,
                 status: 'partially_completed',
                 investigationStatus: 'partially_completed',
                 answerGenerationIsNotInvestigationCompletion: true,
@@ -2369,6 +2830,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         }
         const terminalDelivered = sendTerminalEvent({
           type: 'completed',
+          answerStatus,
           ...(answerPersistenceStatus !== 'saved' &&
                   answerPersistenceStatus !== 'not_required'
               ? {'persistenceStatus': answerPersistenceStatus}
@@ -2400,9 +2862,38 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           : abort.signal.aborted
             ? 'cancelled'
             : 'disconnected';
+        await updateRequestLifecycle(
+          workflowTimedOut
+            ? 'timed_out'
+            : abort.signal.aborted
+              ? 'cancelled'
+              : 'interrupted',
+          'failed',
+          null,
+          null,
+        );
+        if (userId) {
+          await safeRecordFailure(
+            dependencies.persistence,
+            userId,
+            requestId,
+            conversationId,
+            requestModel,
+            Date.now() - startedAt,
+            error,
+            failureStage,
+            requestUsage,
+            workflowTimedOut
+              ? 'timed_out'
+              : abort.signal.aborted
+                ? 'cancelled'
+                : 'interrupted',
+          );
+        }
         if (!response.destroyed && !response.writableEnded) {
           sendTerminalEvent({
             type: 'error',
+            answerStatus: 'failed',
             outcome: workflowTimedOut ? 'incomplete' : 'cancelled',
             message: workflowTimedOut
               ? 'Eden AI stopped before completing the answer.'
@@ -2433,7 +2924,19 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         );
         return;
       }
-
+      if (error instanceof ModelConfigurationDisabledError) {
+        requestStatus.value = 'failed';
+        failureStage = 'model_configuration';
+        recordRequestStage('request_failed', undefined, {
+          errorCategory: failureStage,
+          outcome: 'failed',
+        });
+        writeJson(response, statusForError(error), {
+          error: publicError(error),
+          errorCode: failureStage,
+        });
+        return;
+      }
       const providerTimedOut = error instanceof Error &&
         (error.name === 'AbortError' || error.name === 'TimeoutError');
       const wrappedProviderTimeout = error instanceof ProviderRequestError &&
@@ -2457,10 +2960,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       const safeMessage = incomplete
         ? 'Eden AI stopped before completing the answer. Any text shown may be incomplete.'
         : 'Eden AI generation failed.';
-      logProviderFailure(error, requestId, config, failureStage);
+      logProviderFailure(error, requestId, config, failureStage, requestModel);
       if (response.headersSent) {
         sendTerminalEvent({
           type: 'error',
+          answerStatus: 'failed',
           outcome: incomplete ? 'incomplete' : 'failed',
           message: safeMessage,
           stage: failureStage,
@@ -2472,6 +2976,32 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         });
       }
       if (userId) {
+        await updateRequestLifecycle(
+          workflowTimedOut
+            ? 'timed_out'
+            : abort.signal.aborted
+              ? 'cancelled'
+              : 'failed',
+          'failed',
+          null,
+          null,
+        );
+        await safeRecordFailure(
+          dependencies.persistence,
+          userId!,
+          requestId,
+          conversationId,
+          requestModel,
+          Date.now() - startedAt,
+          error,
+          failureStage,
+          requestUsage,
+          workflowTimedOut
+            ? 'timed_out'
+            : abort.signal.aborted
+              ? 'cancelled'
+              : 'interrupted',
+        );
         await checkpointInvestigationInterruption(
           dependencies.persistence,
           userId,
@@ -2483,17 +3013,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           workflowTimedOut
             ? 'The gateway workflow deadline elapsed.'
             : `The request failed during ${failureStage}.`,
-        );
-        await safeRecordFailure(
-          dependencies.persistence,
-          userId,
-          requestId,
-          conversationId,
-          config.openAiModel,
-          Date.now() - startedAt,
-          error,
-          failureStage,
-          requestUsage,
         );
       }
     } finally {
@@ -2521,7 +3040,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           failedModelCalls: requestUsage.failedModelCalls,
           timedOutModelCalls: requestUsage.timedOutModelCalls,
           retriedModelCalls: requestUsage.retriedModelCalls,
-          model: config.openAiModel,
+          model: requestModel,
           ...(reviewStatus ? { reviewStatus } : {}),
         },
       );
@@ -2535,19 +3054,31 @@ export function statusForError(error: unknown): number {
   if (error instanceof AuthenticationError) return 401;
   if (error instanceof RequestValidationError) return 400;
   if (error instanceof BodySizeError) return 413;
+  if (error instanceof ModelConfigurationDisabledError) return 503;
   if (error instanceof AccessDeniedError) return 403;
   if (error instanceof RateLimitError) return 429;
+  if (error instanceof ProviderCallBudgetExceededError) return 503;
   return 502;
 }
 
 function publicError(error: unknown): string {
   if (error instanceof AuthenticationError || error instanceof RequestValidationError || error instanceof AccessDeniedError) return error.message;
   if (error instanceof BodySizeError) return 'Request body is too large';
+  if (error instanceof ModelConfigurationDisabledError) return error.message;
   if (error instanceof RateLimitError) return error.message;
+  if (error instanceof ProviderCallBudgetExceededError) {
+    return 'Eden AI reached its provider-call limit before generating an answer.';
+  }
   return 'AI provider unavailable';
 }
 
-function logProviderFailure(error: unknown, requestId: string, config: GatewayConfig, stage: string): void {
+function logProviderFailure(
+  error: unknown,
+  requestId: string,
+  config: GatewayConfig,
+  stage: string,
+  model: string,
+): void {
   const persistenceError = underlyingPersistenceError(error);
   const details = error instanceof ProviderRequestError
     ? {
@@ -2586,10 +3117,10 @@ function logProviderFailure(error: unknown, requestId: string, config: GatewayCo
       : {
           requestId,
           stage,
-          provider: 'openai-compatible',
-          baseUrl: redactPersistenceErrorMessage(config.openAiBaseUrl),
-          model: config.openAiModel,
-          hasApiKey: config.openAiApiKey.trim().length > 0,
+          provider: 'openrouter',
+          baseUrl: OPENROUTER_BASE_URL,
+          model,
+          hasApiKey: config.openRouterApiKey.trim().length > 0,
           errorName: error instanceof Error ? error.name : 'UnknownError',
           errorMessage: redactPersistenceErrorMessage(
             error instanceof Error ? error.message : 'Unknown provider failure',
@@ -3017,7 +3548,7 @@ async function runAnswerReview(
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   evidence: EvidenceRecord[],
   answer: string,
-  providerConfig: { apiKey: string; model: string; baseUrl: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
+  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
   signal: AbortSignal,
   requestId: string,
 ): Promise<{
@@ -3028,7 +3559,6 @@ async function runAnswerReview(
     const boundedProviderConfig = {
       ...providerConfig,
       timeoutMs: providerConfig.timeoutMs ?? 30000,
-      maxTokens: providerConfig.maxTokens ?? 3000,
       reasoningEffort: providerConfig.reasoningEffort ?? 'none',
     };
     const collected = await collectProviderText(
@@ -3055,10 +3585,11 @@ async function runAnswerReview(
         ? signal.reason
         : new Error('Answer review was cancelled');
     }
+    const callBudgetExhausted = error instanceof ProviderCallBudgetExceededError;
     console.warn(JSON.stringify({
       type: 'answer_review_unavailable',
       requestId,
-      reason: 'provider_failure',
+      reason: callBudgetExhausted ? 'call_budget_exhausted' : 'provider_failure',
       errorName: error instanceof Error ? error.name : 'UnknownError',
     }));
     return {
@@ -3071,7 +3602,7 @@ async function runAnswerReview(
 async function runAnswerCorrection(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  providerConfig: { apiKey: string; model: string; baseUrl: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
+  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
   signal: AbortSignal,
   requestId: string,
 ): Promise<{
@@ -3083,7 +3614,6 @@ async function runAnswerCorrection(
     const boundedProviderConfig = {
       ...providerConfig,
       timeoutMs: providerConfig.timeoutMs ?? 30000,
-      maxTokens: providerConfig.maxTokens ?? 5000,
       reasoningEffort: providerConfig.reasoningEffort ?? 'none',
     };
     const collected = await collectProviderText(
@@ -3106,13 +3636,15 @@ async function runAnswerCorrection(
         ? signal.reason
         : new Error('Answer correction was cancelled');
     }
+    const callBudgetExhausted = error instanceof ProviderCallBudgetExceededError;
     console.warn(JSON.stringify({
       type: 'answer_correction_unavailable',
       requestId,
+      reason: callBudgetExhausted ? 'call_budget_exhausted' : 'provider_failure',
       errorName: error instanceof Error ? error.name : 'UnknownError',
     }));
     return {
-      reason: 'provider_failure',
+      reason: callBudgetExhausted ? 'call_budget_exhausted' : 'provider_failure',
       usage: { inputTokens: null, outputTokens: null },
     };
   }
@@ -3121,7 +3653,7 @@ async function runAnswerCorrection(
 async function collectProviderText(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  providerConfig: { apiKey: string; model: string; baseUrl: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
+  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
   signal: AbortSignal,
   maximumCharacters: number,
 ): Promise<{
@@ -3223,6 +3755,9 @@ function usageFailureDiagnostics(error: unknown): {
   errorCode: UsageErrorCode;
   diagnosticCode?: string;
 } {
+  if (error instanceof ProviderCallBudgetExceededError) {
+    return { errorCode: 'provider_call_budget_exhausted' };
+  }
   const persistenceError = underlyingPersistenceError(error);
   if (persistenceError) {
     return {
@@ -3277,9 +3812,15 @@ class RequestUsageAccumulator {
   private outputTotal = 0;
   private inputComplete = true;
   private outputComplete = true;
+  private readonly callsByProvider: ProviderCallUsage[] = [];
 
-  beginCall(): {
-    add(inputTokens: number | null, outputTokens: number | null): void;
+  beginCall(stage: string, model: string): {
+    add(
+      inputTokens: number | null,
+      outputTokens: number | null,
+      totalTokens?: number | null,
+      costUsd?: number | null,
+    ): void;
     finish(completed: boolean, outcome?: 'success' | 'failure' | 'timeout'): void;
   } {
     this.calls += 1;
@@ -3292,26 +3833,46 @@ class RequestUsageAccumulator {
     let outputCallTotal = 0;
     let inputCallComplete = true;
     let outputCallComplete = true;
+    let totalCallTokens: number | null = null;
+    let totalCallComplete = false;
+    let totalSeen = false;
+    let costCallUsd: number | null = null;
+    let costSeen = false;
 
     return {
-      add: (inputTokens, outputTokens) => {
+      add: (inputTokens, outputTokens, totalTokens, costUsd) => {
         if (finished) throw new Error('Provider usage call already finished');
         inputSeen = true;
         outputSeen = true;
-        if (!isPostgresInteger(inputTokens)) {
+        if (isPostgresInteger(inputTokens)) {
+          inputCallComplete = true;
+          inputCallTotal = inputTokens;
+        } else {
           inputCallComplete = false;
-        } else if (inputCallComplete) {
-          const next = inputCallTotal + inputTokens;
-          if (isPostgresInteger(next)) inputCallTotal = next;
-          else inputCallComplete = false;
+          inputCallTotal = 0;
         }
-        if (!isPostgresInteger(outputTokens)) {
+        if (isPostgresInteger(outputTokens)) {
+          outputCallComplete = true;
+          outputCallTotal = outputTokens;
+        } else {
           outputCallComplete = false;
-        } else if (outputCallComplete) {
-          const next = outputCallTotal + outputTokens;
-          if (isPostgresInteger(next)) outputCallTotal = next;
-          else outputCallComplete = false;
+          outputCallTotal = 0;
         }
+        totalSeen = true;
+        if (typeof totalTokens === 'number' &&
+            isPostgresInteger(totalTokens)) {
+          totalCallComplete = true;
+          totalCallTokens = totalTokens;
+        } else {
+          totalCallComplete = false;
+          totalCallTokens = null;
+        }
+        costSeen = true;
+        costCallUsd = typeof costUsd === 'number' &&
+            Number.isFinite(costUsd) &&
+            costUsd >= 0
+          ? costUsd
+          : null;
       },
       finish: (completed, outcome = completed ? 'success' : 'failure') => {
         if (finished) return;
@@ -3320,6 +3881,20 @@ class RequestUsageAccumulator {
         if (outcome === 'success') this.successful += 1;
         else if (outcome === 'timeout') this.timedOut += 1;
         else this.failed += 1;
+        this.callsByProvider.push({
+          provider: 'openrouter',
+          stage,
+          model,
+          status: outcome === 'timeout'
+            ? 'timed_out'
+            : completed
+              ? 'completed'
+              : 'failed',
+          inputTokens: inputSeen && inputCallComplete ? inputCallTotal : null,
+          outputTokens: outputSeen && outputCallComplete ? outputCallTotal : null,
+          totalTokens: totalSeen && totalCallComplete ? totalCallTokens : null,
+          costUsd: costSeen ? costCallUsd : null,
+        });
         if (!completed || !inputSeen || !inputCallComplete) {
           this.inputComplete = false;
         } else if (this.inputComplete) {
@@ -3370,6 +3945,9 @@ class RequestUsageAccumulator {
   }
   get retriedModelCalls(): number {
     return this.retried;
+  }
+  get providerCalls(): ProviderCallUsage[] {
+    return this.callsByProvider.map((call) => ({ ...call }));
   }
 }
 
@@ -3805,6 +4383,26 @@ async function recordUsage(persistence: GatewayPersistence, record: UsageRecord)
   await persistence.recordUsage(record);
 }
 
+async function withUsageWriteTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs = 5000,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error('Usage persistence timed out')),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
 async function safeRecordFailure(
   persistence: GatewayPersistence,
   userId: string,
@@ -3815,6 +4413,7 @@ async function safeRecordFailure(
   error: unknown,
   failureStage: string,
   usage: RequestUsageAccumulator,
+  status: 'failed' | 'cancelled' | 'timed_out' | 'interrupted' = 'failed',
 ): Promise<void> {
   const diagnostics = usageFailureDiagnostics(error);
   try {
@@ -3823,13 +4422,14 @@ async function safeRecordFailure(
       requestId,
       conversationId,
       model,
-      provider: 'openai-compatible',
-      status: 'failed',
+      provider: 'openrouter',
+      status,
       latencyMs,
       inputTokens: usage.inputTokens,
       inputTokensComplete: usage.inputTokensComplete,
       outputTokens: usage.outputTokens,
       outputTokensComplete: usage.outputTokensComplete,
+      providerCalls: usage.providerCalls,
       errorCode: diagnostics.errorCode,
       failureStage,
       ...(diagnostics.diagnosticCode
@@ -3987,15 +4587,91 @@ function waitForResponseDrain(
   });
 }
 
+function buildDeterministicResearchFallback(
+  request: EdenRequest,
+  lookup: Awaited<ReturnType<typeof retrieveSources>>,
+  investigation: InvestigationState | undefined,
+): string {
+  const sections = [
+    '**Limited fallback:** Eden could not complete provider-generated Research processing, so this answer is not fully researched or reviewed.',
+  ];
+  if (request.question.trim()) {
+    sections.push(`**Question:** ${request.question.trim().slice(0, 500)}`);
+  }
+
+  const scripture = (request.context ?? [])
+    .filter((item) =>
+      item.sourceType === 'scripture' &&
+      item.label.trim().length > 0 &&
+      item.content.trim().length > 0,
+    )
+    .slice(0, 3);
+  if (scripture.length > 0) {
+    sections.push([
+      '**Available Scripture context:**',
+      ...scripture.map((item) =>
+        `- ${item.label}: ${item.content.trim().slice(0, 500)}`),
+    ].join('\n'));
+  }
+
+  const localEvidence = (request.context ?? [])
+    .filter((item) =>
+      item.sourceType !== 'scripture' &&
+      item.label.trim().length > 0 &&
+      item.content.trim().length > 0 &&
+      item.label !== 'Context selection',
+    )
+    .slice(0, 3);
+  if (localEvidence.length > 0) {
+    sections.push([
+      '**Available local context:**',
+      ...localEvidence.map((item) =>
+        `- ${item.label}: ${item.content.trim().slice(0, 300)}`),
+    ].join('\n'));
+  }
+
+  if (investigation?.findings.length) {
+    sections.push([
+      '**Recorded investigation findings:**',
+      ...investigation.findings
+        .slice(0, 3)
+        .map((finding) => `- ${finding.statement.slice(0, 300)}`),
+    ].join('\n'));
+  }
+
+  if (scripture.length === 0 &&
+      localEvidence.length === 0 &&
+      !investigation?.findings.length) {
+    sections.push(
+      'No supplied Scripture or local evidence was available to summarize. No research finding is asserted.',
+    );
+  }
+  if (lookup.status === 'available' || lookup.status === 'partial') {
+    sections.push(
+      'External sources may have been retrieved, but provider generation was interrupted and no external findings were synthesized.',
+    );
+  } else {
+    sections.push(
+      'External research was unavailable or not configured, and no external sources or citations are claimed.',
+    );
+  }
+  sections.push(
+    'This is a limited deterministic fallback; it may omit material evidence and should not be treated as a fully reviewed answer.',
+  );
+  return sections.join('\n\n');
+}
+
 function attachSourceBundle(
   answer: string,
   lookup: Awaited<ReturnType<typeof retrieveSources>>,
   review: AnswerReview,
+  answerStatus: 'complete' | 'partial' | 'fallback' | 'failed',
 ): string {
   const bundle = {
     status: lookup.status,
     checkedAt: lookup.checkedAt,
     sources: lookup.sources,
+    answerStatus,
     review: {
       available: review.available,
       status: review.status,
@@ -4030,7 +4706,7 @@ function setCors(response: ServerResponse, origin: string): void {
     'access-control-allow-headers',
     'authorization, content-type, x-eden-request-id',
   );
-  response.setHeader('access-control-allow-methods', 'POST, OPTIONS');
+  response.setHeader('access-control-allow-methods', 'GET, POST, PUT, OPTIONS');
 }
 
 function getClientRequestId(request: IncomingMessage): string | null {
@@ -4040,4 +4716,12 @@ function getClientRequestId(request: IncomingMessage): string | null {
     /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
     ? value.toLowerCase()
     : null;
+}
+
+function hasMalformedClientRequestId(request: IncomingMessage): boolean {
+  const value = request.headers['x-eden-request-id'];
+  return value !== undefined &&
+    (typeof value !== 'string' ||
+      value.length !== 36 ||
+      !/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i.test(value));
 }

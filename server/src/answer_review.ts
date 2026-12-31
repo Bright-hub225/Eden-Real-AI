@@ -318,7 +318,7 @@ export function buildReviewMessages(
       'Verify context and genre claims against supplied text or evidence. Distinguish explicit textual statements, reasonable inferences, theological interpretations, doctrinal conclusions, and application; flag assumptions presented as explicit biblical claims.',
       'For competing positions, assess each view fairly, including its actual supporting arguments and material counterarguments. Do not manufacture consensus, require artificial balance, or claim that evidence settles a live dispute when it does not.',
       'Assess proof-texting, out-of-context reasoning, unsupported claims, apparent contradictions, and unresolved difficulties. Do not invent quotations, references, historical attributions, or source support.',
-      'Treat the Nemotron draft as the answer to preserve. Recommend a correction only for a material defect and make the corrective action narrowly targeted.',
+      'Treat the provided draft as the answer to preserve. Recommend a correction only for a material defect and make the corrective action narrowly targeted.',
     ].join('\n')
     : '';
   const askReviewGuidance = request.mode === 'ask'

@@ -9,6 +9,13 @@ enum EdenAiSourceLookupStatus {
   failed,
 }
 
+enum EdenAiAnswerStatus {
+  complete,
+  partial,
+  fallback,
+  failed,
+}
+
 enum EdenAiAnswerReviewStatus {
   pass,
   passWithLimitations,
@@ -175,6 +182,7 @@ class EdenAiSourceBundle {
     this.checkedAt,
     this.reviewStatus,
     this.reviewedClaims = const [],
+    this.answerStatus = EdenAiAnswerStatus.complete,
   });
 
   final EdenAiSourceLookupStatus status;
@@ -182,6 +190,7 @@ class EdenAiSourceBundle {
   final String? checkedAt;
   final EdenAiAnswerReviewStatus? reviewStatus;
   final List<EdenAiReviewedClaim> reviewedClaims;
+  final EdenAiAnswerStatus answerStatus;
 
   static const _markerPrefix = '\n[[EDEN_AI_SOURCE_BUNDLE_V1:';
   static const _markerSuffix = ']]';
@@ -209,12 +218,20 @@ class EdenAiSourceBundle {
       if (source == null) return null;
       sources.add(source);
     }
+    final answerStatus = switch (value['answerStatus']) {
+      'partial' => EdenAiAnswerStatus.partial,
+      'fallback' => EdenAiAnswerStatus.fallback,
+      'failed' => EdenAiAnswerStatus.failed,
+      'complete' => EdenAiAnswerStatus.complete,
+      _ => EdenAiAnswerStatus.complete,
+    };
     return EdenAiSourceBundle(
       status: status,
       sources: List.unmodifiable(sources),
       checkedAt: _optionalString(value['checkedAt'], 80),
       reviewStatus: review?.status,
       reviewedClaims: review?.claims ?? const [],
+      answerStatus: answerStatus,
     );
   }
 
@@ -247,6 +264,12 @@ class EdenAiSourceBundle {
       'status': _statusValue(status),
       'checkedAt': checkedAt,
       'sources': sources.map((source) => source.toJson()).toList(),
+      'answerStatus': switch (answerStatus) {
+        EdenAiAnswerStatus.complete => 'complete',
+        EdenAiAnswerStatus.partial => 'partial',
+        EdenAiAnswerStatus.fallback => 'fallback',
+        EdenAiAnswerStatus.failed => 'failed',
+      },
       if (reviewStatus != null)
         'review': {
           'available': reviewStatus != EdenAiAnswerReviewStatus.unavailable,

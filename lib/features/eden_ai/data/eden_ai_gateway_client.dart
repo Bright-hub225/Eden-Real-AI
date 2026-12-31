@@ -200,6 +200,12 @@ class EdenAiGatewayClient implements EdenAiGateway {
                 'not_required' => EdenAiPersistenceStatus.notRequired,
                 _ => EdenAiPersistenceStatus.notReported,
               },
+              answerStatus: switch (payload['answerStatus']) {
+                'partial' => EdenAiAnswerStatus.partial,
+                'fallback' => EdenAiAnswerStatus.fallback,
+                'failed' => EdenAiAnswerStatus.failed,
+                _ => EdenAiAnswerStatus.complete,
+              },
             );
           case 'error':
             terminalEventReceived = true;
@@ -219,6 +225,7 @@ class EdenAiGatewayClient implements EdenAiGateway {
                   ? payload['stage'] as String
                   : null,
               outcome: outcome,
+              answerStatus: EdenAiAnswerStatus.failed,
             );
         }
         if (terminalEventReceived) break;
