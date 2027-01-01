@@ -117,6 +117,7 @@ export function createSemanticTaskPlan(
   const hasWordStudy = request.mode === 'ask'
     ? /\b(?:strong(?:'s)?\s*(?:#?\s*[gh]\d+\b|number\b|identifier\b|concordance\b|reference\b|definition\b)|lemma|morphology|lexical|word study|original language)\b/i.test(resolvedLower) ||
       /\b(?:greek|hebrew|aramaic)\s+(?:word|meaning|term|lemma|language|lexicon|morphology)\b/i.test(resolvedLower) ||
+      /\b(?:greek|hebrew|aramaic)\s+(?:expressions?|phrases?)\b.{0,80}\b(?:mean(?:ing)?|define|definition|lexical|grammar|grammatical|morphology|translation|usage|significance|analy[sz]e|interpret)\b|\b(?:mean(?:ing)?|define|definition|lexical|grammar|grammatical|morphology|translation|usage|significance|analy[sz]e|interpret)\b.{0,80}\b(?:greek|hebrew|aramaic)\s+(?:expressions?|phrases?)\b/i.test(resolvedLower) ||
       /\b(?:word|term|lemma)\b.{0,60}\b(?:greek|hebrew|aramaic)\b/i.test(resolvedLower)
     : /\b(?:strong'?s?|greek|hebrew|aramaic|lemma|morphology|lexical|word (?:meaning|study)|original language)\b/i.test(resolvedLower);
   const hasComparison =

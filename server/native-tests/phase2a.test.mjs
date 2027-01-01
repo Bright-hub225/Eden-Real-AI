@@ -441,6 +441,24 @@ test('answer review receives resolved objectives and every deterministic subtask
   assert.match(messages[0].content, /missing subparts/);
 });
 
+test('Greek expression analysis is word study while Greek mentions alone can remain historical', () => {
+  const expressionAnalysis = createSemanticTaskPlan(request(
+    'Explain Acts 13:10, identify the important Greek expressions, explain their meaning, and discuss the historical setting.',
+  ));
+  assert.equal(expressionAnalysis.intent, 'word_study');
+  assert.ok(expressionAnalysis.secondaryIntents.includes('historical'));
+
+  const lexicalAnalysis = createSemanticTaskPlan(request(
+    'Explain the Greek word agape and its grammatical use in John 21.',
+  ));
+  assert.equal(lexicalAnalysis.intent, 'word_study');
+
+  const historicalQuestion = createSemanticTaskPlan(request(
+    'Discuss the historical setting of Acts 13:10 and note that Greek expressions were common in that period.',
+  ));
+  assert.equal(historicalQuestion.intent, 'historical');
+});
+
 test('retrieval relevance provenance reaches answer generation and review', () => {
   const current = request('Explain John 3:16.');
   const source = {
