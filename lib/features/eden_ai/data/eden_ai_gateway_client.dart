@@ -46,7 +46,42 @@ class EdenAiGatewayClient implements EdenAiGateway {
     var receivedAnyEvent = false;
     var terminalEventReceived = false;
     var terminalOutcome = 'incomplete';
+    var answerTextReceived = '';
+    var firstAnswerTextRecorded = false;
+    var firstMeaningfulAnswerTextRecorded = false;
     int? responseStatus;
+    void recordAnswerText(String text, String eventType) {
+      if (text.isEmpty) return;
+      if (answerTextReceived.length < 24) {
+        final remainingCharacters = 24 - answerTextReceived.length;
+        final chunkLength = text.length < remainingCharacters
+            ? text.length
+            : remainingCharacters;
+        answerTextReceived += text.substring(0, chunkLength);
+      }
+      final requestId = request.requestId;
+      if (requestId == null) return;
+      if (!firstAnswerTextRecorded) {
+        firstAnswerTextRecorded = true;
+        EdenAiPerformanceTrace.recordExternal(
+          requestId,
+          'gateway_first_answer_text_event_received',
+          durationMs: requestTimer.elapsedMilliseconds,
+          fields: <String, Object?>{'eventType': eventType},
+        );
+      }
+      if (!firstMeaningfulAnswerTextRecorded &&
+          EdenAiPerformanceTrace.hasMeaningfulAnswerText(answerTextReceived)) {
+        firstMeaningfulAnswerTextRecorded = true;
+        EdenAiPerformanceTrace.recordExternal(
+          requestId,
+          'gateway_first_meaningful_answer_text_received',
+          durationMs: requestTimer.elapsedMilliseconds,
+          fields: <String, Object?>{'eventType': eventType},
+        );
+      }
+    }
+
     try {
       final body = jsonEncode(request.toJson());
       if (request.requestId case final requestId?) {
@@ -74,11 +109,19 @@ class EdenAiGatewayClient implements EdenAiGateway {
         httpRequest.headers.set('x-eden-request-id', requestId);
       }
       httpRequest.write(body);
-      final response = await httpRequest.close().timeout(
-            request.attachments.isEmpty
-                ? const Duration(seconds: 30)
-                : const Duration(minutes: 2),
-          );
+      final responseFuture = httpRequest.close();
+      if (request.requestId case final requestId?) {
+        EdenAiPerformanceTrace.recordExternal(
+          requestId,
+          'gateway_request_submitted',
+          durationMs: requestTimer.elapsedMilliseconds,
+        );
+      }
+      final response = await responseFuture.timeout(
+        request.attachments.isEmpty
+            ? const Duration(seconds: 30)
+            : const Duration(minutes: 2),
+      );
       responseStatus = response.statusCode;
       if (request.requestId case final requestId?) {
         EdenAiPerformanceTrace.recordExternal(
@@ -143,11 +186,17 @@ class EdenAiGatewayClient implements EdenAiGateway {
           case 'started':
             yield const EdenAiStarted();
           case 'token':
-            yield EdenAiTextDelta('${payload['text'] ?? ''}');
+            final text = '${payload['text'] ?? ''}';
+            recordAnswerText(text, 'token');
+            yield EdenAiTextDelta(text);
           case 'draft_token':
-            yield EdenAiProvisionalTextDelta('${payload['text'] ?? ''}');
+            final text = '${payload['text'] ?? ''}';
+            recordAnswerText(text, 'draft_token');
+            yield EdenAiProvisionalTextDelta(text);
           case 'final_answer':
-            yield EdenAiFinalAnswer('${payload['text'] ?? ''}');
+            final text = '${payload['text'] ?? ''}';
+            recordAnswerText(text, 'final_answer');
+            yield EdenAiFinalAnswer(text);
           case 'research_step':
             final step = '${payload['step'] ?? ''}';
             final data = payload['data'];

@@ -17,6 +17,7 @@ import '../../bible/domain/bible_reference_parser.dart';
 import '../../bible/presentation/bible_reference_navigation.dart';
 import '../../settings/application/settings_controller.dart';
 import '../../settings/domain/settings_state.dart';
+import '../data/eden_ai_performance_trace.dart';
 import '../domain/eden_ai_citation_display.dart';
 import '../domain/eden_ai_diagram.dart';
 import '../domain/eden_ai_models.dart';
@@ -1086,7 +1087,7 @@ class _MessageBubbleState extends State<_MessageBubble> {
     final trace = message.performanceTrace;
     if (_reportedFirstRenderedFrame ||
         message.fromUser ||
-        message.text.trim().isEmpty ||
+        !EdenAiPerformanceTrace.hasMeaningfulAnswerText(message.text) ||
         trace == null) {
       return;
     }

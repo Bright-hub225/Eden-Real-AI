@@ -46,6 +46,16 @@ class EdenAiPerformanceTrace {
 
   int get elapsedMs => _elapsed.elapsedMilliseconds;
 
+  static bool hasMeaningfulAnswerText(String text) {
+    final trimmed = text.trim();
+    if (trimmed.length >= 24) return true;
+    final withoutClosingPunctuation = trimmed.replaceFirst(
+      RegExp(r"""["'”’)\]]+$"""),
+      '',
+    );
+    return RegExp(r'[.!?]$').hasMatch(withoutClosingPunctuation);
+  }
+
   void record(
     String event, {
     int? durationMs,

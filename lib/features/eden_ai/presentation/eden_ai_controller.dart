@@ -455,7 +455,7 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
                   ? EdenAiMessageStatus.partial
                   : row['status'] == 'fallback'
                       ? EdenAiMessageStatus.fallback
-              : EdenAiMessageStatus.complete,
+                      : EdenAiMessageStatus.complete,
         },
       ));
     }
@@ -1021,14 +1021,22 @@ class EdenAiChatController extends StateNotifier<EdenAiChatState> {
                 .lastIndexWhere((message) => message.id == assistantMessage.id);
             if (index >= 0) {
               final current = messages[index];
+              final answerText = event is EdenAiFinalAnswer
+                  ? text
+                  : isProvisional || !current.isProvisional
+                      ? current.text + text
+                      : text;
               messages[index] = current.copyWith(
-                text: event is EdenAiFinalAnswer
-                    ? text
-                    : isProvisional || !current.isProvisional
-                        ? current.text + text
-                        : text,
+                text: answerText,
                 isProvisional: isProvisional,
               );
+              if (EdenAiPerformanceTrace.hasMeaningfulAnswerText(answerText)) {
+                trace.record(
+                  'first_meaningful_answer_state_updated',
+                  durationMs: trace.elapsedMs,
+                  once: true,
+                );
+              }
             }
             state = state.copyWith(messages: messages);
           } else if (event is EdenAiCompleted) {

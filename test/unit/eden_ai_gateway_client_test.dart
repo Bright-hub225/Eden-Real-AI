@@ -4,13 +4,15 @@ import 'dart:io';
 
 import 'package:eden_bible/features/eden_ai/data/eden_ai_gateway.dart';
 import 'package:eden_bible/features/eden_ai/data/eden_ai_gateway_client.dart';
+import 'package:eden_bible/features/eden_ai/data/eden_ai_performance_trace.dart';
 import 'package:eden_bible/features/eden_ai/domain/eden_ai_exceptions.dart';
 import 'package:eden_bible/features/eden_ai/domain/eden_ai_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 void main() {
-  test('accepts one completed terminal and preserves persistence status', () async {
+  test('accepts one completed terminal and preserves persistence status',
+      () async {
     final events = await _clientFor(
       '{"type":"token","text":"Answer"}\n'
       '{"type":"completed","persistenceStatus":"unknown"}\n'
@@ -41,6 +43,32 @@ void main() {
 
       expect(events.whereType<EdenAiError>().single.outcome, outcome);
     }
+  });
+
+  test('preserves unavailable review status separately from provisional text',
+      () async {
+    final events = await _clientFor(
+      '{"type":"research_step","step":"answer_review_unavailable",'
+      '"data":{"status":"unavailable"}}\n'
+      '{"type":"draft_token","text":"A preliminary answer without enough detail."}\n'
+      '{"type":"completed"}\n',
+    ).streamRequest(_request).toList();
+
+    expect(events.whereType<EdenAiResearchStep>().single.status, 'unavailable');
+    expect(events.whereType<EdenAiProvisionalTextDelta>().single.text,
+        'A preliminary answer without enough detail.');
+  });
+
+  test('meaningful-answer threshold rejects status-only and whitespace content',
+      () {
+    expect(EdenAiPerformanceTrace.hasMeaningfulAnswerText(''), isFalse);
+    expect(EdenAiPerformanceTrace.hasMeaningfulAnswerText('   '), isFalse);
+    expect(EdenAiPerformanceTrace.hasMeaningfulAnswerText('Answer.'), isTrue);
+    expect(
+      EdenAiPerformanceTrace.hasMeaningfulAnswerText(
+          'A meaningful answer fragment long enough to show.'),
+      isTrue,
+    );
   });
 }
 
@@ -130,7 +158,8 @@ class _StubHttpHeaders implements HttpHeaders {
 
 class _StubHttpResponse extends Stream<List<int>>
     implements HttpClientResponse {
-  _StubHttpResponse(String body) : _chunks = _splitIntoChunks(utf8.encode(body));
+  _StubHttpResponse(String body)
+      : _chunks = _splitIntoChunks(utf8.encode(body));
 
   final List<List<int>> _chunks;
 

@@ -184,6 +184,10 @@ describe('OpenAI-compatible stream parser', () => {
       stages?: TelemetryStage[];
     };
     const stages = log.stages ?? [];
+    const payload = getTelemetryStage(
+      stages,
+      'provider_request_payload_prepared',
+    );
     const headers = getTelemetryStage(stages, 'provider_response_headers_received');
     const firstText = getTelemetryStage(stages, 'provider_first_text_token');
     const lastText = getTelemetryStage(stages, 'provider_last_text_token');
@@ -193,6 +197,9 @@ describe('OpenAI-compatible stream parser', () => {
     for (const stage of [headers, firstText, lastText, completion]) {
       expect(stage.providerStage).toBe('answer_generation');
     }
+    expect(payload.messageContentBytes).toBeGreaterThan(0);
+    expect(payload.requestBodyBytes).toBeGreaterThan(payload.messageContentBytes!);
+    expect(payload.providerStage).toBe('answer_generation');
     expect(headers.durationMs).toBeGreaterThanOrEqual(headerDelayMs - 5);
     expect(firstText.durationMs! - headers.durationMs!).toBeGreaterThanOrEqual(
       chunkDelayMs - 5,
@@ -204,6 +211,74 @@ describe('OpenAI-compatible stream parser', () => {
     expect(completion.success).toBe(true);
     expect(records.join('\n')).not.toContain('private question');
     expect(records.join('\n')).not.toContain('private answer');
+  });
+
+  it('distinguishes provider reasoning events from the first visible text token', async () => {
+    let chunkIndex = 0;
+    vi.stubGlobal('fetch', async () => {
+      const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          await delay(25);
+          if (chunkIndex === 0) {
+            controller.enqueue(new TextEncoder().encode(
+              'data: {"choices":[{"delta":{"reasoning":"internal reasoning"}}]}\n\n',
+            ));
+            chunkIndex += 1;
+            return;
+          }
+          if (chunkIndex === 1) {
+            controller.enqueue(new TextEncoder().encode(
+              'data: {"choices":[{"delta":{"content":"Visible answer."}}]}\n\n',
+            ));
+            chunkIndex += 1;
+            return;
+          }
+          controller.enqueue(new TextEncoder().encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      }, { highWaterMark: 0 });
+      return new Response(body, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    const records: string[] = [];
+    const telemetry = new RequestPerformanceTelemetry(
+      '123e4567-e89b-42d3-a456-426614174000',
+      (record) => records.push(record),
+    );
+    await withRequestPerformanceTelemetry(telemetry, async () => {
+      const stream = await withProviderStage(
+        'answer_generation',
+        () => streamProviderAnswer(
+          [{ role: 'user', content: 'private study question' }],
+          { apiKey: 'test-api-key', model: 'openai/gpt-5-mini' },
+          new AbortController().signal,
+        ),
+      );
+      await collectProviderEvents(stream);
+      telemetry.finish('completed');
+    });
+
+    const stages = (JSON.parse(records[0] ?? '{}') as {
+      stages?: TelemetryStage[];
+    }).stages ?? [];
+    const firstEvent = getTelemetryStage(
+      stages,
+      'provider_first_stream_event_received',
+    );
+    const reasoning = getTelemetryStage(
+      stages,
+      'provider_first_reasoning_event_received',
+    );
+    const firstText = getTelemetryStage(stages, 'provider_first_text_token');
+
+    expect(firstEvent.eventKind).toBe('reasoning');
+    expect(reasoning.providerStage).toBe('answer_generation');
+    expect(firstText.durationMs).toBeGreaterThan(reasoning.durationMs!);
+    expect(records.join('\n')).not.toContain('internal reasoning');
+    expect(records.join('\n')).not.toContain('private study question');
   });
 
   it('records response-header timing when the provider rejects the request', async () => {
@@ -247,6 +322,34 @@ describe('OpenAI-compatible stream parser', () => {
     );
     expect(headers.durationMs).toBeGreaterThanOrEqual(headerDelayMs - 5);
     expect(headers.httpStatus).toBe(503);
+  });
+
+  it('does not send an unsupported default reasoning_effort parameter', async () => {
+    let requestBody: Record<string, unknown> | undefined;
+    vi.stubGlobal('fetch', async (
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"Reviewed."}}]}\n\n' +
+          'data: [DONE]\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    });
+
+    const stream = await streamProviderAnswer(
+      [{ role: 'user', content: 'Review the answer.' }],
+      { apiKey: 'test-api-key', model: 'openai/gpt-5-mini' },
+      new AbortController().signal,
+    );
+    await collectProviderEvents(stream);
+
+    expect(requestBody).toMatchObject({
+      model: 'openai/gpt-5-mini',
+      stream: true,
+    });
+    expect(requestBody).not.toHaveProperty('reasoning_effort');
   });
 
   it('records an unsuccessful stream completion when the request is aborted', async () => {
@@ -624,6 +727,9 @@ type TelemetryStage = {
   durationMs?: number;
   httpStatus?: number;
   providerStage?: string;
+  eventKind?: string;
+  messageContentBytes?: number;
+  requestBodyBytes?: number;
   success?: boolean;
 };
 

@@ -19,12 +19,13 @@ export type ProviderStreamEvent =
       costUsd?: number | null;
     };
 
+type ProviderStreamObservation = 'text' | 'reasoning' | 'non_text';
+
 type ProviderConfig = {
   apiKey: string;
   model: string;
   timeoutMs?: number;
   maxTokens?: number;
-  reasoningEffort?: 'none' | 'medium' | 'high';
 };
 export const PROVIDER_TIMEOUT_MS = 120000;
 
@@ -179,6 +180,39 @@ export async function streamProviderAnswer(
     ...(providerStage ? { providerStage } : {}),
     model,
   });
+  const requestPayload = {
+    model,
+    messages,
+    stream: true,
+    provider: {
+      allow_fallbacks: false,
+      require_parameters: true,
+    },
+    ...(config.maxTokens && /^openai\/gpt-5(?:-|$)/i.test(model)
+      ? { max_completion_tokens: config.maxTokens }
+      : config.maxTokens
+        ? { max_tokens: config.maxTokens }
+        : {}),
+    stream_options: { include_usage: true },
+  };
+  const requestBody = JSON.stringify(requestPayload);
+  recordRequestStage('provider_request_payload_prepared', undefined, {
+    provider: 'openrouter',
+    ...(providerStage ? { providerStage } : {}),
+    model,
+    messageCount: messages.length,
+    messageContentBytes: messages.reduce(
+      (total, message) => total + Buffer.byteLength(message.content, 'utf8'),
+      0,
+    ),
+    systemPromptBytes: messages
+      .filter((message) => message.role === 'system')
+      .reduce(
+        (total, message) => total + Buffer.byteLength(message.content, 'utf8'),
+        0,
+      ),
+    requestBodyBytes: Buffer.byteLength(requestBody, 'utf8'),
+  });
   let response: Response;
   try {
     response = await fetch(requestUrl, {
@@ -189,24 +223,7 @@ export async function streamProviderAnswer(
         'content-type': 'application/json',
         'x-openrouter-title': 'Eden Bible',
       },
-      body: JSON.stringify({
-        model,
-        messages,
-        stream: true,
-        provider: {
-          allow_fallbacks: false,
-          require_parameters: true,
-        },
-        ...(config.maxTokens && /^openai\/gpt-5(?:-|$)/i.test(model)
-          ? { max_completion_tokens: config.maxTokens }
-          : config.maxTokens
-            ? { max_tokens: config.maxTokens }
-            : {}),
-        ...(config.reasoningEffort
-          ? { reasoning_effort: config.reasoningEffort }
-          : {}),
-        stream_options: { include_usage: true },
-      }),
+      body: requestBody,
     });
   } catch (error) {
     throw new ProviderRequestError('AI provider request failed', {
@@ -249,6 +266,8 @@ export async function streamProviderAnswer(
     let sawToken = false;
     let firstTextTokenAt: number | undefined;
     let lastTextTokenAt: number | undefined;
+    let firstStreamEventAt: number | undefined;
+    let firstReasoningEventAt: number | undefined;
     let completed = false;
     const streamStartedAt = performance.now();
     try {
@@ -259,6 +278,32 @@ export async function streamProviderAnswer(
           hasApiKey,
           reason,
         ),
+        (kind) => {
+          const observedAt = performance.now();
+          if (firstStreamEventAt === undefined) {
+            firstStreamEventAt = observedAt;
+            recordRequestStage(
+              'provider_first_stream_event_received',
+              observedAt - providerRequestStartedAt,
+              {
+                provider: 'openrouter',
+                ...(providerStage ? { providerStage } : {}),
+                eventKind: kind,
+              },
+            );
+          }
+          if (kind === 'reasoning' && firstReasoningEventAt === undefined) {
+            firstReasoningEventAt = observedAt;
+            recordRequestStage(
+              'provider_first_reasoning_event_received',
+              observedAt - providerRequestStartedAt,
+              {
+                provider: 'openrouter',
+                ...(providerStage ? { providerStage } : {}),
+              },
+            );
+          }
+        },
       )) {
         if (event.type === 'token' && event.text.length > 0) {
           sawToken = true;
@@ -304,6 +349,7 @@ export async function* parseOpenAiStream(
   body: ReadableStream<Uint8Array>,
   incompleteError: (reason: string) => Error = (reason) =>
     new ProviderIncompleteResponseError('', false, reason),
+  observe?: (kind: ProviderStreamObservation) => void,
 ): AsyncIterable<ProviderStreamEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -334,6 +380,7 @@ export async function* parseOpenAiStream(
         markDone,
         () => sawDone,
         incompleteError,
+        observe,
       );
       buffer = getIncompleteOpenAiEvent(buffer);
       if (sawDone) break;
@@ -341,7 +388,7 @@ export async function* parseOpenAiStream(
     if (bodyEnded) {
       buffer += decoder.decode().replaceAll('\r\n', '\n');
       if (buffer.trim()) {
-        yield* parseOpenAiEvent(buffer, markDone, incompleteError);
+        yield* parseOpenAiEvent(buffer, markDone, incompleteError, observe);
       }
     }
     if (!sawDone) throw incompleteError('missing_done');
@@ -358,6 +405,7 @@ function* parseCompleteOpenAiEvents(
   onDone: () => void,
   isDone: () => boolean,
   incompleteError: (reason: string) => Error,
+  observe?: (kind: ProviderStreamObservation) => void,
 ): Iterable<ProviderStreamEvent> {
   let separatorIndex = buffer.indexOf('\n\n');
   while (separatorIndex >= 0) {
@@ -365,6 +413,7 @@ function* parseCompleteOpenAiEvents(
       buffer.slice(0, separatorIndex),
       onDone,
       incompleteError,
+      observe,
     );
     if (isDone()) return;
     buffer = buffer.slice(separatorIndex + 2);
@@ -381,6 +430,7 @@ function* parseOpenAiEvent(
   event: string,
   onDone: () => void,
   incompleteError: (reason: string) => Error,
+  observe?: (kind: ProviderStreamObservation) => void,
 ): Iterable<ProviderStreamEvent> {
   const data = event
     .split('\n')
@@ -425,6 +475,19 @@ function* parseOpenAiEvent(
     ? choice.message as Record<string, unknown>
     : undefined;
   const text = extractProviderText(delta?.content ?? delta?.text ?? message?.content ?? message?.text);
+  const reasoning = delta?.reasoning ??
+    delta?.reasoning_content ??
+    delta?.reasoning_details ??
+    message?.reasoning ??
+    message?.reasoning_content ??
+    message?.reasoning_details;
+  observe?.(
+    text
+      ? 'text'
+      : hasProviderContent(reasoning)
+        ? 'reasoning'
+        : 'non_text',
+  );
   if (text) yield { type: 'token', text };
 
   const usage = record.usage;
@@ -441,6 +504,11 @@ function* parseOpenAiEvent(
     };
   }
   if (incompleteFinishReason) throw incompleteError(incompleteFinishReason);
+}
+
+function hasProviderContent(value: unknown): boolean {
+  if (typeof value === 'string') return value.length > 0;
+  return Array.isArray(value) ? value.length > 0 : false;
 }
 
 function readTokenCount(value: unknown): number | null {

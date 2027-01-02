@@ -15,6 +15,7 @@ import {
 import {
   parseOpenAiStream,
   ProviderIncompleteResponseError,
+  ProviderRequestError,
   type ProviderStreamEvent,
 } from './provider.js';
 import { EDEN_MODE_CONTRACTS, parseEdenRequest } from './request.js';
@@ -109,6 +110,276 @@ function verifiedScriptureContext(
 
 describe('Eden gateway mode streaming', () => {
   let server: ReturnType<typeof createGatewayServer> | undefined;
+
+  it('streams a deterministic provisional Research answer while task planning is pending, then merges planned evidence before review', async () => {
+    const clientFetch = globalThis.fetch.bind(globalThis);
+    const requestedQueries: string[] = [];
+    let planningResolved = false;
+    let releasePlanning!: (stream: AsyncIterable<ProviderStreamEvent>) => void;
+    const pendingPlanning = new Promise<AsyncIterable<ProviderStreamEvent>>(
+      (resolve) => { releasePlanning = resolve; },
+    );
+    const correctionPrompts: string[] = [];
+    const evidenceAwareGenerationPrompts: string[] = [];
+    const retrievedExcerpt =
+      'The excavation report places the sanctuary in the ancient city context.';
+    const taskPlan = JSON.stringify({
+      taskCategory: 'historical_research',
+      objective: 'Investigate the Ark question using biblical and archaeological evidence',
+      subject: 'Ark of the Covenant',
+      deliverable: 'research_report',
+      audience: 'general',
+      style: 'neutral',
+      requiredEvidence: ['bible_context', 'archaeological_context'],
+      requiresCurrentInformation: false,
+      subQuestions: ['What does the biblical record say?', 'What can archaeology establish?'],
+      searchQueries: ['Ark of the Covenant archaeological evidence'],
+      confidence: 0.9,
+      complexity: 3,
+    });
+    const researchConfig: GatewayConfig = {
+      ...config,
+      tavilyApiKey: 'test-search-key',
+      tavilyBaseUrl: 'https://search.example.test',
+    };
+    vi.stubGlobal('fetch', async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const url = String(input);
+      if (url.endsWith('/search')) {
+        requestedQueries.push(
+          (JSON.parse(String(init?.body)) as { query: string }).query,
+        );
+        return new Response(JSON.stringify({
+          results: [{
+            title: 'Archaeology report',
+            url: 'https://archive.example.org/ark-context',
+            content: retrievedExcerpt,
+          }],
+        }), { status: 200 });
+      }
+      if (url === 'https://archive.example.org/ark-context') {
+        return new Response('', { status: 404 });
+      }
+      return clientFetch(input, init);
+    });
+    server = createGatewayServer(researchConfig, {
+      persistence: {
+        ...createPersistence(),
+        startResearch: async () => 'research-session-1',
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        const prompt = messages[0]?.content ?? '';
+        if (prompt.includes('Classify the request and make a concise execution plan')) {
+          return pendingPlanning;
+        }
+        if (isReviewCall(messages)) {
+          return correctionNeededReviewEvents();
+        }
+        if (isCorrectionCall(messages)) {
+          correctionPrompts.push(messages[1]?.content ?? '');
+          return providerEvents(
+            'correction',
+            'The retrieved archaeology report places the sanctuary in the ancient city context [S1].',
+          );
+        }
+        if (prompt.includes('Identify the single best next material')) {
+          return providerEvents('action-plan', '{"action":null}');
+        }
+        if (prompt.includes(retrievedExcerpt)) {
+          evidenceAwareGenerationPrompts.push(prompt);
+        }
+        return providerEvents('answer', 'A preliminary answer pending evidence review.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'research',
+          question: 'Where is the Ark of the Covenant?',
+        }),
+      },
+    );
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffered = '';
+    const readEvent = async (): Promise<Record<string, unknown> | null> => {
+      while (!buffered.includes('\n')) {
+        const chunk = await reader.read();
+        if (chunk.done) return null;
+        buffered += decoder.decode(chunk.value, { stream: true });
+      }
+      const lineEnd = buffered.indexOf('\n');
+      const line = buffered.slice(0, lineEnd);
+      buffered = buffered.slice(lineEnd + 1);
+      return JSON.parse(line) as Record<string, unknown>;
+    };
+    const events: Array<Record<string, unknown>> = [];
+    let firstDraft: Record<string, unknown> | null = null;
+    while (firstDraft === null) {
+      const event = await readEvent();
+      if (event === null) break;
+      events.push(event);
+      if (event.type === 'draft_token' &&
+          String(event.text).trim().length > 0) {
+        firstDraft = event;
+      }
+    }
+
+    expect(response.status).toBe(200);
+    expect(firstDraft).toMatchObject({
+      type: 'draft_token',
+      text: 'A preliminary answer pending evidence review.',
+    });
+    expect(planningResolved).toBe(false);
+    planningResolved = true;
+    releasePlanning(providerEvents('planning', taskPlan));
+
+    while (true) {
+      const event = await readEvent();
+      if (event === null) break;
+      events.push(event);
+      if (event.type === 'completed' || event.type === 'error') break;
+    }
+
+    const finalAnswer = events
+      .filter((event) => event.type === 'token')
+      .map((event) => String(event.text))
+      .join('');
+    expect(requestedQueries.some((query) =>
+      query.includes('Ark of the Covenant archaeological evidence'),
+    )).toBe(true);
+    expect(evidenceAwareGenerationPrompts).toHaveLength(1);
+    expect(correctionPrompts).toHaveLength(1);
+    expect(correctionPrompts[0]).toContain(retrievedExcerpt);
+    expect(finalAnswer).toContain('The retrieved archaeology report');
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'answer_review_completed',
+    }));
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('uses the deterministic Research fallback when task understanding fails', async () => {
+    server = createGatewayServer(config, {
+      persistence: createPersistence(),
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages) => {
+        if (messages[0]?.content.includes('Classify the request and make a concise execution plan')) {
+          throw new Error('task planning provider failed');
+        }
+        if (isReviewCall(messages)) return successfulReviewEvents();
+        return providerEvents('answer', 'The preliminary Research answer is available.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'research',
+          question: 'Investigate the history of the Ark of the Covenant.',
+        }),
+      },
+    );
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(response.status).toBe(200);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'task_planning_fallback',
+    }));
+    expect(events.some((event) =>
+      event.type === 'draft_token' && String(event.text).includes('preliminary'),
+    )).toBe(true);
+    expect(events.filter((event) => event.type === 'token')
+      .map((event) => event.text).join(''))
+      .toContain('The preliminary Research answer is available.');
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+  });
+
+  it('reports an independent-review HTTP 400 as unavailable, not successful', async () => {
+    const usageRecords: UsageRecord[] = [];
+    server = createGatewayServer(config, {
+      persistence: {
+        ...createPersistence(),
+        recordUsage: async (record) => { usageRecords.push(record); },
+      },
+      authenticate: async () => ({ id: 'user-1', claims: {} }),
+      provider: async (messages, providerConfig) => {
+        if (isReviewCall(messages)) {
+          expect(providerConfig).not.toHaveProperty('reasoningEffort');
+          throw new ProviderRequestError('AI provider returned 400', {
+            baseUrl: 'https://openrouter.ai/api/v1',
+            model: providerConfig.model,
+            hasApiKey: true,
+            status: 400,
+            errorName: 'invalid_request_error',
+            errorMessage: 'Unsupported reasoning_effort value.',
+          });
+        }
+        if (messages[0]?.content.includes('Classify the request and make a concise execution plan')) {
+          throw new Error('Use deterministic task planning.');
+        }
+        return providerEvents('answer', 'A useful but not independently reviewed answer.');
+      },
+    });
+
+    await listen(server);
+    const response = await fetch(
+      `http://127.0.0.1:${getPort(server)}/api/eden-ai/stream`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer test-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'research',
+          question: 'Research the biblical and historical evidence for the Ark.',
+        }),
+      },
+    );
+    const events = (await response.text()).trim().split('\n')
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(response.status).toBe(200);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'answer_review_unavailable',
+      data: expect.objectContaining({ status: 'unavailable' }),
+    }));
+    expect(events).not.toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'answer_review_completed',
+      data: expect.objectContaining({ status: 'pass' }),
+    }));
+    expect(events.at(-1)).toEqual({ type: 'completed' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(usageRecords[0]?.providerCalls).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        stage: 'answer_review',
+        status: 'failure',
+      }),
+    ]));
+  });
 
   it('qualifies low-risk ordinary Ask requests for live review bypass', () => {
     expect(isLowRiskSimpleAsk(parseEdenRequest({

@@ -780,7 +780,67 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
 
       const planningEventWrites: Promise<void>[] = [];
       let taskUnderstanding: Awaited<ReturnType<typeof planTaskUnderstanding>>['understanding'] | undefined;
+      let provisionalGenerationPromise: Promise<string> | undefined;
+      let liveAnswerStreamed = false;
+      let providerStreamInterrupted = false;
       let semanticAssistanceStatus: 'not_requested' | 'planned' | 'fallback' = 'not_requested';
+      const startProvisionalGeneration = (
+        understanding: Awaited<ReturnType<typeof planTaskUnderstanding>>['understanding'],
+      ): Promise<string> => (async (): Promise<string> => {
+        recordRequestStage('answer_generation_started', undefined, {
+          mode: edenRequest!.mode,
+          providerStage: 'answer_generation',
+        });
+        let answer = '';
+        try {
+          const stream = await providerForStage('answer_generation', requestUsage)(
+            buildProviderMessages(
+              edenRequest!,
+              understanding,
+              investigation
+                ? formatInvestigationMemory(investigation)
+                : undefined,
+            ),
+            {
+              apiKey: config.openRouterApiKey,
+              model: requestModel,
+              timeoutMs: edenRequest!.mode === 'research'
+                ? RESEARCH_ANSWER_TIMEOUT_MS
+                : undefined,
+            },
+            abort.signal,
+          );
+          for await (const event of stream) {
+            if (event.type !== 'token') continue;
+            answer += event.text;
+            if (event.text.length > 0) liveAnswerStreamed = true;
+            if (!writeAnswerText(
+              'draft_token',
+              event.text,
+            )) {
+              await waitForResponseDrain(response, abort.signal);
+            }
+          }
+        } catch (error) {
+          if (abort.signal.aborted || response.destroyed || response.writableEnded) {
+            throw error;
+          }
+          providerStreamInterrupted = true;
+          if (answer.trim().length > 0) {
+            answerStatus = 'partial';
+          } else if (edenRequest!.mode === 'research') {
+            answerStatus = 'fallback';
+            answer = buildDeterministicResearchFallback(
+              edenRequest!,
+              { status: 'not_configured', sources: [] },
+              investigation,
+            );
+          } else {
+            throw error;
+          }
+        }
+        return answer;
+      })();
       recordRequestStage('semantic_assistance_decision', undefined, {
         mode: workflowPlan.mode,
         semanticAssistanceStatus: workflowPlan.requiresTaskPlanning
@@ -799,7 +859,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           { mode: workflowPlan.mode, complexity: workflowPlan.complexity },
           requestId,
         ));
-        const planning = await measureRequestStage(
+        const planningPromise = measureRequestStage(
           'task_understanding_planning',
           () => planTaskUnderstanding(
             edenRequest!,
@@ -815,6 +875,13 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           ),
           { mode: workflowPlan.mode, providerStage: 'task_understanding' },
         );
+        if (workflowPlan.mode === 'research') {
+          edenRequest.conversationState =
+            edenRequest.conversationState ??
+            createAuthoritativeConversationState(edenRequest);
+          provisionalGenerationPromise = startProvisionalGeneration(workflowPlan);
+        }
+        const planning = await planningPromise;
         taskUnderstanding = planning.understanding;
         semanticAssistanceStatus = planning.status === 'planned'
           ? 'planned'
@@ -934,64 +1001,15 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         requiresCurrentInformation: taskUnderstanding?.requiresCurrentInformation,
         queries: taskUnderstanding?.searchQueries,
       });
-      let liveAnswerStreamed = false;
-      let providerStreamInterrupted = false;
       let generatedAnswer = '';
       const streamSimpleAskLive = lowRiskDirectAsk;
-      const provisionalGenerationPromise = edenRequest.mode === 'ask'
-        ? Promise.resolve('')
-        : (async (): Promise<string> => {
-        const stream = await providerForStage('answer_generation', requestUsage)(
-          buildProviderMessages(
-            edenRequest!,
-            taskUnderstanding,
-            investigation
-              ? formatInvestigationMemory(investigation)
-              : undefined,
-          ),
-          {
-            apiKey: config.openRouterApiKey,
-            model: requestModel,
-            timeoutMs: edenRequest!.mode === 'research'
-              ? RESEARCH_ANSWER_TIMEOUT_MS
-              : undefined,
-          },
-          abort.signal,
+      if (edenRequest.mode === 'ask') {
+        provisionalGenerationPromise = Promise.resolve('');
+      } else if (!provisionalGenerationPromise) {
+        provisionalGenerationPromise = startProvisionalGeneration(
+          taskUnderstanding ?? workflowPlan,
         );
-        let answer = '';
-        try {
-          for await (const event of stream) {
-            if (event.type === 'token') {
-              answer += event.text;
-              if (event.text.length > 0) liveAnswerStreamed = true;
-              if (!writeAnswerText(
-                lowRiskDirectAsk ? 'token' : 'draft_token',
-                event.text,
-              )) {
-                await waitForResponseDrain(response, abort.signal);
-              }
-            }
-          }
-        } catch (error) {
-          if (abort.signal.aborted || response.destroyed || response.writableEnded) {
-            throw error;
-          }
-          providerStreamInterrupted = true;
-          if (answer.trim().length > 0) {
-            answerStatus = 'partial';
-          } else if (edenRequest!.mode === 'research') {
-            answerStatus = 'fallback';
-            answer = buildDeterministicResearchFallback(
-              edenRequest!,
-              { status: 'not_configured', sources: [] },
-              investigation,
-            );
-          } else {
-            throw error;
-          }
-        }
-        return answer;
-      })();
+      }
       let sourceLookup = await sourceLookupRequest;
       if (abort.signal.aborted) {
         requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
@@ -1064,10 +1082,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       edenRequest.externalSources = sourceLookup.sources;
       edenRequest.sourceLookupStatus = sourceLookup.status;
       edenRequest.sourcesCheckedAt = sourceLookup.checkedAt;
-      recordRequestStage('answer_generation_started', undefined, {
-        mode: edenRequest.mode,
-        providerStage: 'answer_generation',
-      });
       let studyFollowUpActionCount = 0;
 
       while (
@@ -1529,7 +1543,44 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           throw error;
         }
       } else {
-        generatedAnswer = await provisionalGenerationPromise;
+        if (edenRequest.mode === 'research') {
+          await provisionalGenerationPromise!;
+          providerStreamInterrupted = false;
+          const stream = await providerForStage('answer_generation', requestUsage)(
+            buildProviderMessages(
+              edenRequest!,
+              taskUnderstanding ?? workflowPlan,
+              investigation
+                ? formatInvestigationMemory(investigation)
+                : undefined,
+            ),
+            {
+              apiKey: config.openRouterApiKey,
+              model: requestModel,
+              timeoutMs: RESEARCH_ANSWER_TIMEOUT_MS,
+            },
+            abort.signal,
+          );
+          try {
+            for await (const event of stream) {
+              if (event.type === 'token') {
+                generatedAnswer += event.text;
+              }
+            }
+          } catch (error) {
+            if (abort.signal.aborted || response.destroyed || response.writableEnded) {
+              throw error;
+            }
+            providerStreamInterrupted = true;
+            if (generatedAnswer.trim().length > 0) {
+              answerStatus = 'partial';
+            } else {
+              throw error;
+            }
+          }
+        } else {
+          generatedAnswer = await provisionalGenerationPromise!;
+        }
       }
 
       const originalAnswer = generatedAnswer;
@@ -1627,7 +1678,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
               apiKey: config.openRouterApiKey,
               model: config.openRouterModels.review,
               timeoutMs: config.openRouterReviewTimeoutMs,
-              reasoningEffort: 'none',
             },
             abort.signal,
             requestId,
@@ -3621,7 +3671,7 @@ async function runAnswerReview(
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
   evidence: EvidenceRecord[],
   answer: string,
-  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
+  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number },
   signal: AbortSignal,
   requestId: string,
 ): Promise<{
@@ -3632,7 +3682,6 @@ async function runAnswerReview(
     const boundedProviderConfig = {
       ...providerConfig,
       timeoutMs: providerConfig.timeoutMs ?? 30000,
-      reasoningEffort: providerConfig.reasoningEffort ?? 'none',
     };
     const collected = await collectProviderText(
       provider,
@@ -3699,7 +3748,7 @@ async function runAnswerReview(
 async function runAnswerCorrection(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
+  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number },
   signal: AbortSignal,
   requestId: string,
 ): Promise<{
@@ -3711,7 +3760,6 @@ async function runAnswerCorrection(
     const boundedProviderConfig = {
       ...providerConfig,
       timeoutMs: providerConfig.timeoutMs ?? 30000,
-      reasoningEffort: providerConfig.reasoningEffort ?? 'none',
     };
     const collected = await collectProviderText(
       provider,
@@ -3750,7 +3798,7 @@ async function runAnswerCorrection(
 async function collectProviderText(
   provider: NonNullable<GatewayDependencies['provider']>,
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
-  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number; reasoningEffort?: 'none' | 'medium' | 'high' },
+  providerConfig: { apiKey: string; model: string; timeoutMs?: number; maxTokens?: number },
   signal: AbortSignal,
   maximumCharacters: number,
 ): Promise<{
