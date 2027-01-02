@@ -934,6 +934,64 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         requiresCurrentInformation: taskUnderstanding?.requiresCurrentInformation,
         queries: taskUnderstanding?.searchQueries,
       });
+      let liveAnswerStreamed = false;
+      let providerStreamInterrupted = false;
+      let generatedAnswer = '';
+      const streamSimpleAskLive = lowRiskDirectAsk;
+      const provisionalGenerationPromise = edenRequest.mode === 'ask'
+        ? Promise.resolve('')
+        : (async (): Promise<string> => {
+        const stream = await providerForStage('answer_generation', requestUsage)(
+          buildProviderMessages(
+            edenRequest!,
+            taskUnderstanding,
+            investigation
+              ? formatInvestigationMemory(investigation)
+              : undefined,
+          ),
+          {
+            apiKey: config.openRouterApiKey,
+            model: requestModel,
+            timeoutMs: edenRequest!.mode === 'research'
+              ? RESEARCH_ANSWER_TIMEOUT_MS
+              : undefined,
+          },
+          abort.signal,
+        );
+        let answer = '';
+        try {
+          for await (const event of stream) {
+            if (event.type === 'token') {
+              answer += event.text;
+              if (event.text.length > 0) liveAnswerStreamed = true;
+              if (!writeAnswerText(
+                lowRiskDirectAsk ? 'token' : 'draft_token',
+                event.text,
+              )) {
+                await waitForResponseDrain(response, abort.signal);
+              }
+            }
+          }
+        } catch (error) {
+          if (abort.signal.aborted || response.destroyed || response.writableEnded) {
+            throw error;
+          }
+          providerStreamInterrupted = true;
+          if (answer.trim().length > 0) {
+            answerStatus = 'partial';
+          } else if (edenRequest!.mode === 'research') {
+            answerStatus = 'fallback';
+            answer = buildDeterministicResearchFallback(
+              edenRequest!,
+              { status: 'not_configured', sources: [] },
+              investigation,
+            );
+          } else {
+            throw error;
+          }
+        }
+        return answer;
+      })();
       let sourceLookup = await sourceLookupRequest;
       if (abort.signal.aborted) {
         requestStatus.value = workflowTimedOut ? 'timeout' : 'cancelled';
@@ -1010,64 +1068,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         mode: edenRequest.mode,
         providerStage: 'answer_generation',
       });
-      let generatedAnswer = '';
-      let liveAnswerStreamed = false;
-      let providerStreamInterrupted = false;
-      const streamSimpleAskLive = lowRiskDirectAsk;
-      const provisionalGenerationPromise = edenRequest.mode === 'ask'
-        ? Promise.resolve('')
-        : (async (): Promise<string> => {
-        const stream = await providerForStage('answer_generation', requestUsage)(
-          buildProviderMessages(
-            edenRequest!,
-            taskUnderstanding,
-            investigation
-              ? formatInvestigationMemory(investigation)
-              : undefined,
-          ),
-          {
-            apiKey: config.openRouterApiKey,
-            model: requestModel,
-            timeoutMs: edenRequest!.mode === 'research'
-              ? RESEARCH_ANSWER_TIMEOUT_MS
-              : undefined,
-          },
-          abort.signal,
-        );
-        let answer = '';
-        try {
-          for await (const event of stream) {
-            if (event.type === 'token') {
-              answer += event.text;
-              if (event.text.length > 0) liveAnswerStreamed = true;
-              if (!writeAnswerText(
-                lowRiskDirectAsk ? 'token' : 'draft_token',
-                event.text,
-              )) {
-                await waitForResponseDrain(response, abort.signal);
-              }
-            }
-          }
-        } catch (error) {
-          if (abort.signal.aborted || response.destroyed || response.writableEnded) {
-            throw error;
-          }
-          providerStreamInterrupted = true;
-          if (answer.trim().length > 0) {
-            answerStatus = 'partial';
-          } else if (edenRequest!.mode === 'research') {
-            answerStatus = 'fallback';
-            answer = buildDeterministicResearchFallback(
-              edenRequest!,
-              sourceLookup,
-              investigation,
-            );
-          } else {
-            throw error;
-          }
-        }
-        return answer;
-      })();
       let studyFollowUpActionCount = 0;
 
       while (
@@ -3641,9 +3641,33 @@ async function runAnswerReview(
       signal,
       12000,
     );
-    const result = collected.overflow
+    let retryCollected = collected;
+    let result = collected.overflow
       ? unavailableAnswerReview()
       : parseAnswerReview(collected.text, evidence, answer) ?? unavailableAnswerReview();
+    if (!result.available) {
+      try {
+        retryCollected = await collectProviderText(
+          provider,
+          [
+            ...messages,
+            {
+              role: 'system',
+              content: 'Retry once. Return only valid JSON matching the exact review schema. Use only exact supplied evidence excerpts, and do not add markdown or prose.',
+            },
+          ],
+          boundedProviderConfig,
+          signal,
+          12000,
+        );
+        result = retryCollected.overflow
+          ? unavailableAnswerReview()
+          : parseAnswerReview(retryCollected.text, evidence, answer) ??
+            unavailableAnswerReview();
+      } catch {
+        result = unavailableAnswerReview();
+      }
+    }
     if (!result.available) {
       console.warn(JSON.stringify({
         type: 'answer_review_unavailable',
@@ -4355,13 +4379,14 @@ function appendReviewDisclosure(
   candidateNotAccepted: boolean,
   unmatchedMarkersRemoved: boolean,
 ): string {
+  answer = removeLegacyReviewDisclosure(answer);
   const notes: string[] = [];
   const evidenceSensitive = plan.mode === 'research' ||
     plan.requiresLexicalEvidence ||
     plan.complexity >= 3 ||
     plan.requiredEvidence.some((item) => item !== 'none');
   if (!review.available && evidenceSensitive) {
-    notes.push('Independent source and answer-quality review was unavailable; material claims should be treated as unverified.');
+    // The compact review status is stored in the source bundle and shown in evidence details.
   } else if (review.status === 'failed' || review.status === 'needs_improvement') {
     notes.push('Some requested details or material claims could not be fully supported by the available evidence.');
   } else if (review.status === 'pass_with_limitations' && evidenceSensitive) {
@@ -4376,6 +4401,19 @@ function appendReviewDisclosure(
   if (notes.length === 0) return answer;
   const disclosure = `Note: ${[...new Set(notes)].join(' ')}`;
   return `${answer.trim()}\n\n${disclosure}`;
+}
+
+function removeLegacyReviewDisclosure(answer: string): string {
+  return answer
+    .replace(
+      /\n*\s*(?:Note:\s*)?Independent source and answer(?: quality|-quality) review was unavailable;?\s*material claims should be treated as unverified\.?/gi,
+      '',
+    )
+    .replace(
+      /\n*\s*Independent source and answer-quality review was unavailable\.?/gi,
+      '',
+    )
+    .trim();
 }
 
 async function persistReviewedCitations(

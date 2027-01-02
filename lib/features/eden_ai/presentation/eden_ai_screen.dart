@@ -20,6 +20,7 @@ import '../../settings/domain/settings_state.dart';
 import '../domain/eden_ai_citation_display.dart';
 import '../domain/eden_ai_diagram.dart';
 import '../domain/eden_ai_models.dart';
+import '../domain/eden_ai_sources.dart';
 import 'eden_ai_account_menu.dart';
 import 'eden_ai_markdown.dart';
 import 'eden_ai_controller.dart';
@@ -1282,6 +1283,61 @@ class _MessageBubbleState extends State<_MessageBubble> {
                       ],
                     ),
                   if (!message.fromUser &&
+                      message.sourceBundle?.reviewStatus != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(16),
+                        onTap: () => showDialog<void>(
+                          context: context,
+                          builder: (dialogContext) => AlertDialog(
+                            title: const Text('Answer verification'),
+                            content: Text(
+                              _reviewStatusExplanation(
+                                message.sourceBundle!.reviewStatus!,
+                              ),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () =>
+                                    Navigator.of(dialogContext).pop(),
+                                child: const Text('Close'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colorScheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _reviewStatusIcon(
+                                  message.sourceBundle!.reviewStatus!,
+                                ),
+                                size: 16,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                _reviewStatusLabel(
+                                  message.sourceBundle!.reviewStatus!,
+                                ),
+                                style: Theme.of(context).textTheme.labelSmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (!message.fromUser &&
                       message.sourceBundle?.sources.isNotEmpty == true)
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1682,6 +1738,39 @@ class _IncognitoNotice extends StatelessWidget {
       child: Text(
           'Incognito: conversation and research records will not be persisted.'));
 }
+
+String _reviewStatusLabel(EdenAiAnswerReviewStatus status) => switch (status) {
+      EdenAiAnswerReviewStatus.pass => 'Independent review passed',
+      EdenAiAnswerReviewStatus.passWithLimitations =>
+        'Reviewed with limitations',
+      EdenAiAnswerReviewStatus.needsImprovement =>
+        'Review found needed corrections',
+      EdenAiAnswerReviewStatus.failed => 'Review not satisfied',
+      EdenAiAnswerReviewStatus.unavailable => 'Independent review unavailable',
+    };
+
+IconData _reviewStatusIcon(EdenAiAnswerReviewStatus status) => switch (status) {
+      EdenAiAnswerReviewStatus.pass => Icons.verified_rounded,
+      EdenAiAnswerReviewStatus.passWithLimitations ||
+      EdenAiAnswerReviewStatus.needsImprovement ||
+      EdenAiAnswerReviewStatus.failed =>
+        Icons.warning_amber_rounded,
+      EdenAiAnswerReviewStatus.unavailable => Icons.info_outline_rounded,
+    };
+
+String _reviewStatusExplanation(EdenAiAnswerReviewStatus status) =>
+    switch (status) {
+      EdenAiAnswerReviewStatus.pass =>
+        'The independent review process found the answer consistent with the supplied evidence.',
+      EdenAiAnswerReviewStatus.passWithLimitations =>
+        'The independent review process found limitations or claims that could not be fully verified.',
+      EdenAiAnswerReviewStatus.needsImprovement =>
+        'The independent review process identified deficiencies and a correction or revision was attempted.',
+      EdenAiAnswerReviewStatus.failed =>
+        'The independent review process did not accept the answer as fully supported.',
+      EdenAiAnswerReviewStatus.unavailable =>
+        'Independent review could not be completed. The answer remains subject to the supplied evidence and should be checked carefully.',
+    };
 
 String _composerHint(EdenAiMode mode) => switch (mode) {
       EdenAiMode.ask => 'Ask anything...',

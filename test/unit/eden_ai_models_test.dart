@@ -299,7 +299,8 @@ void main() {
     expect(json['preliminaryInterpretation'], isA<Map<String, dynamic>>());
   });
 
-  test('Phase 1C preserves general linguistic intent without Bible forcing', () {
+  test('Phase 1C preserves general linguistic intent without Bible forcing',
+      () {
     const planner = EdenAiModeWorkflowPlanner();
     const request = EdenAiRequest(
       mode: EdenAiMode.ask,
@@ -312,7 +313,8 @@ void main() {
     expect(interpretation.knowledgeDomains, isNot(contains('biblical')));
   });
 
-  test('Phase 1C represents multi-part historical and linguistic Study requests',
+  test(
+      'Phase 1C represents multi-part historical and linguistic Study requests',
       () {
     const planner = EdenAiModeWorkflowPlanner();
     const request = EdenAiRequest(
@@ -341,8 +343,7 @@ void main() {
     );
 
     expect(state.activeSubject, 'parousia');
-    expect(state.resolution?.status,
-        EdenReferenceResolutionStatus.resolved);
+    expect(state.resolution?.status, EdenReferenceResolutionStatus.resolved);
     expect(state.resolution?.selectedEntity, 'parousia');
   });
 
@@ -363,8 +364,7 @@ void main() {
       previous: previous,
     );
 
-    expect(state.resolution?.status,
-        EdenReferenceResolutionStatus.resolved);
+    expect(state.resolution?.status, EdenReferenceResolutionStatus.resolved);
     expect(state.resolution?.selectedEntity, 'Acts 13:16');
   });
 
@@ -380,8 +380,7 @@ void main() {
       ],
     );
 
-    expect(state.resolution?.status,
-        EdenReferenceResolutionStatus.ambiguous);
+    expect(state.resolution?.status, EdenReferenceResolutionStatus.ambiguous);
     expect(state.resolution?.clarificationRequired, isTrue);
   });
 
@@ -392,8 +391,8 @@ void main() {
         EdenAiMessage(text: 'Compare Moses and Elijah.', fromUser: true),
       ],
     );
-    expect(corrected.resolution?.status,
-        EdenReferenceResolutionStatus.corrected);
+    expect(
+        corrected.resolution?.status, EdenReferenceResolutionStatus.corrected);
     expect(corrected.resolution?.selectedEntity, 'Elijah');
 
     final japan = deriveEdenConversationState(
@@ -413,8 +412,8 @@ void main() {
       ],
       previous: japan,
     );
-    expect(population.resolution?.status,
-        EdenReferenceResolutionStatus.resolved);
+    expect(
+        population.resolution?.status, EdenReferenceResolutionStatus.resolved);
     expect(population.resolution?.selectedEntity, 'Japan');
   });
 
@@ -475,7 +474,8 @@ void main() {
     expect(newPassage.activePassages, ['Romans 8:1']);
   });
 
-  test('standalone general question does not retain earlier Bible evidence', () {
+  test('standalone general question does not retain earlier Bible evidence',
+      () {
     const previous = EdenConversationState(
       activeSubject: 'Genesis 6:1',
       activeEntities: ['Genesis 6:1'],
@@ -536,8 +536,7 @@ void main() {
       history: const [],
     );
 
-    expect(state.resolution?.status,
-        EdenReferenceResolutionStatus.unresolved);
+    expect(state.resolution?.status, EdenReferenceResolutionStatus.unresolved);
     expect(state.resolution?.clarificationRequired, isTrue);
 
     final json = state.toJson();
@@ -615,15 +614,17 @@ void main() {
       items: [snippet, direct],
     );
 
-    final directResult = result.keptItems
-        .singleWhere((item) => item.label == 'John 3:16');
-    final snippetResult = result.keptItems
-        .singleWhere((item) => item.label == 'John overview');
+    final directResult =
+        result.keptItems.singleWhere((item) => item.label == 'John 3:16');
+    final snippetResult =
+        result.keptItems.singleWhere((item) => item.label == 'John overview');
     expect(directResult.evidence?.evaluation?.totalScore,
         greaterThan(snippetResult.evidence?.evaluation?.totalScore ?? 0));
   });
 
-  test('Phase 1F deduplicates exact external URLs without merging distinct sources', () {
+  test(
+      'Phase 1F deduplicates exact external URLs without merging distinct sources',
+      () {
     const normalizer = EdenAiEvidenceNormalizer();
     const evaluator = EdenAiEvidenceEvaluator();
     EdenAiContextItem external(String title) => normalizer.normalize(
@@ -724,7 +725,9 @@ void main() {
     expect(result.duplicatePairs, isEmpty);
   });
 
-  test('Phase 1F identifies different historical reconstructions without adjudication', () {
+  test(
+      'Phase 1F identifies different historical reconstructions without adjudication',
+      () {
     const normalizer = EdenAiEvidenceNormalizer();
     const evaluator = EdenAiEvidenceEvaluator();
     final earlier = normalizer.normalize(const EdenAiContextItem(
@@ -753,13 +756,13 @@ void main() {
     expect(
       result.conflicts.any((conflict) =>
           conflict.status ==
-          EdenAiEvidenceConflictStatus
-              .differentHistoricalReconstructions),
+          EdenAiEvidenceConflictStatus.differentHistoricalReconstructions),
       isTrue,
     );
   });
 
-  test('Phase 1E normalizes supported evidence without changing source text', () {
+  test('Phase 1E normalizes supported evidence without changing source text',
+      () {
     const item = EdenAiContextItem(
       sourceType: EdenAiSourceType.scripture,
       label: 'John 3:16',
@@ -769,11 +772,9 @@ void main() {
       source: 'local Bible database',
       retrievalMethod: 'KJV passage retrieval',
     );
-    final normalized =
-        const EdenAiEvidenceNormalizer().normalize(item);
+    final normalized = const EdenAiEvidenceNormalizer().normalize(item);
 
-    expect(normalized.evidence?.category,
-        EdenAiEvidenceCategory.scripture);
+    expect(normalized.evidence?.category, EdenAiEvidenceCategory.scripture);
     expect(normalized.evidence?.completeness,
         EdenAiEvidenceCompleteness.fullRecord);
     expect(normalized.evidence?.verification,
@@ -800,6 +801,34 @@ void main() {
     expect(bundle, isNotNull);
     expect(bundle!.sources.single.sourceFormat, isNull);
     expect(bundle.sources.single.sourceCategory, isNull);
+  });
+
+  test('stored legacy review disclosure is removed from answer text', () {
+    final decoded = EdenAiSourceBundle.decodeStoredAnswer(
+      'Answer body\n\n'
+      'Note: Independent source and answer-quality review was unavailable; '
+      'material claims should be treated as unverified.',
+    );
+
+    expect(decoded.content, 'Answer body');
+  });
+
+  test('source bundle preserves unavailable independent review status', () {
+    final bundle = EdenAiSourceBundle.tryParse({
+      'status': 'available',
+      'sources': const <Object?>[],
+      'review': {
+        'available': false,
+        'status': 'unavailable',
+        'claims': const <Object?>[],
+      },
+    });
+
+    expect(bundle, isNotNull);
+    expect(
+      bundle!.reviewStatus,
+      EdenAiAnswerReviewStatus.unavailable,
+    );
   });
 
   test(

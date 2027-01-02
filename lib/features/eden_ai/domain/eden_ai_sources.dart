@@ -235,10 +235,23 @@ class EdenAiSourceBundle {
     );
   }
 
+  static String _removeLegacyReviewDisclosure(String content) {
+    final pattern = RegExp(
+      r'\n*\s*(?:Note:\s*)?Independent source and answer(?: quality|-quality) review was unavailable;?\s*material claims should be treated as unverified\.?',
+      caseSensitive: false,
+    );
+    final exact = RegExp(
+      r'\n*\s*Independent source and answer-quality review was unavailable\.?',
+      caseSensitive: false,
+    );
+    return content.replaceAll(pattern, '').replaceAll(exact, '').trim();
+  }
+
   static StoredEdenAiAnswer decodeStoredAnswer(String content) {
     final markerStart = content.lastIndexOf(_markerPrefix);
     if (markerStart < 0 || !content.endsWith(_markerSuffix)) {
-      return StoredEdenAiAnswer(content: content);
+      return StoredEdenAiAnswer(
+          content: _removeLegacyReviewDisclosure(content));
     }
     final encoded = content.substring(
       markerStart + _markerPrefix.length,
@@ -249,13 +262,23 @@ class EdenAiSourceBundle {
       final json = utf8.decode(base64Url.decode('$encoded$padding'));
       final value = jsonDecode(json);
       final bundle = tryParse(value);
-      if (bundle == null) return StoredEdenAiAnswer(content: content);
+      if (bundle == null) {
+        return StoredEdenAiAnswer(
+          content: _removeLegacyReviewDisclosure(
+            content.substring(0, markerStart),
+          ),
+        );
+      }
       return StoredEdenAiAnswer(
-        content: content.substring(0, markerStart),
+        content: _removeLegacyReviewDisclosure(
+          content.substring(0, markerStart),
+        ),
         sourceBundle: bundle,
       );
     } on FormatException {
-      return StoredEdenAiAnswer(content: content);
+      return StoredEdenAiAnswer(
+        content: _removeLegacyReviewDisclosure(content),
+      );
     }
   }
 

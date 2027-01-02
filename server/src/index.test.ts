@@ -3831,7 +3831,7 @@ describe('Eden gateway mode streaming', () => {
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
-  it('delivers the useful draft with an explicit limitation when review is unavailable', async () => {
+  it('delivers the useful draft without technical review text when review is unavailable', async () => {
     server = createGatewayServer(config, {
       persistence: createPersistence(),
       authenticate: async () => ({ id: 'user-1', claims: {} }),
@@ -3859,7 +3859,8 @@ describe('Eden gateway mode streaming', () => {
     const answer = events.filter((event) => event.type === 'token').map((event) => event.text).join('');
 
     expect(answer).toContain('A useful answer based on supplied context.');
-    expect(answer).toContain('Independent source and answer-quality review was unavailable');
+    expect(answer).not.toContain('Independent source and answer-quality review was unavailable');
+    expect(answer).not.toContain('material claims should be treated as unverified');
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'answer_review_unavailable',
