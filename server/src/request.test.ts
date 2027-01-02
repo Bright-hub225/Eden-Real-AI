@@ -292,7 +292,10 @@ describe('Eden request contract', () => {
       const systemPrompt = buildProviderMessages(request)[0].content;
 
       expect(systemPrompt).toContain(
-        'Identify yourself as Eden AI.',
+        'Identify yourself as Eden AI only when',
+      );
+      expect(systemPrompt).toContain(
+        'Do not begin ordinary answers with',
       );
       expect(systemPrompt).toContain(
         'I’m Eden AI. I don’t disclose the underlying model or provider.',

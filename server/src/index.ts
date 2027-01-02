@@ -87,6 +87,7 @@ const MAX_BODY_BYTES = 15 * 1024 * 1024;
 const MAX_WORKFLOW_DURATION_MS = 300_000;
 const RESEARCH_ANSWER_TIMEOUT_MS = 60_000;
 const RESEARCH_ACTION_PLANNING_TIMEOUT_MS = 30_000;
+const MAX_STUDY_FOLLOW_UP_ACTIONS = 2;
 // Permit several evidence-driven revisions without letting the gap loop dominate a request.
 const MAX_RESEARCH_REVISION_ITERATIONS = 3;
 
@@ -568,7 +569,8 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         );
       };
       if (!lowRiskDirectAsk &&
-          !workflowPlan.requiresTaskPlanning &&
+          (!workflowPlan.requiresTaskPlanning ||
+           edenRequest.mode === 'study') &&
           !edenRequest.resumeInvestigationId) {
         failureStage = 'source_retrieval';
         sourceLookupPromise = startSourceLookup();
@@ -733,7 +735,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             userId,
             conversationId,
             'user',
-            edenRequest.question,
+            edenRequest!.question,
             { mode: edenRequest.mode, requestId },
           );
         } catch (error) {
@@ -962,12 +964,14 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         workflowPlan.taskCategory;
       const isWritingTask = taskCategory === 'writing' ||
         taskCategory === 'editing';
-      const shouldPlanProgressively = !isWritingTask && (
+      const effectiveStudyComplexity =
+        taskUnderstanding?.complexity ?? workflowPlan.complexity;
+      const shouldPlanProgressively =
+        !isWritingTask && (
         (edenRequest.mode === 'research' &&
           sourceLookup.status !== 'not_configured' &&
           sourceLookup.status !== 'failed' &&
           sourceLookup.status !== 'no_results') ||
-        (edenRequest.mode === 'study' && edenRequest.depth === 'deep') ||
         (edenRequest.mode === 'ask' &&
           shouldRetrieveSources(
             'ask',
@@ -999,6 +1003,73 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         );
       }
 
+      edenRequest.externalSources = sourceLookup.sources;
+      edenRequest.sourceLookupStatus = sourceLookup.status;
+      edenRequest.sourcesCheckedAt = sourceLookup.checkedAt;
+      recordRequestStage('answer_generation_started', undefined, {
+        mode: edenRequest.mode,
+        providerStage: 'answer_generation',
+      });
+      let generatedAnswer = '';
+      let liveAnswerStreamed = false;
+      let providerStreamInterrupted = false;
+      const streamSimpleAskLive = lowRiskDirectAsk;
+      const provisionalGenerationPromise = edenRequest.mode === 'ask'
+        ? Promise.resolve('')
+        : (async (): Promise<string> => {
+        const stream = await providerForStage('answer_generation', requestUsage)(
+          buildProviderMessages(
+            edenRequest!,
+            taskUnderstanding,
+            investigation
+              ? formatInvestigationMemory(investigation)
+              : undefined,
+          ),
+          {
+            apiKey: config.openRouterApiKey,
+            model: requestModel,
+            timeoutMs: edenRequest!.mode === 'research'
+              ? RESEARCH_ANSWER_TIMEOUT_MS
+              : undefined,
+          },
+          abort.signal,
+        );
+        let answer = '';
+        try {
+          for await (const event of stream) {
+            if (event.type === 'token') {
+              answer += event.text;
+              if (event.text.length > 0) liveAnswerStreamed = true;
+              if (!writeAnswerText(
+                lowRiskDirectAsk ? 'token' : 'draft_token',
+                event.text,
+              )) {
+                await waitForResponseDrain(response, abort.signal);
+              }
+            }
+          }
+        } catch (error) {
+          if (abort.signal.aborted || response.destroyed || response.writableEnded) {
+            throw error;
+          }
+          providerStreamInterrupted = true;
+          if (answer.trim().length > 0) {
+            answerStatus = 'partial';
+          } else if (edenRequest!.mode === 'research') {
+            answerStatus = 'fallback';
+            answer = buildDeterministicResearchFallback(
+              edenRequest!,
+              sourceLookup,
+              investigation,
+            );
+          } else {
+            throw error;
+          }
+        }
+        return answer;
+      })();
+      let studyFollowUpActionCount = 0;
+
       while (
         shouldPlanProgressively &&
         investigation &&
@@ -1006,6 +1077,13 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         !abort.signal.aborted
       ) {
         const stageId = investigationStageId;
+        if (
+          edenRequest.mode === 'study' &&
+          studyFollowUpActionCount >= MAX_STUDY_FOLLOW_UP_ACTIONS
+        ) {
+          investigationPlannerCompleted = true;
+          break;
+        }
         let action = nextPendingInvestigationAction(investigation);
         if (!action) {
           await emitResearch(
@@ -1127,6 +1205,9 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           { actionId: action.id, question: action.question },
           requestId,
         );
+        if (edenRequest.mode === 'study') {
+          studyFollowUpActionCount += 1;
+        }
         const followUpLookup = await retrieveSources(
           edenRequest.mode,
           action.searchQuery,
@@ -1232,6 +1313,48 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         if (followUpLookup.status === 'failed' ||
             followUpLookup.status === 'not_configured') {
           break;
+        }
+      }
+      if (edenRequest.mode === 'study') {
+        const seenQueries = new Set<string>();
+        const studyFollowUpQueries = [
+          ...(taskUnderstanding?.searchQueries ?? []),
+          ...workflowPlan.searchQueries,
+        ].map((query) => query.trim()).filter((query) => {
+          const key = query.toLowerCase();
+          if (!query || seenQueries.has(key)) return false;
+          seenQueries.add(key);
+          return true;
+        }).slice(0, 2);
+        if (
+          (edenRequest.depth === 'deep' || effectiveStudyComplexity >= 3) &&
+          studyFollowUpQueries.length > 0
+        ) {
+          const followUps = await Promise.all(
+            studyFollowUpQueries.map((query) =>
+              retrieveSources(
+                'study',
+                edenRequest!.question,
+                {
+                  tavilyApiKey: config.tavilyApiKey,
+                  tavilyBaseUrl: config.tavilyBaseUrl ?? 'https://api.tavily.com',
+                },
+                fetch,
+                abort.signal,
+                {
+                  requiresCurrentInformation:
+                    taskUnderstanding?.requiresCurrentInformation,
+                  queries: [query],
+                },
+              ),
+            ),
+          );
+          for (const followUp of followUps) {
+            sourceLookup = mergeSourceLookups(sourceLookup, followUp);
+          }
+          edenRequest.externalSources = sourceLookup.sources;
+          edenRequest.sourceLookupStatus = sourceLookup.status;
+          edenRequest.sourcesCheckedAt = sourceLookup.checkedAt;
         }
       }
       sourceLookupMs = Date.now() - (sourceLookupStartedAt ?? Date.now());
@@ -1377,86 +1500,36 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           investigationRevision,
         );
       }
-      const investigationMemory = investigation
-        ? formatInvestigationMemory(investigation)
-        : undefined;
-      recordRequestStage('answer_generation_started', undefined, {
-        mode: edenRequest.mode,
-        providerStage: 'answer_generation',
-      });
-      const streamSimpleAskLive = lowRiskDirectAsk;
-      const streamProvisionalAnswer = !streamSimpleAskLive;
-      const providerStreamPromise = measureRequestStage(
-        'provider_request_setup',
-        () => providerForStage('answer_generation', requestUsage)(
+      if (edenRequest.mode === 'ask') {
+        const stream = await providerForStage('answer_generation', requestUsage)(
           buildProviderMessages(
             edenRequest!,
             taskUnderstanding,
-            investigationMemory,
+            investigation
+              ? formatInvestigationMemory(investigation)
+              : undefined,
           ),
           {
             apiKey: config.openRouterApiKey,
             model: requestModel,
-            timeoutMs: edenRequest!.mode === 'research'
-              ? RESEARCH_ANSWER_TIMEOUT_MS
-              : undefined,
           },
           abort.signal,
-        ),
-        { mode: edenRequest.mode, providerStage: 'answer_generation' },
-      );
-      const tokens = await providerStreamPromise;
-      const providerStreamReadyAt = Date.now();
-      providerSetupMs = providerStreamReadyAt - generationStartedAt;
-
-      let generatedAnswer = '';
-      let liveAnswerStreamed = false;
-      let providerStreamInterrupted = false;
-      try {
-        for await (const event of tokens) {
-          if (event.type === 'token') {
-            generatedAnswer += event.text;
-            if (streamSimpleAskLive) {
+        );
+        try {
+          for await (const event of stream) {
+            if (event.type === 'token') {
+              generatedAnswer += event.text;
               if (!writeAnswerText('token', event.text)) {
                 await waitForResponseDrain(response, abort.signal);
               }
               if (event.text.length > 0) liveAnswerStreamed = true;
-            } else if (streamProvisionalAnswer) {
-              if (!writeAnswerText('draft_token', event.text)) {
-                await waitForResponseDrain(response, abort.signal);
-              }
             }
           }
-        }
-      } catch (error) {
-        if (
-          abort.signal.aborted ||
-          response.destroyed ||
-          response.writableEnded
-        ) {
+        } catch (error) {
           throw error;
         }
-        if (generatedAnswer.trim().length === 0 &&
-            edenRequest.mode === 'research') {
-          providerStreamInterrupted = true;
-          answerStatus = 'fallback';
-          generatedAnswer = buildDeterministicResearchFallback(
-            edenRequest,
-            sourceLookup,
-            investigation,
-          );
-        } else if (generatedAnswer.trim().length > 0) {
-          providerStreamInterrupted = true;
-          answerStatus = 'partial';
-        } else {
-          throw error;
-        }
-        console.warn(JSON.stringify({
-          type: 'provider_generation_partial',
-          requestId,
-          errorName: error instanceof Error ? error.name : 'UnknownError',
-          generatedCharacters: generatedAnswer.length,
-        }));
+      } else {
+        generatedAnswer = await provisionalGenerationPromise;
       }
 
       const originalAnswer = generatedAnswer;

@@ -329,6 +329,21 @@ Future<void> _waitForInitialization() async {
 }
 
 void main() {
+  test('complex Study serializes the context-planner deep depth', () async {
+    final gateway = _FakeGateway(responseText: 'A deep Study explanation.');
+    final controller = _createController(gateway: gateway);
+    addTearDown(controller.dispose);
+    await _waitForInitialization();
+
+    controller.setMode(EdenAiMode.study);
+    await controller.submit(
+      'Provide a comprehensive historical, geographical, theological, and Greek word analysis of Romans 5.',
+    );
+
+    expect(gateway.requests.single.mode, EdenAiMode.study);
+    expect(gateway.requests.single.depth, EdenAiStudyDepth.deep);
+  });
+
   test('continues with a useful Study answer when saved context is unavailable',
       () async {
     final gateway = _FakeGateway(responseText: 'A useful Study explanation.');

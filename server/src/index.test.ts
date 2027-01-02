@@ -1879,6 +1879,7 @@ describe('Eden gateway mode streaming', () => {
 
   it('uses a bounded planning call for complex requests and accounts for both calls', async () => {
     const calls: Array<Array<{ role: string; content: string }>> = [];
+    let studyActionPlanningCalls = 0;
     const providerModels: Array<{
       stage: string;
       model: string;
@@ -1917,6 +1918,10 @@ describe('Eden gateway mode streaming', () => {
           });
           return successfulReviewEvents();
         }
+        if (messages[0]?.content.includes('Identify the single best next material')) {
+          studyActionPlanningCalls += 1;
+          return providerEvents('action-plan', '{"action":null}');
+        }
         calls.push(messages);
         providerModels.push({
           stage: calls.length === 1 ? 'task_understanding' : 'answer_generation',
@@ -1935,6 +1940,7 @@ describe('Eden gateway mode streaming', () => {
       headers: { authorization: 'Bearer test-token', 'content-type': 'application/json' },
       body: JSON.stringify({
         mode: 'study',
+        depth: 'standard',
         question: 'Provide a comprehensive analysis of the historical development of this doctrine and compare the major interpretations.',
       }),
     });
@@ -1962,6 +1968,7 @@ describe('Eden gateway mode streaming', () => {
         maxTokens: config.openRouterOutputTokenLimits.review,
       },
     ]);
+    expect(studyActionPlanningCalls).toBe(0);
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'task_planning_completed',

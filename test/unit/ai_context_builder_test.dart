@@ -152,6 +152,66 @@ class _ConcurrentRetriever implements BibleContextRetriever {
   }
 }
 
+class _FallbackPartialRetriever
+    implements
+        BibleContextRetriever,
+        TranslationAwareBibleContextRetriever,
+        BibleTranslationCatalog {
+  var activeFallbacks = 0;
+  var maximumConcurrentFallbacks = 0;
+
+  @override
+  Future<List<String>> availableTranslations() async => const ['KJV'];
+
+  @override
+  Future<BibleRetrievalResult> retrieve(String query, {int limit = 8}) =>
+      retrieveForTranslation(query, translation: 'KJV', limit: limit);
+
+  @override
+  Future<BibleRetrievalResult> retrieveForTranslation(
+    String query, {
+    required String translation,
+    int limit = 8,
+  }) async {
+    if (query.toLowerCase() == 'faith') {
+      activeFallbacks++;
+      if (activeFallbacks > maximumConcurrentFallbacks) {
+        maximumConcurrentFallbacks = activeFallbacks;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      activeFallbacks--;
+      throw Exception('faith fallback failed');
+    }
+    if (query.toLowerCase() == 'hope') {
+      activeFallbacks++;
+      if (activeFallbacks > maximumConcurrentFallbacks) {
+        maximumConcurrentFallbacks = activeFallbacks;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      activeFallbacks--;
+      return BibleRetrievalResult(
+        query: query,
+        referenceDetected: false,
+        items: [
+          EdenAiContextItem(
+            sourceType: EdenAiSourceType.scripture,
+            label: 'Romans 5:2',
+            content: 'Hope from the successful fallback.',
+            translation: translation,
+            verified: true,
+            source: 'local Bible database',
+          ),
+        ],
+      );
+    }
+    return BibleRetrievalResult(
+      query: query,
+      referenceDetected: false,
+      items: const [],
+    );
+  }
+}
+
 class _WaitForResearchRetriever implements BibleContextRetriever {
   _WaitForResearchRetriever(this.researchLookupsStarted);
 
@@ -297,6 +357,71 @@ class _FakeResearchDataSource
   }) async {
     englishPhraseLookups.add('$phrase:$translation:$limit');
     return englishPhraseSummaries[phrase];
+  }
+}
+
+class _ObjectFailureOriginalLanguageDataSource extends _FakeResearchDataSource
+    implements BibleOriginalLanguageEvidenceDataSource {
+  var failuresBeforeRecovery = 1;
+  var loadCount = 0;
+
+  @override
+  Future<BibleOriginalLanguageEvidence> loadOriginalLanguageEvidence({
+    String? strongIdentifier,
+    String? word,
+    String? book,
+    int? chapter,
+    int? verse,
+  }) async {
+    loadCount++;
+    if (failuresBeforeRecovery > 0) {
+      failuresBeforeRecovery--;
+      return const BibleOriginalLanguageEvidence(
+        completeness: BibleOriginalLanguageCompleteness.unknown,
+        lookupStatus: BibleOriginalLanguageLookupStatus.failed,
+      );
+    }
+    return BibleOriginalLanguageEvidence(
+      strongIdentifier: strongIdentifier,
+      lemma: 'agape',
+      language: strongIdentifier?.startsWith('G') == true ? 'Greek' : 'Hebrew',
+      completeness: BibleOriginalLanguageCompleteness.complete,
+      lookupStatus: BibleOriginalLanguageLookupStatus.resolved,
+    );
+  }
+}
+
+class _ConcurrentOriginalLanguageResearchDataSource
+    extends _FakeResearchDataSource
+    implements BibleOriginalLanguageEvidenceDataSource {
+  var activeLoads = 0;
+  var maximumConcurrentLoads = 0;
+  final originalLanguageLoadCounts = <String, int>{};
+
+  @override
+  Future<BibleOriginalLanguageEvidence> loadOriginalLanguageEvidence({
+    String? strongIdentifier,
+    String? word,
+    String? book,
+    int? chapter,
+    int? verse,
+  }) async {
+    final key = strongIdentifier ?? word ?? '';
+    originalLanguageLoadCounts[key] =
+        (originalLanguageLoadCounts[key] ?? 0) + 1;
+    activeLoads++;
+    if (activeLoads > maximumConcurrentLoads) {
+      maximumConcurrentLoads = activeLoads;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    activeLoads--;
+    return BibleOriginalLanguageEvidence(
+      strongIdentifier: strongIdentifier,
+      language: strongIdentifier?.startsWith('G') == true ? 'Greek' : 'Hebrew',
+      lemma: strongIdentifier == 'G25' ? 'ἀγαπάω' : 'love',
+      completeness: BibleOriginalLanguageCompleteness.complete,
+      lookupStatus: BibleOriginalLanguageLookupStatus.resolved,
+    );
   }
 }
 
@@ -842,6 +967,190 @@ void main() {
     );
   });
 
+  test(
+      'Study limits concurrent original-language enrichment and deduplicates identifiers',
+      () async {
+    final research = _ConcurrentOriginalLanguageResearchDataSource()
+      ..responses['strongs'] = [
+        const BibleResearchItem(
+          title: 'G25 · Greek',
+          description: 'First lexical record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'ἀγαπάω',
+            'Strong identifier': 'G25',
+          },
+        ),
+        const BibleResearchItem(
+          title: 'G25 · Greek duplicate',
+          description: 'Duplicate lexical record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'ἀγαπάω',
+            'Strong identifier': 'G25',
+          },
+        ),
+        const BibleResearchItem(
+          title: 'G26 · Greek',
+          description: 'Second lexical record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'love',
+            'Strong identifier': 'G26',
+          },
+        ),
+      ];
+
+    await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study Strong G25 and G26 in John 3:16.',
+      translation: 'KJV',
+    ));
+
+    expect(research.maximumConcurrentLoads, greaterThan(0));
+    expect(research.maximumConcurrentLoads, lessThanOrEqualTo(4));
+    expect(research.originalLanguageLoadCounts['G25'], 1);
+  });
+
+  test(
+      'Study cache separates identical text across Greek and Hebrew lexical categories',
+      () async {
+    final research = _ConcurrentOriginalLanguageResearchDataSource()
+      ..responses['strongs'] = [
+        const BibleResearchItem(
+          title: 'G25 · Greek',
+          description: 'Strong record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'agape',
+            'Strong identifier': 'G25',
+          },
+        ),
+      ]
+      ..responses['greek_lexicon'] = [
+        const BibleResearchItem(
+          title: 'G25 · Greek',
+          description: 'Greek lexical record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'agape',
+            'Strong identifier': 'G25',
+          },
+        ),
+      ]
+      ..responses['hebrew_lexicon'] = [
+        const BibleResearchItem(
+          title: 'H25 · Hebrew',
+          description: 'Hebrew lexical record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Hebrew',
+            'Lemma': 'agape',
+            'Strong identifier': 'G25',
+          },
+        ),
+      ];
+
+    await AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    ).build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'What does the Greek word translated as agape mean?',
+      translation: 'KJV',
+    ));
+
+    expect(research.originalLanguageLoadCounts['G25'], greaterThan(1));
+  });
+
+  test('Study object-reported original-language failure permits later recovery',
+      () async {
+    final research = _ObjectFailureOriginalLanguageDataSource()
+      ..responses['strongs'] = [
+        const BibleResearchItem(
+          title: 'G25 · Greek',
+          description: 'Lexical record.',
+          provenance: 'test',
+          fields: {
+            'Language': 'Greek',
+            'Lemma': 'agape',
+            'Strong identifier': 'G25',
+          },
+        ),
+      ];
+    final builder = AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    );
+    const request = EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study Strong G25 in John 3:16.',
+      translation: 'KJV',
+    );
+
+    await builder.build(request);
+    final recovered = await builder.build(request);
+
+    expect(research.loadCount, 2);
+    expect(
+      recovered.request.context.any(
+        (item) => item.originalLanguageEvidence?.lookupStatus == 'resolved',
+      ),
+      isTrue,
+    );
+  });
+
+  test('Study failed local research can recover on a later request', () async {
+    final research = _FakeResearchDataSource()..throwOnSearch = true;
+    final builder = AIContextBuilder(
+      _FakeRetriever(),
+      researchDataSource: research,
+    );
+
+    final failed = await builder.build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study Strong G26 in John 3:16.',
+      translation: 'KJV',
+    ));
+    expect(failed.request.researchRetrievalFailed, isTrue);
+
+    research.throwOnSearch = false;
+    research.responses['strongs'] = [
+      const BibleResearchItem(
+        title: 'G26 · Greek',
+        description: 'Recovered lexical record.',
+        provenance: 'test',
+        fields: {
+          'Language': 'Greek',
+          'Lemma': 'agape',
+          'Strong identifier': 'G26',
+        },
+      ),
+    ];
+
+    final recovered = await builder.build(const EdenAiRequest(
+      mode: EdenAiMode.study,
+      userMessage: 'Study Strong G26 in John 3:16.',
+      translation: 'KJV',
+    ));
+
+    expect(recovered.request.researchRetrievalFailed, isFalse);
+    expect(
+      recovered.request.context.any(
+        (item) => item.label.contains('G26'),
+      ),
+      isTrue,
+    );
+  });
+
   test('Study Strong lookup uses the exact identifier', () async {
     final research = _FakeResearchDataSource();
     await AIContextBuilder(
@@ -1254,6 +1563,24 @@ void main() {
     ));
 
     expect(result.request.context, isNotEmpty);
+  });
+
+  test('Study passage fallback preserves success when one fallback throws',
+      () async {
+    final retriever = _FallbackPartialRetriever();
+    final result = await AIContextBuilder(retriever).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.study,
+        userMessage: 'faith hope',
+        translation: 'KJV',
+      ),
+    );
+
+    expect(
+      result.request.context.any((item) => item.label == 'Romans 5:2'),
+      isTrue,
+    );
+    expect(retriever.maximumConcurrentFallbacks, lessThanOrEqualTo(3));
   });
 
   test('keeps successful evidence when another concurrent lookup fails',

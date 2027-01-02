@@ -96,6 +96,23 @@ class AIContextBuilder {
     EdenAiPerformanceTrace? trace,
   }) async {
     final contextTimer = Stopwatch()..start();
+    final researchResultCache =
+        request.mode == EdenAiMode.study ? <String, _ResearchResult>{} : null;
+    final researchResultInFlight = request.mode == EdenAiMode.study
+        ? <String, Future<_ResearchResult>>{}
+        : null;
+    final originalLanguageEvidenceCache = request.mode == EdenAiMode.study
+        ? <String, BibleOriginalLanguageEvidence>{}
+        : null;
+    final originalLanguageEvidenceInFlight = request.mode == EdenAiMode.study
+        ? <String, Future<BibleOriginalLanguageEvidence>>{}
+        : null;
+    final occurrenceSummaryCache = request.mode == EdenAiMode.study
+        ? <String, BibleResearchItem?>{}
+        : null;
+    final englishOccurrenceCache = request.mode == EdenAiMode.study
+        ? <String, BibleResearchItem?>{}
+        : null;
     final hasSuppliedScriptureText = request.mode == EdenAiMode.research &&
         request.context.any(
           (item) =>
@@ -190,8 +207,15 @@ class AIContextBuilder {
     final researchResultsFuture =
         plan.researchQueries.isEmpty || _researchDataSource == null
             ? null
-            : Future.wait(plan.researchQueries
-                .map((query) => _searchResearch(query, trace: trace)));
+            : Future.wait(plan.researchQueries.map((query) => _searchResearch(
+                  query,
+                  trace: trace,
+                  cache: researchResultCache,
+                  inFlightCache: researchResultInFlight,
+                  originalLanguageEvidenceCache: originalLanguageEvidenceCache,
+                  originalLanguageEvidenceInFlight:
+                      originalLanguageEvidenceInFlight,
+                )));
     final retrievals = await retrievalsFuture;
     final retrievedItems = <EdenAiContextItem>[];
     var referenceDetected = false;
@@ -522,10 +546,34 @@ class AIContextBuilder {
             }
           }
           followUps.addAll(lexicalFollowUps);
-          final followUpResults = <_ResearchResult>[];
-          for (final query in followUps) {
-            followUpResults.add(await _searchResearch(query, trace: trace));
-          }
+          final followUpResults = request.mode == EdenAiMode.study
+              ? await _mapWithConcurrency(
+                  followUps,
+                  4,
+                  (query) => _searchResearch(
+                    query,
+                    trace: trace,
+                    cache: researchResultCache,
+                    inFlightCache: researchResultInFlight,
+                    originalLanguageEvidenceCache:
+                        originalLanguageEvidenceCache,
+                    originalLanguageEvidenceInFlight:
+                        originalLanguageEvidenceInFlight,
+                  ),
+                )
+              : <_ResearchResult>[
+                  for (final query in followUps)
+                    await _searchResearch(
+                      query,
+                      trace: trace,
+                      cache: researchResultCache,
+                      inFlightCache: researchResultInFlight,
+                      originalLanguageEvidenceCache:
+                          originalLanguageEvidenceCache,
+                      originalLanguageEvidenceInFlight:
+                          originalLanguageEvidenceInFlight,
+                    ),
+                ];
           for (var index = 0; index < followUpResults.length; index++) {
             final query = followUps[index];
             final result = followUpResults[index];
@@ -571,25 +619,65 @@ class AIContextBuilder {
           continue;
         }
         if (strongNumbers.length > 3) break;
-        try {
-          final summary =
-              await occurrenceDataSource.occurrenceSummary(strongNumber);
-          if (summary != null) {
-            occurrenceSummaryItems.add(_researchItemToContext(summary));
-          }
-        } on Exception catch (error, stackTrace) {
-          developer.log(
-            'Local Strong-linked occurrence summary failed.',
-            name: 'eden_ai.context',
-            error: error,
-            stackTrace: stackTrace,
-          );
-          researchRetrievalFailed = true;
-          researchStatus.add(_statusItem(
-            'Word occurrence counts',
-            'The packaged occurrence-count query could not be completed.',
-          ));
+      }
+      final failedStrongNumbers = <String>{};
+      final summaries = request.mode == EdenAiMode.study
+          ? await _mapWithConcurrency(
+              strongNumbers,
+              3,
+              (strongNumber) async {
+                if (occurrenceSummaryCache?.containsKey(strongNumber) == true) {
+                  return occurrenceSummaryCache![strongNumber];
+                }
+                try {
+                  final summary = await occurrenceDataSource
+                      .occurrenceSummary(strongNumber);
+                  occurrenceSummaryCache?[strongNumber] = summary;
+                  return summary;
+                } on Exception catch (error, stackTrace) {
+                  developer.log(
+                    'Local Strong-linked occurrence summary failed.',
+                    name: 'eden_ai.context',
+                    error: error,
+                    stackTrace: stackTrace,
+                  );
+                  failedStrongNumbers.add(strongNumber);
+                  occurrenceSummaryCache?.remove(strongNumber);
+                  return null;
+                }
+              },
+            )
+          : await (() async {
+              final results = <BibleResearchItem?>[];
+              for (final strongNumber in strongNumbers) {
+                try {
+                  results.add(
+                    await occurrenceDataSource.occurrenceSummary(strongNumber),
+                  );
+                } on Exception catch (error, stackTrace) {
+                  developer.log(
+                    'Local Strong-linked occurrence summary failed.',
+                    name: 'eden_ai.context',
+                    error: error,
+                    stackTrace: stackTrace,
+                  );
+                  failedStrongNumbers.add(strongNumber);
+                  results.add(null);
+                }
+              }
+              return results;
+            })();
+      for (final summary in summaries) {
+        if (summary != null) {
+          occurrenceSummaryItems.add(_researchItemToContext(summary));
         }
+      }
+      if (failedStrongNumbers.isNotEmpty) {
+        researchRetrievalFailed = true;
+        researchStatus.add(_statusItem(
+          'Word occurrence counts',
+          'The packaged occurrence-count query could not be completed.',
+        ));
       }
     }
 
@@ -608,39 +696,104 @@ class AIContextBuilder {
         ));
       } else if (researchDataSource
           case final BibleEnglishOccurrenceDataSource occurrenceDataSource) {
+        final tasks = <BibleRetrievalTask>[];
+        final seenTasks = <String>{};
+        final failedEnglishTasks = <String>{};
         for (final task in occurrenceTasks) {
-          try {
-            final summary = task.intent == BibleRetrievalIntent.phraseOccurrence
-                ? await occurrenceDataSource.englishPhraseOccurrenceSummary(
-                    task.query,
-                    translation: translation.name,
-                    limit: _min(8, plan.maxItems),
-                  )
-                : await occurrenceDataSource.englishWordOccurrenceSummary(
-                    task.query,
-                    translation: translation.name,
-                    limit: _min(8, plan.maxItems),
-                  );
-            if (summary == null) {
-              researchStatus.add(_statusItem(
-                'Exact English occurrence result',
-                'No exact ${task.intent == BibleRetrievalIntent.phraseOccurrence ? 'phrase' : 'word'} occurrence rows were returned for "${task.query}".',
-              ));
-            } else {
-              occurrenceSummaryItems.add(_researchItemToContext(summary));
-            }
-          } on Exception catch (error, stackTrace) {
-            developer.log(
-              'Exact English occurrence retrieval failed.',
-              name: 'eden_ai.context',
-              error: error,
-              stackTrace: stackTrace,
-            );
+          final key =
+              '${task.intent.name}:${task.query.toLowerCase().trim()}:${translation.name?.toUpperCase()}';
+          if (seenTasks.add(key)) tasks.add(task);
+        }
+        final summaries = request.mode == EdenAiMode.study
+            ? await _mapWithConcurrency(
+                tasks,
+                2,
+                (task) async {
+                  final key =
+                      '${task.intent.name}:${task.query.toLowerCase().trim()}:${translation.name?.toUpperCase()}';
+                  if (englishOccurrenceCache?.containsKey(key) == true) {
+                    return englishOccurrenceCache![key];
+                  }
+                  try {
+                    final summary =
+                        task.intent == BibleRetrievalIntent.phraseOccurrence
+                            ? await occurrenceDataSource
+                                .englishPhraseOccurrenceSummary(
+                                task.query,
+                                translation: translation.name,
+                                limit: _min(8, plan.maxItems),
+                              )
+                            : await occurrenceDataSource
+                                .englishWordOccurrenceSummary(
+                                task.query,
+                                translation: translation.name,
+                                limit: _min(8, plan.maxItems),
+                              );
+                    englishOccurrenceCache?[key] = summary;
+                    return summary;
+                  } on Exception catch (error, stackTrace) {
+                    developer.log(
+                      'Exact English occurrence retrieval failed.',
+                      name: 'eden_ai.context',
+                      error: error,
+                      stackTrace: stackTrace,
+                    );
+                    failedEnglishTasks.add(key);
+                    englishOccurrenceCache?.remove(key);
+                    return null;
+                  }
+                },
+              )
+            : <BibleResearchItem?>[
+                for (final task in tasks)
+                  await (() async {
+                    try {
+                      return task.intent ==
+                              BibleRetrievalIntent.phraseOccurrence
+                          ? await occurrenceDataSource
+                              .englishPhraseOccurrenceSummary(
+                              task.query,
+                              translation: translation.name,
+                              limit: _min(8, plan.maxItems),
+                            )
+                          : await occurrenceDataSource
+                              .englishWordOccurrenceSummary(
+                              task.query,
+                              translation: translation.name,
+                              limit: _min(8, plan.maxItems),
+                            );
+                    } on Exception catch (error, stackTrace) {
+                      developer.log(
+                        'Exact English occurrence retrieval failed.',
+                        name: 'eden_ai.context',
+                        error: error,
+                        stackTrace: stackTrace,
+                      );
+                      failedEnglishTasks.add(
+                        '${task.intent.name}:${task.query.toLowerCase().trim()}:${translation.name?.toUpperCase()}',
+                      );
+                      return null;
+                    }
+                  })(),
+              ];
+        for (var index = 0; index < summaries.length; index++) {
+          final task = tasks[index];
+          final summary = summaries[index];
+          final key =
+              '${task.intent.name}:${task.query.toLowerCase().trim()}:${translation.name?.toUpperCase()}';
+          if (summary == null && failedEnglishTasks.contains(key)) {
             researchRetrievalFailed = true;
             researchStatus.add(_statusItem(
               'Exact English occurrence retrieval',
               'The packaged occurrence query could not be completed.',
             ));
+          } else if (summary == null) {
+            researchStatus.add(_statusItem(
+              'Exact English occurrence result',
+              'No exact ${task.intent == BibleRetrievalIntent.phraseOccurrence ? 'phrase' : 'word'} occurrence rows were returned for "${task.query}".',
+            ));
+          } else {
+            occurrenceSummaryItems.add(_researchItemToContext(summary));
           }
         }
       } else {
@@ -912,9 +1065,8 @@ class AIContextBuilder {
       context: context,
       bibleRetrievalFailed: bibleRetrievalFailed,
       bibleRetrievalStatus: bibleRetrievalStatus,
-      relevantScriptureContextIncomplete:
-          relevantScriptureContextIncomplete ||
-              request.relevantScriptureContextIncomplete,
+      relevantScriptureContextIncomplete: relevantScriptureContextIncomplete ||
+          request.relevantScriptureContextIncomplete,
       researchRetrievalFailed: researchRetrievalFailed,
       conversationState: request.conversationState,
     );
@@ -996,8 +1148,7 @@ class AIContextBuilder {
         replaceSequenceNumber: request.replaceSequenceNumber,
         bibleRetrievalFailed: bibleRetrievalFailed,
         bibleRetrievalStatus: bibleRetrievalStatus,
-        relevantScriptureContextIncomplete:
-            relevantScriptureContextIncomplete,
+        relevantScriptureContextIncomplete: relevantScriptureContextIncomplete,
         researchRetrievalFailed: researchRetrievalFailed,
         translation: translation,
         diagramRequest: request.diagramRequest,
@@ -1139,6 +1290,39 @@ class AIContextBuilder {
           query.query.toLowerCase().contains('yoke')) {
         fallbackTerms.insert(0, 'Genesis 27:40');
       }
+      if (mode == EdenAiMode.study && fallbackTerms.isNotEmpty) {
+        final fallbackResults = await _mapWithConcurrency(
+          fallbackTerms.take(4),
+          3,
+          (term) async {
+            try {
+              return _retriever is TranslationAwareBibleContextRetriever
+                  ? await (_retriever as TranslationAwareBibleContextRetriever)
+                      .retrieveForTranslation(
+                      term,
+                      translation: translation,
+                      limit: query.limit,
+                    )
+                  : await _retriever.retrieve(term, limit: query.limit);
+            } on Exception catch (error, stackTrace) {
+              developer.log(
+                'A local Bible fallback lookup failed.',
+                name: 'eden_ai.context',
+                error: error,
+                stackTrace: stackTrace,
+              );
+              return null;
+            }
+          },
+        );
+        for (final fallback in fallbackResults) {
+          if (fallback != null && fallback.items.isNotEmpty) {
+            result = fallback;
+            return fallback;
+          }
+        }
+        return result;
+      }
       for (final term in fallbackTerms.take(4)) {
         final fallback = _retriever is TranslationAwareBibleContextRetriever
             ? await (_retriever as TranslationAwareBibleContextRetriever)
@@ -1184,7 +1368,51 @@ class AIContextBuilder {
   }
 
   Future<_ResearchResult> _searchResearch(EdenAiResearchQuery query,
-      {EdenAiPerformanceTrace? trace}) async {
+      {EdenAiPerformanceTrace? trace,
+      Map<String, _ResearchResult>? cache,
+      Map<String, Future<_ResearchResult>>? inFlightCache,
+      Map<String, BibleOriginalLanguageEvidence>? originalLanguageEvidenceCache,
+      Map<String, Future<BibleOriginalLanguageEvidence>>?
+          originalLanguageEvidenceInFlight}) async {
+    final cacheKey =
+        '${query.category}\u0000${query.query.toLowerCase()}\u0000${query.limit}';
+    if (cache?.containsKey(cacheKey) == true) {
+      trace?.record('local_research_retrieval',
+          durationMs: 0,
+          fields: <String, Object?>{
+            'taskCategory': query.category,
+            'sourceCount': 0,
+            'success': true,
+            'cacheHit': true,
+          });
+      return cache![cacheKey]!;
+    }
+    if (inFlightCache?.containsKey(cacheKey) == true) {
+      return await inFlightCache![cacheKey]!;
+    }
+    final load = _searchResearchOnce(
+      query,
+      trace: trace,
+      originalLanguageEvidenceCache: originalLanguageEvidenceCache,
+      originalLanguageEvidenceInFlight: originalLanguageEvidenceInFlight,
+    );
+    inFlightCache?[cacheKey] = load;
+    try {
+      final result = await load;
+      if (!result.failed) cache?[cacheKey] = result;
+      return result;
+    } finally {
+      inFlightCache?.remove(cacheKey);
+    }
+  }
+
+  Future<_ResearchResult> _searchResearchOnce(
+    EdenAiResearchQuery query, {
+    EdenAiPerformanceTrace? trace,
+    Map<String, BibleOriginalLanguageEvidence>? originalLanguageEvidenceCache,
+    Map<String, Future<BibleOriginalLanguageEvidence>>?
+        originalLanguageEvidenceInFlight,
+  }) async {
     final timer = Stopwatch()..start();
     final source = _researchDataSource;
     var resultCount = 0;
@@ -1205,10 +1433,15 @@ class AIContextBuilder {
               query,
               items,
               evidenceSource,
+              cacheOriginalLanguageEvidence: originalLanguageEvidenceCache,
+              cacheOriginalLanguageEvidenceInFlight:
+                  originalLanguageEvidenceInFlight,
+              allowParallel: originalLanguageEvidenceCache != null,
             );
       resultCount = enriched.length;
       succeeded = true;
-      return _ResearchResult(enriched);
+      final result = _ResearchResult(enriched);
+      return result;
     } on Exception catch (error, stackTrace) {
       developer.log(
         'Local Bible research category lookup failed.',
@@ -1231,8 +1464,12 @@ class AIContextBuilder {
   Future<List<BibleResearchItem>> _enrichOriginalLanguageItems(
     EdenAiResearchQuery query,
     List<BibleResearchItem> items,
-    BibleOriginalLanguageEvidenceDataSource evidenceSource,
-  ) async {
+    BibleOriginalLanguageEvidenceDataSource evidenceSource, {
+    Map<String, BibleOriginalLanguageEvidence>? cacheOriginalLanguageEvidence,
+    Map<String, Future<BibleOriginalLanguageEvidence>>?
+        cacheOriginalLanguageEvidenceInFlight,
+    bool allowParallel = false,
+  }) async {
     if (!{'strongs', 'greek_lexicon', 'hebrew_lexicon', 'morphology'}
         .contains(query.category)) {
       return items;
@@ -1241,9 +1478,29 @@ class AIContextBuilder {
       final strongMatch = RegExp(r'\b[HGA]\d+[A-Z]?\b', caseSensitive: false)
           .firstMatch(query.query);
       if (strongMatch == null) return items;
-      final unresolved = await evidenceSource.loadOriginalLanguageEvidence(
-        strongIdentifier: strongMatch.group(0)!.toUpperCase(),
+      final identifier = strongMatch.group(0)!.toUpperCase();
+      final evidenceCacheKey = _originalLanguageEvidenceCacheKey(
+        category: query.category,
+        strongIdentifier: identifier,
       );
+      var unresolved = cacheOriginalLanguageEvidence?[evidenceCacheKey];
+      if (unresolved == null) {
+        final inFlight =
+            cacheOriginalLanguageEvidenceInFlight?[evidenceCacheKey];
+        final load = inFlight ??
+            evidenceSource.loadOriginalLanguageEvidence(
+              strongIdentifier: identifier,
+            );
+        cacheOriginalLanguageEvidenceInFlight?[evidenceCacheKey] = load;
+        try {
+          unresolved = await load;
+        } finally {
+          cacheOriginalLanguageEvidenceInFlight?.remove(evidenceCacheKey);
+        }
+      }
+      if (_isCacheableOriginalLanguageEvidence(unresolved)) {
+        cacheOriginalLanguageEvidence?[evidenceCacheKey] = unresolved;
+      }
       return [
         BibleResearchItem(
           title: unresolved.strongIdentifier ??
@@ -1260,8 +1517,7 @@ class AIContextBuilder {
         ),
       ];
     }
-    final output = <BibleResearchItem>[];
-    for (final item in items.take(4)) {
+    Future<BibleResearchItem> enrichItem(BibleResearchItem item) async {
       final identifier = item.fields['Strong identifier'] ??
           item.fields['Strong’s number'] ??
           item.fields['Strong dictionary key (stored)'] ??
@@ -1274,10 +1530,31 @@ class AIContextBuilder {
               .firstMatch(identifier)
               ?.group(0)
               ?.toUpperCase();
-      final evidence = await evidenceSource.loadOriginalLanguageEvidence(
+      final evidenceCacheKey = _originalLanguageEvidenceCacheKey(
+        category: query.category,
         strongIdentifier: normalizedIdentifier,
         word: normalizedIdentifier == null ? query.query : null,
+        language: item.fields['Language'],
       );
+      var evidence = cacheOriginalLanguageEvidence?[evidenceCacheKey];
+      if (evidence == null) {
+        final inFlight =
+            cacheOriginalLanguageEvidenceInFlight?[evidenceCacheKey];
+        final load = inFlight ??
+            evidenceSource.loadOriginalLanguageEvidence(
+              strongIdentifier: normalizedIdentifier,
+              word: normalizedIdentifier == null ? query.query : null,
+            );
+        cacheOriginalLanguageEvidenceInFlight?[evidenceCacheKey] = load;
+        try {
+          evidence = await load;
+        } finally {
+          cacheOriginalLanguageEvidenceInFlight?.remove(evidenceCacheKey);
+        }
+      }
+      if (_isCacheableOriginalLanguageEvidence(evidence)) {
+        cacheOriginalLanguageEvidence?[evidenceCacheKey] = evidence;
+      }
       final fields = <String, String>{...item.fields};
       if (evidence.strongIdentifier != null) {
         fields['Strong identifier'] = evidence.strongIdentifier!;
@@ -1312,14 +1589,25 @@ class AIContextBuilder {
         fields['Source record identifiers'] =
             evidence.sourceRecordIds.join(', ');
       }
-      output.add(BibleResearchItem(
+      return BibleResearchItem(
         title: item.title,
         description: item.description,
         provenance: item.provenance,
         references: item.references,
         fields: fields,
-      ));
+      );
     }
+
+    final firstItems = items.take(4).toList(growable: false);
+    final output = allowParallel
+        ? await _mapWithConcurrency(
+            firstItems,
+            4,
+            enrichItem,
+          )
+        : <BibleResearchItem>[
+            for (final item in firstItems) await enrichItem(item),
+          ];
     if (items.length > 4) {
       output.addAll(items.skip(4));
     }
@@ -1517,6 +1805,49 @@ class AIContextBuilder {
         verified: false,
         source: 'local database query status',
       );
+
+  String _originalLanguageEvidenceCacheKey({
+    required String category,
+    String? strongIdentifier,
+    String? word,
+    String? language,
+  }) =>
+      'category:${category.toLowerCase().trim()}'
+      '|strong:${strongIdentifier?.trim().toUpperCase() ?? ''}'
+      '|word:${word?.trim().toLowerCase() ?? ''}'
+      '|language:${language?.trim().toLowerCase() ?? ''}';
+
+  bool _isCacheableOriginalLanguageEvidence(
+    BibleOriginalLanguageEvidence evidence,
+  ) =>
+      evidence.lookupStatus != BibleOriginalLanguageLookupStatus.failed &&
+      evidence.lookupStatus != BibleOriginalLanguageLookupStatus.unavailable &&
+      evidence.completeness != BibleOriginalLanguageCompleteness.unknown;
+
+  Future<List<R>> _mapWithConcurrency<T, R>(
+    Iterable<T> values,
+    int maxConcurrency,
+    Future<R> Function(T value) action,
+  ) async {
+    final items = values.toList(growable: false);
+    if (items.isEmpty) return <R>[];
+    final bounded = maxConcurrency < 1 ? 1 : maxConcurrency;
+    final results = List<R?>.filled(items.length, null);
+    var nextIndex = 0;
+    Future<void> worker() async {
+      while (true) {
+        final index = nextIndex++;
+        if (index >= items.length) return;
+        results[index] = await action(items[index]);
+      }
+    }
+
+    await Future.wait(List<Future<void>>.generate(
+      _min(bounded, items.length),
+      (_) => worker(),
+    ));
+    return results.cast<R>();
+  }
 
   Iterable<String> _referencesForResearchItem(EdenAiContextItem item) sync* {
     final match = RegExp(
