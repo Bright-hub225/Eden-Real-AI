@@ -127,9 +127,16 @@ class EdenAiModeWorkflowPlanner {
             ? EdenAiStudyDepth.standard
             : EdenAiStudyDepth.deep,
     };
-    const practicalUnboundedEvidenceBudget = 1 << 30;
-    final requestedBudget = maxItems ?? practicalUnboundedEvidenceBudget;
-    final evidenceBudget = requestedBudget < 0 ? 0 : requestedBudget;
+    const maximumStudyContextItems = 100;
+    final requestedBudget = maxItems ??
+        (request.mode == EdenAiMode.study
+            ? maximumStudyContextItems
+            : 1 << 30);
+    final evidenceBudget = request.mode == EdenAiMode.study
+        ? requestedBudget.clamp(0, maximumStudyContextItems).toInt()
+        : requestedBudget < 0
+            ? 0
+            : requestedBudget;
     final attachedReference = _attachedReference(request.context);
     final reference =
         _findReference(question) ?? studyReference ?? attachedReference;

@@ -111,32 +111,15 @@ function verifiedScriptureContext(
 describe('Eden gateway mode streaming', () => {
   let server: ReturnType<typeof createGatewayServer> | undefined;
 
-  it('streams a deterministic provisional Research answer while task planning is pending, then merges planned evidence before review', async () => {
+  it('keeps both Research generation stages while bypassing optional planning and review calls', async () => {
     const clientFetch = globalThis.fetch.bind(globalThis);
     const requestedQueries: string[] = [];
-    let planningResolved = false;
-    let releasePlanning!: (stream: AsyncIterable<ProviderStreamEvent>) => void;
-    const pendingPlanning = new Promise<AsyncIterable<ProviderStreamEvent>>(
-      (resolve) => { releasePlanning = resolve; },
-    );
-    const correctionPrompts: string[] = [];
+    let taskPlanningCalls = 0;
+    let reviewCalls = 0;
+    let answerGenerationCalls = 0;
     const evidenceAwareGenerationPrompts: string[] = [];
     const retrievedExcerpt =
       'The excavation report places the sanctuary in the ancient city context.';
-    const taskPlan = JSON.stringify({
-      taskCategory: 'historical_research',
-      objective: 'Investigate the Ark question using biblical and archaeological evidence',
-      subject: 'Ark of the Covenant',
-      deliverable: 'research_report',
-      audience: 'general',
-      style: 'neutral',
-      requiredEvidence: ['bible_context', 'archaeological_context'],
-      requiresCurrentInformation: false,
-      subQuestions: ['What does the biblical record say?', 'What can archaeology establish?'],
-      searchQueries: ['Ark of the Covenant archaeological evidence'],
-      confidence: 0.9,
-      complexity: 3,
-    });
     const researchConfig: GatewayConfig = {
       ...config,
       tavilyApiKey: 'test-search-key',
@@ -173,24 +156,25 @@ describe('Eden gateway mode streaming', () => {
       provider: async (messages) => {
         const prompt = messages[0]?.content ?? '';
         if (prompt.includes('Classify the request and make a concise execution plan')) {
-          return pendingPlanning;
+          taskPlanningCalls++;
+          return providerEvents('planning', '{}');
         }
         if (isReviewCall(messages)) {
-          return correctionNeededReviewEvents();
-        }
-        if (isCorrectionCall(messages)) {
-          correctionPrompts.push(messages[1]?.content ?? '');
-          return providerEvents(
-            'correction',
-            'The retrieved archaeology report places the sanctuary in the ancient city context [S1].',
-          );
+          reviewCalls++;
+          return successfulReviewEvents();
         }
         if (prompt.includes('Identify the single best next material')) {
           return providerEvents('action-plan', '{"action":null}');
         }
         if (prompt.includes(retrievedExcerpt)) {
           evidenceAwareGenerationPrompts.push(prompt);
+          answerGenerationCalls++;
+          return providerEvents(
+            'answer',
+            'The retrieved archaeology report places the sanctuary in the ancient city context [S1].',
+          );
         }
+        answerGenerationCalls++;
         return providerEvents('answer', 'A preliminary answer pending evidence review.');
       },
     });
@@ -241,9 +225,6 @@ describe('Eden gateway mode streaming', () => {
       type: 'draft_token',
       text: 'A preliminary answer pending evidence review.',
     });
-    expect(planningResolved).toBe(false);
-    planningResolved = true;
-    releasePlanning(providerEvents('planning', taskPlan));
 
     while (true) {
       const event = await readEvent();
@@ -256,29 +237,50 @@ describe('Eden gateway mode streaming', () => {
       .filter((event) => event.type === 'token')
       .map((event) => String(event.text))
       .join('');
-    expect(requestedQueries.some((query) =>
-      query.includes('Ark of the Covenant archaeological evidence'),
-    )).toBe(true);
+    expect(requestedQueries.length).toBeGreaterThan(0);
     expect(evidenceAwareGenerationPrompts).toHaveLength(1);
-    expect(correctionPrompts).toHaveLength(1);
-    expect(correctionPrompts[0]).toContain(retrievedExcerpt);
+    expect(answerGenerationCalls).toBe(2);
+    expect(taskPlanningCalls).toBe(0);
+    expect(reviewCalls).toBe(0);
     expect(finalAnswer).toContain('The retrieved archaeology report');
     expect(events).toContainEqual(expect.objectContaining({
       type: 'research_step',
-      step: 'answer_review_completed',
+      step: 'answer_review_unavailable',
+      data: expect.objectContaining({ status: 'unavailable' }),
     }));
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
-  it('uses the deterministic Research fallback when task understanding fails', async () => {
+  it('uses deterministic Research planning and skips unconfigured external retrieval', async () => {
+    const clientFetch = globalThis.fetch.bind(globalThis);
+    let externalSearchCalls = 0;
+    let taskPlanningCalls = 0;
+    let reviewCalls = 0;
+    let answerGenerationCalls = 0;
+    vi.stubGlobal('fetch', async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      if (String(input).endsWith('/search')) externalSearchCalls++;
+      return clientFetch(input, init);
+    });
     server = createGatewayServer(config, {
       persistence: createPersistence(),
       authenticate: async () => ({ id: 'user-1', claims: {} }),
       provider: async (messages) => {
-        if (messages[0]?.content.includes('Classify the request and make a concise execution plan')) {
-          throw new Error('task planning provider failed');
+        const prompt = messages[0]?.content ?? '';
+        if (prompt.includes('Classify the request and make a concise execution plan')) {
+          taskPlanningCalls++;
+          throw new Error('The deterministic plan should be used.');
         }
-        if (isReviewCall(messages)) return successfulReviewEvents();
+        if (isReviewCall(messages)) {
+          reviewCalls++;
+          throw new Error('The optional review should be bypassed.');
+        }
+        if (prompt.includes('Identify the single best next material')) {
+          return providerEvents('action-plan', '{"action":null}');
+        }
+        answerGenerationCalls++;
         return providerEvents('answer', 'The preliminary Research answer is available.');
       },
     });
@@ -305,6 +307,9 @@ describe('Eden gateway mode streaming', () => {
     expect(events).toContainEqual(expect.objectContaining({
       type: 'research_step',
       step: 'task_planning_fallback',
+      data: expect.objectContaining({
+        reason: 'deterministic_fallback',
+      }),
     }));
     expect(events.some((event) =>
       event.type === 'draft_token' && String(event.text).includes('preliminary'),
@@ -312,33 +317,32 @@ describe('Eden gateway mode streaming', () => {
     expect(events.filter((event) => event.type === 'token')
       .map((event) => event.text).join(''))
       .toContain('The preliminary Research answer is available.');
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'answer_review_unavailable',
+      data: expect.objectContaining({ status: 'unavailable' }),
+    }));
+    expect(taskPlanningCalls).toBe(0);
+    expect(reviewCalls).toBe(0);
+    expect(answerGenerationCalls).toBe(2);
+    expect(externalSearchCalls).toBe(0);
     expect(events.at(-1)).toEqual({ type: 'completed' });
   });
 
-  it('reports an independent-review HTTP 400 as unavailable, not successful', async () => {
-    const usageRecords: UsageRecord[] = [];
+  it('bypasses optional Study review without changing the generated answer', async () => {
+    let reviewCalls = 0;
     server = createGatewayServer(config, {
-      persistence: {
-        ...createPersistence(),
-        recordUsage: async (record) => { usageRecords.push(record); },
-      },
+      persistence: createPersistence(),
       authenticate: async () => ({ id: 'user-1', claims: {} }),
       provider: async (messages, providerConfig) => {
         if (isReviewCall(messages)) {
-          expect(providerConfig).not.toHaveProperty('reasoningEffort');
-          throw new ProviderRequestError('AI provider returned 400', {
-            baseUrl: 'https://openrouter.ai/api/v1',
-            model: providerConfig.model,
-            hasApiKey: true,
-            status: 400,
-            errorName: 'invalid_request_error',
-            errorMessage: 'Unsupported reasoning_effort value.',
-          });
+          reviewCalls++;
+          throw new Error('The optional review should be bypassed.');
         }
-        if (messages[0]?.content.includes('Classify the request and make a concise execution plan')) {
-          throw new Error('Use deterministic task planning.');
-        }
-        return providerEvents('answer', 'A useful but not independently reviewed answer.');
+        return providerEvents(
+          'answer',
+          'John 3:16 describes God’s gift of the Son and the purpose of life through him.',
+        );
       },
     });
 
@@ -352,8 +356,12 @@ describe('Eden gateway mode streaming', () => {
           'content-type': 'application/json',
         },
         body: JSON.stringify({
-          mode: 'research',
-          question: 'Research the biblical and historical evidence for the Ark.',
+          mode: 'study',
+          question: 'Summarize John 3:16.',
+          context: [verifiedScriptureContext(
+            'John 3:16',
+            'For God so loved the world, that he gave his only begotten Son.',
+          )],
         }),
       },
     );
@@ -371,14 +379,11 @@ describe('Eden gateway mode streaming', () => {
       step: 'answer_review_completed',
       data: expect.objectContaining({ status: 'pass' }),
     }));
+    expect(events.filter((event) => event.type === 'token')
+      .map((event) => event.text).join(''))
+      .toContain('John 3:16 describes God’s gift');
+    expect(reviewCalls).toBe(0);
     expect(events.at(-1)).toEqual({ type: 'completed' });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(usageRecords[0]?.providerCalls).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        stage: 'answer_review',
-        status: 'failure',
-      }),
-    ]));
   });
 
   it('qualifies low-risk ordinary Ask requests for live review bypass', () => {
@@ -2027,7 +2032,10 @@ describe('Eden gateway mode streaming', () => {
     const generationCompletedIndex = events.findIndex((event) => event.type === 'research_step' && event.step === 'generation_completed');
     const sourceEvent = events.find((event) => event.type === 'sources');
     const reviewCompletedIndex = events.findIndex((event) =>
-      event.type === 'research_step' && event.step === 'answer_review_completed');
+      event.type === 'research_step' &&
+      ['answer_review_completed', 'answer_review_unavailable'].includes(
+        String(event.step),
+      ));
     const markerCheckIndex = events.findIndex((event) =>
       event.type === 'research_step' && String(event.step).startsWith('source_markers_'));
     expect(eventTypes[0]).toBe('started');
@@ -2047,7 +2055,7 @@ describe('Eden gateway mode streaming', () => {
     expect(eventTypes.at(-2)).toBe('research_step');
     expect(events.at(-1)).toEqual({ type: 'completed' });
     expect(researchSetupModes).toEqual(mode === 'ask' ? [] : [mode]);
-    expect(capturedMessages).toHaveLength(2);
+    expect(capturedMessages).toHaveLength(mode === 'research' ? 4 : 2);
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'source_markers_not_used',
@@ -2148,7 +2156,7 @@ describe('Eden gateway mode streaming', () => {
     expect(pendingResearchWrites).toBe(0);
   });
 
-  it('uses a bounded planning call for complex requests and accounts for both calls', async () => {
+  it('keeps bounded Study task planning and generation while skipping provider review', async () => {
     const calls: Array<Array<{ role: string; content: string }>> = [];
     let studyActionPlanningCalls = 0;
     const providerModels: Array<{
@@ -2218,10 +2226,9 @@ describe('Eden gateway mode streaming', () => {
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
     expect(response.status).toBe(200);
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(2);
     expect(calls[0]?.[0]?.content).toContain('make a concise execution plan');
     expect(calls[1]?.[0]?.content).toContain('"taskCategory":"historical_research"');
-    expect(calls[2]?.[0]?.content).toContain('Evaluate the draft against the user request');
     expect(providerModels).toEqual([
       {
         stage: 'task_understanding',
@@ -2233,17 +2240,17 @@ describe('Eden gateway mode streaming', () => {
         model: config.openRouterModels.study,
         maxTokens: config.openRouterOutputTokenLimits.answer.study,
       },
-      {
-        stage: 'answer_review',
-        model: config.openRouterModels.review,
-        maxTokens: config.openRouterOutputTokenLimits.review,
-      },
     ]);
     expect(studyActionPlanningCalls).toBe(0);
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'task_planning_completed',
     });
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'research_step',
+      step: 'answer_review_unavailable',
+      data: expect.objectContaining({ status: 'unavailable' }),
+    }));
     expect(events.filter((event) => event.type === 'token').map((event) => event.text).join('')).toBe('A structured response.');
     expect(usageRecords).toContainEqual(expect.objectContaining({
       userId: 'user-1',
@@ -2251,9 +2258,9 @@ describe('Eden gateway mode streaming', () => {
       model: config.openRouterModels.research,
       provider: 'openrouter',
       status: 'completed',
-      inputTokens: 30,
+      inputTokens: 20,
       inputTokensComplete: true,
-      outputTokens: 9,
+      outputTokens: 6,
       outputTokensComplete: true,
     }));
   });
@@ -3458,7 +3465,7 @@ describe('Eden gateway mode streaming', () => {
     expect(diagnostic).not.toHaveProperty('errorMessage');
   });
 
-  it('stops Research revisions at the configured maximum and preserves the accepted answer', async () => {
+  it('bypasses optional Research review and preserves the answer without gap retries', async () => {
     const clientFetch = globalThis.fetch.bind(globalThis);
     const requestedQueries: string[] = [];
     const taskPlan = JSON.stringify({
@@ -3478,6 +3485,7 @@ describe('Eden gateway mode streaming', () => {
     let reviewCount = 0;
     let actionPlanningCount = 0;
     let revisionCallCount = 0;
+    let answerGenerationCount = 0;
     let storedAnswer = '';
     const originalAnswer = 'The original Research answer remains accepted.';
     vi.stubGlobal('fetch', async (
@@ -3549,6 +3557,7 @@ describe('Eden gateway mode streaming', () => {
             },
           }));
         }
+        answerGenerationCount++;
         return providerEvents('answer', originalAnswer);
       },
     });
@@ -3573,11 +3582,12 @@ describe('Eden gateway mode streaming', () => {
     const tokenEvents = events.filter((event) => event.type === 'token');
     const finalAnswer = tokenEvents.map((event) => event.text).join('');
 
-    expect(revisionCallCount).toBe(3);
-    expect(reviewCount).toBe(4);
-    expect(actionPlanningCount).toBe(4);
+    expect(revisionCallCount).toBe(0);
+    expect(reviewCount).toBe(0);
+    expect(actionPlanningCount).toBe(0);
+    expect(answerGenerationCount).toBe(2);
     expect(requestedQueries.filter((query) =>
-      query.includes('primary-source evidence gap'))).toHaveLength(3);
+      query.includes('primary-source evidence gap'))).toHaveLength(0);
     expect(finalAnswer).toContain(originalAnswer);
     expect(finalAnswer).not.toContain('Unaccepted Research candidate');
     expect(finalAnswer).not.toContain('This is a preliminary answer');
@@ -3682,17 +3692,12 @@ describe('Eden gateway mode streaming', () => {
       .map((event) => event.text).join('');
 
     expect(response.status).toBe(200);
-    expect(calls).toEqual([
-      'task_understanding',
-      'investigation_action_planning',
-      'answer_generation',
-      'review',
-    ]);
+    expect(calls).toEqual(['answer_generation', 'answer_generation']);
     expect(finalAnswer).toContain(usableAnswer);
     expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
     expect(events.at(-1)).toEqual({ type: 'completed' });
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(usageRecords[0]?.providerCalls).toHaveLength(4);
+    expect(usageRecords[0]?.providerCalls).toHaveLength(2);
   });
 
   it.each([
@@ -3703,7 +3708,7 @@ describe('Eden gateway mode streaming', () => {
     'unavailable',
     'invalid-marker',
   ] as const)(
-    'uses the candidate gate and persists the accepted Research answer (%s)',
+    'bypasses external review and persists the original Research answer (%s)',
     async (candidateReviewOutcome) => {
       const clientFetch = globalThis.fetch.bind(globalThis);
       const requestedQueries: string[] = [];
@@ -3871,56 +3876,32 @@ describe('Eden gateway mode streaming', () => {
 
       expect(response.status).toBe(200);
       expect(requestedQueries.some((query) =>
-        query.includes('primary-source evidence gap'))).toBe(true);
-      expect(events).toContainEqual(expect.objectContaining({
-        type: 'research_step',
-        step: 'review_gap_retrieval_completed',
-      }));
-      expect(revisionCallCount).toBe(1);
-      expect(reviewCount).toBe(2);
-      expect(revisionPrompts[0]).toContain(primaryEvidence);
+        query.includes('primary-source evidence gap'))).toBe(false);
+      expect(events.some((event) =>
+        event.type === 'research_step' &&
+        event.step === 'review_gap_retrieval_completed',
+      )).toBe(false);
+      expect(revisionCallCount).toBe(0);
+      expect(reviewCount).toBe(0);
+      expect(revisionPrompts).toHaveLength(0);
       expect(providerModels.find((call) => call.stage === 'answer_generation')?.model)
         .toBe(researchConfig.openRouterModels.research);
-      expect(providerModels.find((call) => call.stage === 'task_understanding')?.model)
-        .toBe(researchConfig.openRouterModels.research);
-      expect(providerModels.find((call) =>
-        call.stage === 'investigation_action_planning')?.model)
-        .toBe(researchConfig.openRouterModels.research);
+      expect(providerModels.some((call) => call.stage === 'task_understanding'))
+        .toBe(false);
+      expect(providerModels.some((call) =>
+        call.stage === 'investigation_action_planning',
+      )).toBe(false);
       expect(providerModels.filter((call) =>
         call.stage === 'answer_review' ||
         call.stage === 'answer_correction' ||
         call.stage === 'review_gap_action_planning',
-      ).length).toBeGreaterThan(0);
-      expect(providerModels.filter((call) =>
-        call.stage === 'answer_review' ||
-        call.stage === 'answer_correction' ||
-        call.stage === 'review_gap_action_planning',
-      ).every((call) => call.model === researchConfig.openRouterModels.review)).toBe(true);
-      expect(actionPlanningCount).toBe(
-        candidateReviewOutcome === 'pass' ||
-            candidateReviewOutcome === 'unavailable'
-          ? 2
-          : 3,
-      );
-      const candidateAccepted = candidateReviewOutcome === 'pass';
-      expect(finalAnswer).toContain(
-        candidateAccepted ? candidateAnswer : originalAnswer,
-      );
-      expect(finalAnswer).not.toContain(
-        candidateAccepted ? originalAnswer : candidateAnswer,
-      );
+      )).toHaveLength(0);
+      expect(actionPlanningCount).toBe(0);
+      expect(finalAnswer).toContain(originalAnswer);
+      expect(finalAnswer).not.toContain(candidateAnswer);
       expect(assistantSaveCount).toBe(1);
       expect(persistedVisibleAnswer(storedAnswer)).toBe(finalAnswer);
-      expect(storedAnswer).not.toContain(candidateAccepted ? originalAnswer : candidateAnswer);
-      if (!candidateAccepted) {
-        expect(events).toContainEqual(expect.objectContaining({
-          type: 'research_step',
-          step: 'answer_revision_rejected',
-          data: expect.objectContaining({
-            reviewAvailable: candidateReviewOutcome !== 'unavailable',
-          }),
-        }));
-      }
+      expect(storedAnswer).toContain(originalAnswer);
       expect(events.filter((event) => event.type === 'token')).toHaveLength(1);
       expect(events.at(-1)).toEqual({ type: 'completed' });
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -3930,30 +3911,17 @@ describe('Eden gateway mode streaming', () => {
           model: researchConfig.openRouterModels.research,
         }),
         expect.objectContaining({
-          stage: 'task_understanding',
-          model: researchConfig.openRouterModels.research,
-        }),
-        expect.objectContaining({
           stage: 'investigation_action_planning',
           model: researchConfig.openRouterModels.research,
         }),
-        expect.objectContaining({
-          stage: 'answer_review',
-          model: researchConfig.openRouterModels.review,
-        }),
-        expect.objectContaining({
-          stage: 'review_gap_action_planning',
-          model: researchConfig.openRouterModels.review,
-        }),
-        expect.objectContaining({
-          stage: 'review_gap_answer_revision',
-          model: researchConfig.openRouterModels.review,
-        }),
-        expect.objectContaining({
-          stage: 'answer_re_review',
-          model: researchConfig.openRouterModels.review,
-        }),
       ]));
+      expect(usageRecords[0]?.providerCalls?.some((call) =>
+        call.stage === 'answer_review' ||
+        call.stage === 'answer_correction' ||
+        call.stage === 'review_gap_action_planning' ||
+        call.stage === 'review_gap_answer_revision' ||
+        call.stage === 'answer_re_review',
+      )).toBe(false);
     },
   );
 
@@ -4302,10 +4270,13 @@ describe('Eden gateway mode streaming', () => {
     });
   });
 
-  it('runs one gap-directed Research round within provider and search budgets', async () => {
-    const calls: Array<Array<{ role: string; content: string }>> = [];
+  it('uses deterministic Research planning before evidence-aware generation', async () => {
     const requestedQueries: string[] = [];
     const clientFetch = globalThis.fetch.bind(globalThis);
+    let taskPlanningCalls = 0;
+    let reviewCalls = 0;
+    let answerGenerationCalls = 0;
+    let finalPrompt = '';
     const researchConfig: GatewayConfig = {
       ...config,
       tavilyApiKey: 'search-key',
@@ -4332,32 +4303,23 @@ describe('Eden gateway mode streaming', () => {
       authenticate: async () => ({ id: 'user-1', claims: {} }),
       provider: async (messages) => {
         if (isReviewCall(messages)) {
-          calls.push(messages);
+          reviewCalls++;
           return successfulReviewEvents();
         }
-        calls.push(messages);
-        if (calls.length === 1) {
-          return providerEvents('planning', JSON.stringify({
-            taskCategory: 'historical_research',
-            objective: 'Trace historical development across periods',
-            subject: 'Baptism in Christian history',
-            deliverable: 'research_report',
-            audience: 'academic',
-            style: 'academic',
-            requiredEvidence: ['historical_sources', 'academic_sources'],
-            requiresCurrentInformation: false,
-            subQuestions: ['What characterized early practice?', 'How did later practice change?'],
-            searchQueries: ['early church baptism history', 'medieval baptism history'],
-            confidence: 0.9,
-            complexity: 4,
-          }));
+        const prompt = messages[0]?.content ?? '';
+        if (prompt.includes('Classify the request and make a concise execution plan')) {
+          taskPlanningCalls++;
+          throw new Error('The deterministic plan should be used.');
         }
-        if (calls.length === 2) {
-          return providerEvents('gap', JSON.stringify({
-            searchQueries: ['modern baptism historical development'],
-          }));
+        if (prompt.includes('Identify the single best next material')) {
+          return providerEvents('action-plan', '{"action":null}');
         }
-        return providerEvents('answer', 'The evidence spans the periods [S3].');
+        answerGenerationCalls++;
+        if (prompt.includes('Retrieved evidence about the')) {
+          finalPrompt = prompt;
+          return providerEvents('answer', 'The evidence spans the requested periods [S1].');
+        }
+        return providerEvents('answer', 'The evidence review is underway.');
       },
     });
 
@@ -4372,22 +4334,26 @@ describe('Eden gateway mode streaming', () => {
     });
     const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
 
+    const finalAnswer = events.filter((event) => event.type === 'token')
+      .map((event) => String(event.text)).join('');
+
     expect(response.status).toBe(200);
-    expect(calls).toHaveLength(4);
-    expect(requestedQueries).toHaveLength(4);
-    expect(requestedQueries.some((query) => query.includes('modern'))).toBe(true);
-    expect(events).toContainEqual({
-      type: 'research_step',
-      step: 'research_follow_up_search_completed',
-    });
+    expect(requestedQueries.length).toBeGreaterThan(0);
+    expect(taskPlanningCalls).toBe(0);
+    expect(reviewCalls).toBe(0);
+    expect(answerGenerationCalls).toBe(2);
+    expect(finalPrompt).toContain('Retrieved evidence about the');
+    expect(finalAnswer).toContain('The evidence spans the requested periods');
     expect(events).toContainEqual({
       type: 'research_step',
       step: 'source_markers_matched',
     });
-    expect(events.find((event) => event.type === 'sources')).toMatchObject({
-      status: 'available',
-      sources: [{ id: 'S1' }, { id: 'S2' }, { id: 'S3' }],
-    });
+    expect(events.find((event) => event.type === 'sources'))
+      .toMatchObject({ status: 'available' });
+    expect(events.some((event) =>
+      event.type === 'research_step' &&
+      event.step === 'review_gap_retrieval_started',
+    )).toBe(false);
   });
 
   it('returns a focused Research answer without requiring a References section', async () => {
@@ -4495,7 +4461,7 @@ describe('Eden gateway mode streaming', () => {
       .join('');
 
     expect(response.status).toBe(200);
-    expect(calls).toEqual(['planning', 'generation', 'review']);
+    expect(calls).toEqual(['generation', 'generation']);
     expect(answer).toContain('The supplied evidence supports this focused conclusion [S1][S3].');
     expect(answer).not.toContain('## References');
     expect(answer).not.toContain('complete References section');

@@ -16,6 +16,8 @@ class _FakeRetriever
         BibleTranslationCatalog {
   final queries = <String>[];
   final limits = <int>[];
+  bool returnItemsUpToLimit = false;
+  List<EdenAiContextItem>? itemsToReturn;
 
   @override
   Future<List<String>> availableTranslations() async => const ['KJV'];
@@ -38,18 +40,26 @@ class _FakeRetriever
       query: query,
       referenceDetected: normalizedQuery.contains('john 3') ||
           normalizedQuery.contains('genesis 6'),
-      items: [
-        EdenAiContextItem(
-          sourceType: EdenAiSourceType.scripture,
-          label: normalizedQuery.contains('john 3')
-              ? 'John 3:16'
-              : normalizedQuery.contains('genesis 6')
-                  ? 'Genesis 6:1'
-                  : query,
-          content: 'Verified verse for $query',
-          translation: translation,
-        ),
-      ],
+      items: itemsToReturn ??
+          [
+            for (var index = 0;
+                index < (returnItemsUpToLimit ? limit : 1);
+                index++)
+              EdenAiContextItem(
+                sourceType: EdenAiSourceType.scripture,
+                label: returnItemsUpToLimit
+                    ? '$query result ${index + 1}'
+                    : normalizedQuery.contains('john 3')
+                        ? 'John 3:16'
+                        : normalizedQuery.contains('genesis 6')
+                            ? 'Genesis 6:1'
+                            : query,
+                content: returnItemsUpToLimit
+                    ? 'Verified verse ${index + 1} for $query'
+                    : 'Verified verse for $query',
+                translation: translation,
+              ),
+          ],
     );
   }
 }
@@ -457,7 +467,125 @@ class _FakeConceptResearchDataSource extends _FakeResearchDataSource
   }
 }
 
+class _ContextAroundResearchDataSource extends _FakeConceptResearchDataSource {
+  @override
+  Future<List<BibleResearchItem>> searchConceptEvidence(
+    String concept, {
+    required String translation,
+    required BibleConceptRetrievalDepth depth,
+    int limit = 8,
+  }) async =>
+      const [
+        BibleResearchItem(
+          title: 'Matthew 1:1',
+          description: 'The book of the generation of Jesus Christ.',
+          provenance: 'KJV Scripture · layered concept retrieval',
+          fields: {
+            'Concept relationship': 'context around Matthew 1:1',
+          },
+        ),
+      ];
+}
+
 void main() {
+  test('Study bounds default Scripture context without dropping plan depth',
+      () async {
+    final retriever = _FakeRetriever()..returnItemsUpToLimit = true;
+    final result = await AIContextBuilder(retriever).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.study,
+        userMessage:
+            'Study the biblical themes of faith and covenant comprehensively.',
+        translation: 'KJV',
+      ),
+    );
+
+    expect(result.request.depth, EdenAiStudyDepth.deep);
+    expect(retriever.limits, isNotEmpty);
+    expect(
+        retriever.limits.every((limit) => limit > 0 && limit <= 100), isTrue);
+    expect(retriever.limits.reduce((left, right) => left + right),
+        lessThanOrEqualTo(100));
+    expect(
+      result.request.context
+          .where((item) => item.sourceType == EdenAiSourceType.scripture)
+          .length,
+      lessThanOrEqualTo(100),
+    );
+  });
+
+  test(
+      'Study keeps the highest-ranked Scripture when the context budget overflows',
+      () async {
+    final retriever = _FakeRetriever()
+      ..itemsToReturn = const [
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: 'John 3:17',
+          content:
+              'A genealogical list recording names in an unrelated family.',
+          translation: 'KJV',
+          verified: true,
+          source: 'local Bible database',
+        ),
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: 'John 3:18',
+          content:
+              'A genealogical list recording names in an unrelated family.',
+          translation: 'KJV',
+          verified: true,
+          source: 'local Bible database',
+        ),
+        EdenAiContextItem(
+          sourceType: EdenAiSourceType.scripture,
+          label: 'John 3:16',
+          content:
+              'For God so loved the world, that he gave his only begotten Son.',
+          translation: 'KJV',
+          verified: true,
+          source: 'local Bible database',
+        ),
+      ];
+    final result = await AIContextBuilder(retriever).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.study,
+        userMessage:
+            'Study John 3:16 and explain the Father’s gift of the Son.',
+        translation: 'KJV',
+      ),
+      maxItems: 2,
+    );
+
+    expect(result.request.context, hasLength(2));
+    expect(
+      result.request.context.any((item) => item.label == 'John 3:16'),
+      isTrue,
+    );
+    expect(
+      result.request.bibleRetrievalStatus,
+      EdenAiBibleRetrievalStatus.partial,
+    );
+  });
+
+  test('linked Scripture references are parsed and reused without bad queries',
+      () async {
+    final retriever = _FakeRetriever();
+    await AIContextBuilder(
+      retriever,
+      researchDataSource: _ContextAroundResearchDataSource(),
+    ).build(
+      const EdenAiRequest(
+        mode: EdenAiMode.study,
+        userMessage: 'Study the biblical theme of faith.',
+        translation: 'KJV',
+      ),
+    );
+
+    expect(retriever.queries, contains('Matthew 1:1'));
+    expect(retriever.queries, isNot(contains('context around Matthew 1:1')));
+  });
+
   test('Research detects multi-dimensional historical investigation types', () {
     const planner = EdenAiModeWorkflowPlanner();
     final plan = planner.plan(const EdenAiRequest(

@@ -3,6 +3,7 @@ import 'dart:developer' as developer;
 
 import '../../bible/data/bible_research_repository.dart';
 import '../../bible/domain/bible_concept_retrieval.dart';
+import '../../bible/domain/bible_reference_parser.dart';
 import '../../bible/domain/bible_retrieval_planner.dart';
 import '../data/bible_context_retriever.dart';
 import '../data/eden_ai_performance_trace.dart';
@@ -904,7 +905,20 @@ class AIContextBuilder {
         if (item.sourceType == EdenAiSourceType.research)
           ..._referencesForResearchItem(item),
     };
-    final selectedReferenceQueries = referenceQueries.toList();
+    final preparedScriptureReferences = <String>{
+      for (final item in [...request.context, ...retrievedItems])
+        if (item.sourceType == EdenAiSourceType.scripture)
+          for (final reference
+              in BibleReferenceParser.extractReferenceTexts(item.label))
+            _normalizeReference(reference),
+    };
+    final selectedReferenceQueries = referenceQueries
+        .where(
+          (reference) => !preparedScriptureReferences.contains(
+            _normalizeReference(reference),
+          ),
+        )
+        .toList();
     late final List<BibleRetrievalResult?> referenceRetrievals;
     if (translation.name == null) {
       referenceRetrievals = const [];
@@ -943,6 +957,28 @@ class AIContextBuilder {
       protectedItems:
           existing.map(evidenceNormalizer.normalize).toList(growable: false),
     );
+    final selectedStudyContextKeys = <String>{};
+    if (request.mode == EdenAiMode.study) {
+      final rankedCandidates =
+          evaluatedCandidates.keptItems.asMap().entries.toList()
+            ..sort((left, right) {
+              final score = (right.value.evidence?.evaluation?.totalScore ?? 0)
+                  .compareTo(left.value.evidence?.evaluation?.totalScore ?? 0);
+              return score != 0 ? score : left.key.compareTo(right.key);
+            });
+      var remainingSlots = plan.maxItems - context.length;
+      for (final entry in rankedCandidates) {
+        final normalized = evidenceNormalizer.normalize(entry.value);
+        final key = _contextKey(normalized);
+        if (contextIndices.containsKey(key) ||
+            selectedStudyContextKeys.contains(key)) {
+          continue;
+        }
+        if (remainingSlots <= 0) break;
+        selectedStudyContextKeys.add(key);
+        remainingSlots--;
+      }
+    }
     var relevantScriptureContextIncomplete = false;
     for (final item in evaluatedCandidates.keptItems) {
       final normalized = evidenceNormalizer.normalize(item);
@@ -954,9 +990,16 @@ class AIContextBuilder {
         context[existingIndex] = merged;
         continue;
       }
+      if (request.mode == EdenAiMode.study &&
+          !selectedStudyContextKeys.contains(key)) {
+        if (normalized.sourceType == EdenAiSourceType.scripture) {
+          relevantScriptureContextIncomplete = true;
+        }
+        omittedContextItems++;
+        continue;
+      }
       if (context.length >= plan.maxItems) {
-        if (request.mode == EdenAiMode.ask &&
-            normalized.sourceType == EdenAiSourceType.scripture) {
+        if (normalized.sourceType == EdenAiSourceType.scripture) {
           relevantScriptureContextIncomplete = true;
         }
         omittedContextItems++;
@@ -984,10 +1027,9 @@ class AIContextBuilder {
             item.content.trim().isNotEmpty)
           _contextKey(item),
     };
-    final askScriptureContextOmitted = request.mode == EdenAiMode.ask &&
-        expectedScriptureContextKeys
-            .difference(retainedScriptureContextKeys)
-            .isNotEmpty;
+    final scriptureContextOmitted = expectedScriptureContextKeys
+        .difference(retainedScriptureContextKeys)
+        .isNotEmpty;
 
     final contextSelectionWarning = omittedContextItems > 0
         ? 'Context selection: some supplied or retrieved evidence was omitted '
@@ -1015,7 +1057,7 @@ class AIContextBuilder {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.empty;
     } else if (emptyRetrievals > 0) {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.partial;
-    } else if (askScriptureContextOmitted) {
+    } else if (scriptureContextOmitted) {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.partial;
     } else {
       bibleRetrievalStatus = EdenAiBibleRetrievalStatus.complete;
@@ -1850,14 +1892,13 @@ class AIContextBuilder {
   }
 
   Iterable<String> _referencesForResearchItem(EdenAiContextItem item) sync* {
-    final match = RegExp(
-      r'\b((?:[1-3]\s+)?[A-Za-z][A-Za-z ]+\s+\d+:\d+)\b',
-    ).allMatches('${item.label}\n${item.content}');
-    for (final result in match) {
-      final reference = result.group(1)?.trim();
-      if (reference != null) yield reference;
-    }
+    yield* BibleReferenceParser.extractReferenceTexts(
+      '${item.label}\n${item.content}',
+    );
   }
+
+  String _normalizeReference(String reference) =>
+      reference.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
 
   List<EdenAiRetrievalQuery> _fitQueriesToBudget(
       List<EdenAiRetrievalQuery> queries, int budget) {

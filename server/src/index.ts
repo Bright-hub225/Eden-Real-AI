@@ -521,6 +521,17 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
       const startSourceLookup = (
         searchPlan?: { requiresCurrentInformation?: boolean; queries?: string[] },
       ) => {
+        if (!config.tavilyApiKey) {
+          recordRequestStage('external_source_lookup_bypassed', 0, {
+            mode: requestForWorkflow.mode,
+            status: 'not_configured',
+            reason: 'provider_not_configured',
+          });
+          return Promise.resolve<Awaited<ReturnType<typeof retrieveSources>>>({
+            status: 'not_configured',
+            sources: [],
+          });
+        }
         sourceLookupStartedAt = Date.now();
         const requiresCurrentInformation = searchPlan?.requiresCurrentInformation ?? false;
         const searchQuestion = studyRetrievalQuestion(requestForWorkflow);
@@ -856,25 +867,43 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           userId,
           researchSessionId,
           'task_planning_started',
-          { mode: workflowPlan.mode, complexity: workflowPlan.complexity },
+          {
+            mode: workflowPlan.mode,
+            complexity: workflowPlan.complexity,
+            ...(workflowPlan.mode === 'research'
+              ? { strategy: 'deterministic_fallback' }
+              : {}),
+          },
           requestId,
         ));
-        const planningPromise = measureRequestStage(
-          'task_understanding_planning',
-          () => planTaskUnderstanding(
-            edenRequest!,
-            workflowPlan,
-            providerForStage('task_understanding', requestUsage),
-            {
-              apiKey: config.openRouterApiKey,
-              model: requestModel,
-              timeoutMs: 15000,
-            },
-            abort.signal,
-            true,
-          ),
-          { mode: workflowPlan.mode, providerStage: 'task_understanding' },
-        );
+        const planningPromise = workflowPlan.mode === 'research'
+          ? Promise.resolve({
+              understanding: workflowPlan,
+              status: 'fallback' as const,
+              fallbackReason: 'deterministic_fallback',
+            })
+          : measureRequestStage(
+              'task_understanding_planning',
+              () => planTaskUnderstanding(
+                edenRequest!,
+                workflowPlan,
+                providerForStage('task_understanding', requestUsage),
+                {
+                  apiKey: config.openRouterApiKey,
+                  model: requestModel,
+                  timeoutMs: 15000,
+                },
+                abort.signal,
+                true,
+              ),
+              { mode: workflowPlan.mode, providerStage: 'task_understanding' },
+            );
+        if (workflowPlan.mode === 'research') {
+          recordRequestStage('task_understanding_planning_bypassed', 0, {
+            mode: workflowPlan.mode,
+            strategy: 'deterministic_fallback',
+          });
+        }
         if (workflowPlan.mode === 'research') {
           edenRequest.conversationState =
             edenRequest.conversationState ??
@@ -1329,7 +1358,7 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           break;
         }
       }
-      if (edenRequest.mode === 'study') {
+      if (edenRequest.mode === 'study' && config.tavilyApiKey) {
         const seenQueries = new Set<string>();
         const studyFollowUpQueries = [
           ...(taskUnderstanding?.searchQueries ?? []),
@@ -1608,7 +1637,11 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
         findStudyFormatViolations(edenRequest!, currentAcceptedAnswer);
       failureStage = 'answer_review';
       recordRequestStage('initial_answer_review_started');
-      if (!lowRiskDirectAsk) {
+      const optionalProviderReviewBypassed =
+        edenRequest.mode === 'study' || edenRequest.mode === 'research';
+      if (!lowRiskDirectAsk &&
+          !optionalProviderReviewBypassed &&
+          !(edenRequest.mode === 'research' && providerStreamInterrupted)) {
         await emitResearch(
           response,
           dependencies.persistence,
@@ -1618,9 +1651,6 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           { evidenceCount: evidence.length },
           requestId,
         );
-      }
-      if (!lowRiskDirectAsk &&
-          !(edenRequest.mode === 'research' && providerStreamInterrupted)) {
       }
       let review: Awaited<ReturnType<typeof runAnswerReview>>;
       if (edenRequest.mode === 'research' && providerStreamInterrupted) {
@@ -1660,6 +1690,22 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
           providerStage: 'answer_review',
           success: true,
           status: 'local_bounded_review',
+        });
+      } else if (optionalProviderReviewBypassed) {
+        review = {
+          result: {
+            ...unavailableAnswerReview(),
+            deficiencies: [
+              'Independent provider review was bypassed in the normal V1 Study/Research execution path.',
+            ],
+          },
+          usage: { inputTokens: null, outputTokens: null },
+        };
+        recordRequestStage('initial_answer_review_completed', 0, {
+          mode: edenRequest.mode,
+          providerStage: 'answer_review',
+          success: false,
+          status: 'skipped_optional_provider_review',
         });
       } else {
         review = await measureRequestStage(
@@ -1764,43 +1810,56 @@ export function createGatewayServer(config: GatewayConfig, gatewayDependencies: 
             dependencies.persistence,
             userId,
             researchSessionId,
-            'answer_review_started',
-            { evidenceCount: evidence.length, correctionReview: true },
+            optionalProviderReviewBypassed
+              ? 'answer_review_unavailable'
+              : 'answer_review_started',
+            {
+              evidenceCount: evidence.length,
+              correctionReview: true,
+              ...(optionalProviderReviewBypassed
+                ? { status: 'unavailable' }
+                : {}),
+            },
             requestId,
           );
-          recordRequestStage('answer_re_review_started');
-          const candidateReview = await measureRequestStage(
-            'answer_re_review_completed',
-            () => runAnswerReview(
-              providerForStage('answer_re_review', requestUsage),
-              buildReviewMessages(
-                edenRequest!,
-                answerReviewPlan,
-                candidateAnswer,
-                evidence,
-              ),
-              evidence,
-              candidateAnswer,
-              {
-                apiKey: config.openRouterApiKey,
-                model: config.openRouterModels.review,
-              },
-              abort.signal,
-              requestId,
-            ),
-            { mode: edenRequest.mode, providerStage: 'answer_re_review' },
-          );
+          const candidateReview = optionalProviderReviewBypassed
+            ? review
+            : await measureRequestStage(
+                'answer_re_review_completed',
+                () => runAnswerReview(
+                  providerForStage('answer_re_review', requestUsage),
+                  buildReviewMessages(
+                    edenRequest!,
+                    answerReviewPlan,
+                    candidateAnswer,
+                    evidence,
+                  ),
+                  evidence,
+                  candidateAnswer,
+                  {
+                    apiKey: config.openRouterApiKey,
+                    model: config.openRouterModels.review,
+                  },
+                  abort.signal,
+                  requestId,
+                ),
+                { mode: edenRequest.mode, providerStage: 'answer_re_review' },
+              );
           const candidateViolations = findCandidateAcceptanceViolations(
             edenRequest!,
             candidateAnswer,
             sourceLookup.sources,
           );
-          const selectedCandidate = selectAcceptedAnswer(
-            currentAcceptedAnswer,
-            candidateAnswer,
-            candidateReview.result,
-            candidateViolations,
-          );
+          const selectedCandidate = optionalProviderReviewBypassed
+            ? candidateViolations.length === 0
+              ? { answer: candidateAnswer, accepted: true }
+              : { answer: currentAcceptedAnswer, accepted: false }
+            : selectAcceptedAnswer(
+                currentAcceptedAnswer,
+                candidateAnswer,
+                candidateReview.result,
+                candidateViolations,
+              );
           await emitResearch(
             response,
             dependencies.persistence,
